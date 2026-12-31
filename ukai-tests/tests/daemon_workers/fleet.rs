@@ -12,7 +12,7 @@ use test_case::test_case;
 use ukai_client::{Client as Ukai, ClientError, DaemonFile};
 use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
-    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
+    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Event, Hello, Invitation, Message, ModelInfo,
     NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
     ProjectInfo, Push, Records, Refusal, Remedy, Request, Route, StartedThread, ThreadInfo as Info,
     ThreadState as State,
@@ -180,15 +180,14 @@ pub(super) fn screen(place: &Place) -> Ukai {
 }
 
 /// `newcomer` joins `issuer`, and both see each other.
-fn join(issuer: &mut Machine, newcomer: &mut Machine) -> Enrolled {
+fn join(issuer: &mut Machine, newcomer: &mut Machine) {
     let Invitation { ticket, .. } = issuer.ask(&Request::Invite {});
-    let enrolled = newcomer.ask(&Request::Enroll { ticket });
+    newcomer.ask::<()>(&Request::Enroll { ticket });
     let (issuer_node, newcomer_node) = (issuer.node.clone(), newcomer.node.clone());
     issuer.wait_for("the newcomer", |one| {
         online(one, &newcomer_node).then_some(())
     });
     newcomer.wait_for("the issuer", |one| online(one, &issuer_node).then_some(()));
-    enrolled
 }
 
 fn online(machine: &mut Machine, node: &str) -> bool {
@@ -513,7 +512,7 @@ fn a_daemon_does_what_its_flags_say() {
     assert!(url.contains(&relay.url()), "{url}");
 
     let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
-    let _: Enrolled = client.request(&Request::Enroll { ticket }).unwrap();
+    client.request::<()>(&Request::Enroll { ticket }).unwrap();
     poll_until("the project", || {
         let known: Vec<ProjectInfo> = client.request(&Request::ListProjects {}).unwrap();
         !known.is_empty()
@@ -1277,12 +1276,11 @@ fn plugins_hear_of_permissions_and_questions_elsewhere() {
     laptop.stop();
 }
 
-/// The daemon stops serving a client while the worker that this client asked for starts. The worker
-/// has the session by then, so it must not get lost.
+/// The client leaves while the worker that it asked for starts. The worker has the session by
+/// then, so it must not get lost.
 #[test]
 fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
-    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
-    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    let mut desk = Machine::new();
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let thread = desk.start(new).unwrap().thread;
@@ -1299,14 +1297,7 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
 
     let halt = Halt::at(&home, "owning");
     let _daemon = DaemonProcess::start(&home.place, Some(&halt));
-    let hello = Hello {
-        protocol_version: UKAI_VERSION,
-        token,
-        client: TABLET.to_owned(),
-        ignores_pushes: true,
-    };
-    let port = ukai_client::find(&home.place.state()).unwrap().port;
-    let mut device = Ukai::connect_with(port, &hello).unwrap();
+    let mut device = connect(&home.place, TABLET);
     let open = Request::OpenThread {
         machine: node.clone(),
         thread: thread.clone(),
@@ -1315,25 +1306,11 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
     device.send_request(&open).unwrap();
     device.wait_at_most(HANG_GUARD).unwrap();
     halt.wait();
-    let mut owner = connect(&home.place, "owner");
-    owner
-        .request::<Value>(&Request::RevokeNode {
-            node: laptop.node.clone(),
-            keep_nodes: Vec::new(),
-            decline_revocations: Vec::new(),
-        })
-        .unwrap();
-    let over = loop {
-        if let Err(over) = device.next_event() {
-            break over;
-        }
-    };
-    assert!(matches!(over, ClientError::Closed), "{over}");
+    drop(device);
     halt.go_on();
 
-    let opened = owner.open(&node, &thread);
+    let opened = connect(&home.place, "owner").open(&node, &thread);
     assert!(opened.is_ok(), "{}", opened.err().unwrap());
-    laptop.stop();
 }
 
 /// The worker has the session by then, and the daemon did not write down yet that it is a thread.
@@ -1502,7 +1479,7 @@ fn the_end_of_a_daemon_is_no_second_crash_of_an_idle_thread() {
     host.stop();
 }
 
-/// Revoking a machine, or the token of a device, ends what it has open at once.
+/// Revoking a machine ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {
     let home = Home::new();
@@ -1512,7 +1489,7 @@ fn revoke_ends_open_channels() {
         .replace("128000", "100000000");
     fs::write(providers, patient).unwrap();
     let (mut desk, mut laptop) = (Machine::with(home), Machine::new());
-    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    join(&mut desk, &mut laptop);
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let id = desk.start(new).unwrap().thread;
@@ -1534,21 +1511,6 @@ fn revoke_ends_open_channels() {
         .unwrap();
     far.thread.prompt("two").unwrap();
     let turn = desk.home.provider.next_turn();
-    let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
-    let hello = Hello {
-        protocol_version: UKAI_VERSION,
-        token,
-        client: TABLET.to_owned(),
-        ignores_pushes: true,
-    };
-    let mut device = Ukai::connect_with(port, &hello).unwrap();
-    assert_eq!(
-        device
-            .request::<Vec<Info>>(&Request::ListThreads {})
-            .unwrap()
-            .len(),
-        1
-    );
     desk.wait_state(&id, "both clients", |thread| thread.attached == 2);
 
     desk.ask::<Value>(&Request::RevokeNode {
@@ -1561,14 +1523,6 @@ fn revoke_ends_open_channels() {
     desk.wait_state(&id, "the channel to end", |thread| thread.attached == 0);
     // Cut off, and not only given up on once it was silent for too long.
     assert!(revoked.elapsed() < SILENCE, "{:?}", revoked.elapsed());
-    let over = loop {
-        if let Err(over) = device.next_event() {
-            break over;
-        }
-    };
-    assert!(matches!(over, ClientError::Closed), "{over}");
-    let again = Ukai::connect_with(port, &hello).err().unwrap().to_string();
-    assert!(again.contains(&Refusal::WrongToken.to_string()), "{again}");
     let refused = laptop.try_ask::<Value>(&Request::PromptThread {
         machine: desk.node.clone(),
         thread: id.clone(),

@@ -91,7 +91,7 @@ macro_rules! requests {
         /// Every [`Request`] as a type of its own, which knows its answer.
         pub mod ask {
             use super::{
-                Asks, CommandInfo, CopyPlan, GivenThread, Enrolled, Invitation, Message, ModelInfo, NewThread,
+                Asks, CommandInfo, CopyPlan, GivenThread, Invitation, Message, ModelInfo, NewThread,
                 NodeInfo, PluginsInfo, ProjectInfo, Records, Request,
                 RevocationImpact, Route, StartedThread, ThreadInfo,
             };
@@ -145,7 +145,7 @@ requests! {
     "_ukai/nodes/list" => ListNodes {} -> Vec<NodeInfo>;
     // Lets in one device, a machine or a phone.
     "_ukai/nodes/invite" => Invite {} -> Invitation;
-    "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, Slow, ChangesDirectory;
+    "_ukai/nodes/enroll" => Enroll { ticket: String } -> (), Slow, ChangesDirectory;
     // What a revocation with the same choices would do.
     "_ukai/nodes/impact" => RevocationImpactOf {
         node: String,
@@ -496,14 +496,6 @@ pub struct ModelInfo {
     /// As in `provider/model`.
     pub id: String,
     pub provider: String,
-}
-
-/// The answer to an enrollment.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Enrolled {
-    /// Lets this device say hello to the daemon that made the ticket without being a node. It is
-    /// told once, and ends when the node is revoked.
-    pub device_token: Option<String>,
 }
 
 /// Something for the user, also on a phone.

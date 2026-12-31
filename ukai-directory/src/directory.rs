@@ -170,7 +170,7 @@ impl Directory {
     }
 
     /// Takes an entry that is what `signed` says. Whoever is done with that has to [`Self::settle`].
-    pub(crate) fn hold(&mut self, entry: Entry, signed: SignedEntry) -> bool {
+    fn hold(&mut self, entry: Entry, signed: SignedEntry) -> bool {
         let slot = (entry.key.clone(), entry.author);
         let newer = self.held.get(&slot).is_none_or(|held| {
             (held.entry.stamp, held.signed.payload()) < (entry.stamp, signed.payload())
@@ -186,7 +186,7 @@ impl Directory {
     }
 
     /// Works out whom the owner trusts, if anything moved that since the last time.
-    pub(crate) fn settle(&mut self) {
+    fn settle(&mut self) {
         if mem::replace(&mut self.is_settled, true) {
             return;
         }
@@ -393,7 +393,7 @@ impl Directory {
     }
 
     /// What counts of everything, also that something was removed.
-    pub(crate) fn counting(&self) -> impl Iterator<Item = &Entry> {
+    fn counting(&self) -> impl Iterator<Item = &Entry> {
         self.winners(self.machines.clone(), &self.revoked)
     }
 

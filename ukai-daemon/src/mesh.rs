@@ -20,7 +20,7 @@ use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams, TICKET_SECRET_CHARS, Ticket};
 use ukai_plugins::contracts::{Version, crossing};
-use ukai_protocol::{Enrolled, Event, Invitation, NodeInfo, RevocationImpact};
+use ukai_protocol::{Event, Invitation, NodeInfo, RevocationImpact};
 
 use crate::{
     qr::qr,
@@ -104,11 +104,7 @@ enum Peer {
         #[serde(default)]
         client_only: bool,
     },
-    Welcome {
-        /// For a newcomer, whose ticket this used up.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        device_token: Option<String>,
-    },
+    Welcome {},
     Refused {
         reason: String,
     },
@@ -195,7 +191,6 @@ impl Connected {
 struct Greeted {
     version: u32,
     contracts: Contracts,
-    enrolled: Enrolled,
 }
 
 /// A link that is still to be greeted. Links of an enrollment report back.
@@ -204,7 +199,7 @@ pub(crate) struct Arrival {
     secret: Option<String>,
     /// The node that had this one enroll, if it was another.
     asked_by: Option<NodeId>,
-    report: Option<flume::Sender<Result<Enrolled, MeshError>>>,
+    report: Option<flume::Sender<Result<(), MeshError>>>,
 }
 
 /// What is known of an unused ticket.
@@ -490,11 +485,7 @@ impl Mesh {
         let is_understood = matches!(&greeted, Ok(it) if it.version == PEER_PROTOCOL_VERSION);
         let (open, closed) = flume::bounded(0);
         let connected = greeted.and_then(|greeted| {
-            let Greeted {
-                version,
-                contracts,
-                enrolled,
-            } = greeted;
+            let Greeted { version, contracts } = greeted;
             let connected = Connected {
                 node,
                 version,
@@ -503,7 +494,7 @@ impl Mesh {
                 contracts,
                 _open: open,
             };
-            self.connect(connected).map(|()| enrolled)
+            self.connect(connected)
         });
         let welcome = connected.is_ok();
         if let Some(report) = report {
@@ -621,28 +612,14 @@ impl Mesh {
         {
             return Err(refuse(link, reason));
         }
-        let device_token = if newcomer {
-            let (state, token) = (Arc::clone(&self.state), generate_token());
-            let given = token.clone();
-            if !smol::unblock(move || state.add_device_token(&given, node)).await? {
-                return Err(refuse(link, REVOKED));
-            }
-            Some(token)
-        } else {
-            None
-        };
-        send(&link.outgoing, &Peer::Welcome { device_token });
+        send(&link.outgoing, &Peer::Welcome {});
         match receive(&link.incoming).await? {
-            Peer::Welcome { device_token } => {
+            Peer::Welcome {} => {
                 if enrolling {
                     let state = Arc::clone(&self.state);
                     smol::unblock(move || state.anchor(node, asked_by)).await?;
                 }
-                Ok(Greeted {
-                    version,
-                    contracts,
-                    enrolled: Enrolled { device_token },
-                })
+                Ok(Greeted { version, contracts })
             }
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } | Peer::Unknown => {
@@ -782,7 +759,7 @@ impl Mesh {
         &self,
         ticket: &str,
         asked_by: Option<NodeId>,
-    ) -> Result<Enrolled, MeshError> {
+    ) -> Result<(), MeshError> {
         let Ticket { address, secret } = Ticket::find(ticket).ok_or(MeshError::BadTicket)?;
         let node = address.node();
         if node == *self.state.node.as_bytes() {

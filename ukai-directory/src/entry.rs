@@ -208,21 +208,12 @@ impl SignedEntry {
 
     /// The entry, once its signature and its shape hold.
     pub fn verify(&self) -> Result<Entry, EntryError> {
-        self.verify_as(&signed_bytes(&self.payload))
-    }
-
-    /// As [`Self::verify`], for one from before there was a prefix.
-    pub(crate) fn verify_old(&self) -> Result<Entry, EntryError> {
-        self.verify_as(self.payload.as_bytes())
-    }
-
-    fn verify_as(&self, signed: &[u8]) -> Result<Entry, EntryError> {
         let entry: Entry = serde_json::from_str(&self.payload)?;
         let signature = from_hex(&self.signature)
             .map(|bytes| Signature::from_bytes(&bytes))
             .ok_or(EntryError::BadSignature)?;
         VerifyingKey::from_bytes(entry.author.as_bytes())
-            .and_then(|key| key.verify_strict(signed, &signature))
+            .and_then(|key| key.verify_strict(&signed_bytes(&self.payload), &signature))
             .map_err(|_| EntryError::BadSignature)?;
         entry.check()?;
         Ok(entry)

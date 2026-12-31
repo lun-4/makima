@@ -1256,7 +1256,7 @@ fn a_device_is_added_from_the_page() {
     assert!(width.as_f64().unwrap() > LEAST_WIDTH, "{width}");
 
     let ticket = command.to_owned();
-    let _: Enrolled = laptop.ask(&Request::Enroll { ticket });
+    laptop.ask::<()>(&Request::Enroll { ticket });
     page.wait_for_text("is one of your devices now");
     page.wait_until("document.querySelector('.dialog') === null");
 

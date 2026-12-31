@@ -12,7 +12,7 @@ use makima_storage::store::StoreError;
 use serde_json::Value as Json;
 use thiserror::Error;
 use ukai_directory::{
-    Body, Choices, Digest, Directory, EntryError, Key, Node, NodeId, SignedEntry, renew,
+    Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry,
 };
 use ukai_store::{EntryRow, OwnedSession, UkaiStore};
 
@@ -59,8 +59,6 @@ pub(crate) struct State {
     /// What this node wrote, for the mesh to spread.
     pub(crate) written: flume::Receiver<Vec<SignedEntry>>,
     write_out: flume::Sender<Vec<SignedEntry>>,
-    /// The directory had to begin anew, and others were in the old one.
-    pub(crate) has_lost_others: bool,
 }
 
 impl State {
@@ -72,24 +70,8 @@ impl State {
         let stored: Vec<SignedEntry> = stored
             .filter_map(|entry| entry.inspect_err(ignored).ok())
             .collect();
-        let renewal = renew(&stored, &key)?;
         let mut directory = Directory::new(node);
-        let is_old = renewal.is_some();
-        let renewal = renewal.unwrap_or_default();
-        directory.accept_all(stored.into_iter().chain(renewal.entries), |error| {
-            // What counts of an old one is in the renewal.
-            if !(is_old && matches!(error, EntryError::BadSignature)) {
-                ignored(&error);
-            }
-        });
-        if is_old {
-            let entries = rows(&directory.newer_than(&Digest::new()))?;
-            store.renew(&node.to_string(), &entries, &renewal.made_folders)?;
-            tracing::warn!(
-                others = renewal.others.len(),
-                "the directory of an earlier build was written anew without the other nodes"
-            );
-        }
+        directory.accept_all(stored, |error| ignored(&error));
         let (write_out, written) = flume::unbounded();
         let state = Self {
             store,
@@ -101,7 +83,6 @@ impl State {
             writing: Mutex::default(),
             written,
             write_out,
-            has_lost_others: !renewal.others.is_empty(),
         };
         if state.directory().get(&Key::Node { node }).is_none() {
             let entry = Node {
@@ -135,8 +116,7 @@ impl State {
         let (signed, result) = change(&mut next)?;
         if !signed.is_empty() {
             self.keep(&signed)?;
-            *self.directory() = next.clone();
-            self.forget_devices(&next);
+            *self.directory() = next;
         }
         Ok((signed, result))
     }
@@ -307,16 +287,9 @@ impl State {
         Ok(self.store.set_plugin_state(entry, key, value.as_deref())?)
     }
 
-    /// Lets a device say hello without being a node on the network.
-    /// `false` when it was revoked meanwhile.
-    pub(crate) fn add_device_token(&self, token: &str, node: NodeId) -> Result<bool, StateError> {
-        // A revocation takes the tokens away, before this or after it.
-        let _writing = self.writing();
-        if !self.directory().trusts(node) {
-            return Ok(false);
-        }
-        self.store.add_device_token(token, &node.to_string())?;
-        Ok(true)
+    /// Lets a browser of this machine say hello with `token`.
+    pub(crate) fn add_browser(&self, token: &str) -> Result<(), StateError> {
+        Ok(self.store.add_device_token(token, &self.node.to_string())?)
     }
 
     /// Every browser of this machine has to log in again.
@@ -334,16 +307,6 @@ impl State {
             return Ok(());
         }
         Ok(self.store.put_entries(&rows(entries)?)?)
-    }
-
-    /// Takes the tokens of devices away that were revoked. One that stays lets nobody in, as its
-    /// device is not trusted. So a failure must not hide the change, which others are to hear of.
-    fn forget_devices(&self, directory: &Directory) {
-        for node in directory.revoked() {
-            if let Err(error) = self.store.revoke_device_tokens(&node.to_string()) {
-                tracing::error!(%node, %error, "the tokens of a revoked device are still there");
-            }
-        }
     }
 }
 
@@ -418,29 +381,6 @@ mod tests {
                 "{name}"
             );
         }
-    }
-
-    /// It counts at the next start, so whoever asked and the other nodes hear of it now.
-    #[test]
-    fn a_revocation_is_told_although_a_token_stays() {
-        let root = tempfile::tempdir().unwrap();
-        let store = UkaiStore::open(root.path()).unwrap();
-        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
-        let phone = NodeId::of(&SigningKey::from_bytes(&[7; 32]));
-        let entry = Node {
-            name: "phone".to_owned(),
-            introduced_by: state.node,
-            client_only: true,
-            asked_by: None,
-        };
-        let entries = vec![(Key::Node { node: phone }, Body::Node(entry))];
-        state.write(entries).unwrap();
-        state.written.drain();
-        state.store.break_device_tokens().unwrap();
-
-        state.revoke(phone, &Choices::default()).unwrap();
-        assert!(!state.directory().trusts(phone));
-        assert_eq!(state.written.drain().flatten().count(), 1);
     }
 
     /// The stamp is the last one that a machine takes, and it is still there after a restart.

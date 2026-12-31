@@ -704,7 +704,7 @@ mod tests {
         assert_read(&[written], vec![expected]);
     }
 
-    #[test_case(json!({ "type": "welcome", "device_token": TOKEN }), PeerHeard::Welcome ; "a_welcome")]
+    #[test_case(json!({ "type": "welcome" }), PeerHeard::Welcome ; "a_welcome")]
     #[test_case(json!({ "type": "digest", "digest": [[{ "kind": "node" }, NODE, {}]] }), PeerHeard::Digest ; "a_digest")]
     #[test_case(json!({ "type": NAME, "digest": [] }), PeerHeard::Unknown ; "something_new")]
     fn a_machine_is_understood(said: serde_json::Value, expected: PeerHeard) {

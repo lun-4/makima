@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use test_case::test_case;
 use ukai_directory::{
     Body, Choices, Copy, Digest, Directory, Entry, EntryError, Key, Location, Node, NodeId,
-    Project, SignedEntry, Stamp, renew,
+    Project, SignedEntry, Stamp,
 };
 
 const NOW: u64 = 1_000_000;
@@ -1269,64 +1269,6 @@ fn without_prefix(entries: &[SignedEntry]) -> Vec<SignedEntry> {
         serde_json::from_value(signed).unwrap()
     });
     again.collect()
-}
-
-fn copy_of(project: &str, machine: u8) -> Key {
-    Key::Copy {
-        project: project.to_owned(),
-        machine: id(machine),
-    }
-}
-
-fn copied(path: &str) -> Body {
-    Body::Copy(Copy {
-        path: path.to_owned(),
-        copied_at_ms: NOW,
-        from: id(1),
-        created_by_ukai: true,
-    })
-}
-
-#[test]
-fn an_old_directory_is_written_anew_with_what_belongs_to_its_machine() {
-    let mut desk = Device::founder(1);
-    let mut laptop = desk.enroll(2);
-    desk.write(project("p"), at(1, "/p"), NOW);
-    desk.write(project("gone"), at(1, "/gone"), NOW);
-    pull(&mut laptop, &desk);
-    laptop.write(copy_of("p", 2), copied("/made here"), NOW);
-    laptop.write(project("gone"), Body::Tombstone, NOW + 1);
-    pull(&mut desk, &laptop);
-    desk.write(copy_of("p", 1), copied("/of the desk"), NOW);
-    desk.write(copy_of("q", 2), copied("/by the word of the desk"), NOW);
-    pull(&mut laptop, &desk);
-    let stamp_of = |device: &Device, wanted: &Key| -> Vec<Stamp> {
-        let digest = device.directory.digest().into_iter();
-        let stamps = digest.filter(|(key, ..)| key == wanted);
-        stamps.map(|(.., stamp)| stamp).collect()
-    };
-    let known = laptop.directory.newer_than(&Digest::new());
-    assert!(renew(&known, &key(2)).unwrap().is_none());
-
-    let renewal = renew(&without_prefix(&known), &key(2)).unwrap().unwrap();
-
-    assert_eq!(renewal.others, [id(1)]);
-    assert_eq!(renewal.made_folders, ["/made here"]);
-    let mut anew = Device::new(2);
-    for entry in renewal.entries {
-        assert_eq!(entry.verify().unwrap().author, id(2));
-        anew.directory.accept(entry).unwrap();
-    }
-    assert!(!anew.directory.trusts(id(1)));
-    assert_eq!(anew.directory.get(&project("p")), Some(&at(1, "/p")));
-    assert_eq!(anew.directory.get(&copy_of("p", 1)), None);
-    assert_eq!(anew.directory.live().count(), 3, "{:?}", anew.view());
-    // The desk may know an older word of it, and enrolls again.
-    let is_newest = |wanted: &Key| {
-        let known = stamp_of(&laptop, wanted).into_iter().max();
-        stamp_of(&anew, wanted).into_iter().max() == known
-    };
-    assert!(is_newest(&project("gone")) && is_newest(&project("p")));
 }
 
 #[test]
