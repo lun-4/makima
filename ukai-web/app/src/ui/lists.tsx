@@ -347,7 +347,7 @@ export function Machines({ ask }: { ask: Ask }) {
               <span className="name">{name}</span>
               <span className="dim path">{id.slice(0, 16)}</span>
               <span className="state">
-                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : (problem ?? "offline")]
+                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : (problem ?? "offline"), answers && problem]
                   .filter(Boolean)
                   .join(", ")}
               </span>

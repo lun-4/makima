@@ -25,7 +25,7 @@ use ukai_protocol::{Event, Invitation, NodeInfo, RevocationImpact};
 use crate::{
     qr::qr,
     server::Clients,
-    state::{State, StateError},
+    state::{CUT_OFF, State, StateError},
 };
 
 /// Of what nodes ask each other, and of how one comes in. Nodes of other versions still greet each
@@ -398,16 +398,19 @@ impl Mesh {
             .map(|node| {
                 let entry = known.get(&node);
                 let name = entry.map_or_else(|| node.to_string(), |entry| entry.name.clone());
-                let is_online = node == self.state.node || online.contains(&node);
+                let is_this = node == self.state.node;
+                let is_online = is_this || online.contains(&node);
                 let version = others.get(&node).filter(|_| !is_online);
                 let problem = version.and_then(|version| other_version(*version, &name));
+                let problem = problem.map(|problem| problem.to_string());
+                let cut_off = (is_this && directory.is_cut_off()).then(|| CUT_OFF.to_owned());
                 NodeInfo {
                     id: node.to_string(),
                     name,
                     online: is_online,
-                    this: node == self.state.node,
+                    this: is_this,
                     client_only: directory.is_phone(node),
-                    problem: problem.map(|problem| problem.to_string()),
+                    problem: problem.or(cut_off),
                 }
             })
             .collect()

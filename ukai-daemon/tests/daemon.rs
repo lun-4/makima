@@ -29,10 +29,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    MACHINE_TICKET, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network,
-    NoDaemon, OWNER_ONLY, Options, PATIENCE, PHONE_TICKET, PluginLimits, PluginOptions, REVOKED,
-    Relay, Spawner, StartError, TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
+    Address, BAD_SECRET, BUSY, CUT_OFF, Client, ClientError, Daemon, DaemonFile, LaunchRequest,
+    LaunchSpec, MACHINE_TICKET, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE,
+    NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options, PATIENCE, PHONE_TICKET, PluginLimits,
+    PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME, TOO_OLD, Web,
+    WorkerOptions, find, is_there,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -1579,6 +1580,8 @@ fn revoke_reaches_a_daemon_that_was_away() {
 }
 
 /// Whoever a revoked node let in stays if the user says so, also for a machine that comes later.
+/// The kept one trusts nobody but itself until it enrolls again: who threw out whom it came in
+/// through might be a machine of the thief.
 #[test]
 fn revoke_spares_a_node_that_the_user_keeps() {
     let (desk, phone, tablet) = (Machine::new(), Machine::new(), Machine::new());
@@ -1604,7 +1607,17 @@ fn revoke_spares_a_node_that_the_user_keeps() {
         .unwrap();
     // It is not known here where the tablet is, as the phone had let it in.
     desk_up.learn.send(tablet_up.address.clone()).unwrap();
+    let says_why = |client: &mut Client| {
+        let this = nodes(client).into_iter().find(|node| node.this).unwrap();
+        this.problem
+    };
+    wait_until(&mut at_tablet, |client| {
+        says_why(client).as_deref() == Some(CUT_OFF)
+    });
+    assert_eq!(nodes(&mut at_tablet).len(), 1);
+    enroll(&mut at_tablet, &ticket(&mut at_desk)).unwrap();
     wait_until(&mut at_desk, |client| sees_online(client, &tablet_id, true));
+    assert_eq!(says_why(&mut at_tablet), None);
 
     let laptop = Machine::new();
     let (laptop_up, mut at_laptop) = laptop.up();

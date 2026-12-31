@@ -14,6 +14,10 @@ use thiserror::Error;
 use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
 use ukai_store::{EntryRow, OwnedSession, UkaiStore};
 
+pub const CUT_OFF: &str = "every machine that this one came in through was revoked elsewhere, so it \
+    trusts only itself and whom it let in. Enroll it again: run `makima ukai invite` on a machine \
+    that you trust, then `makima ukai enroll <TICKET>` here";
+
 #[derive(Debug, Error)]
 pub enum StateError {
     #[error(transparent)]
@@ -75,6 +79,9 @@ impl State {
             .collect();
         let mut directory = Directory::new(node);
         directory.accept_all(stored, |error| ignored(&error));
+        if directory.is_cut_off() {
+            tracing::warn!("{CUT_OFF}");
+        }
         let (write_out, written) = flume::unbounded();
         let state = Self {
             store,
@@ -160,25 +167,17 @@ impl State {
     /// Takes entries from a peer and returns the ones that were news. A forged one is dropped and
     /// the others still count.
     pub(crate) fn accept(&self, entries: Vec<SignedEntry>) -> Result<Vec<SignedEntry>, StateError> {
-        let now = (self.now)();
-        let (_, (news, own)) = self.change(|directory| {
-            let before = directory.clone();
+        let (news, ()) = self.change(|directory| {
+            let was_cut_off = directory.is_cut_off();
             let news = directory.accept_all(
                 entries,
                 |error| tracing::warn!(%error, "directory entry from a peer refused"),
             );
-            let mut own = Vec::new();
-            if let Some(node) = directory.way_back(&before) {
-                tracing::info!(%node, "whoever let this machine in was revoked, going on with another");
-                let anchor = Body::Anchor { asked_by: None };
-                own.push(directory.write(Key::Anchor { node }, anchor, &self.key, now)?);
+            if directory.is_cut_off() && !was_cut_off {
+                tracing::warn!("{CUT_OFF}");
             }
-            let stored = news.iter().chain(&own).cloned().collect();
-            Ok((stored, (news, own)))
+            Ok((news, ()))
         })?;
-        if !own.is_empty() {
-            let _ = self.write_out.send(own);
-        }
         Ok(news)
     }
 

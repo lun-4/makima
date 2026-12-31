@@ -37,10 +37,10 @@
 //! 10. *Refusal.* If what I say would put me out, nothing happens. That takes a choice of mine, or
 //!     somebody who threw me out and declined what I had said about it: then we decline each other,
 //!     and nobody else is left to say who of us is right.
-//! 11. *Finding back.* If I hear that everybody I came in through is out, I come in through one I
-//!     trusted that threw one of them out and let me in, if there is exactly one. Nobody follows
-//!     whom those came in through. It does not count that I came in through a node because one who
-//!     is out asked, and nobody goes on with a phone.
+//! 11. *Cut off.* What others say never has me come in through somebody new. If I came in through
+//!     somebody and trust none of those any more, and did not throw all of them out myself, I am
+//!     cut off: whoever threw them out and let me in may be a friend of the thief. Only the user
+//!     lets me in again.
 //! 12. *Ties.* Of two words with the same stamp that one node said about the same, the one whose
 //!     hash is larger counts. What a node says it is stays, whatever it says after it.
 //!
@@ -174,16 +174,6 @@ impl Facts {
     }
 
     /// Whom `node` came in through, unless somebody who is `out` asked for that.
-    fn came_through(&self, node: usize, out: &Nodes) -> Nodes {
-        let mut came = self.by(Verb::CameThrough, node);
-        came.retain(|about| {
-            self.0[&(node, Verb::CameThrough, *about)]
-                .with
-                .is_disjoint(out)
-        });
-        came
-    }
-
     /// The steps that somebody whom I `met` took and that are open to me, and whether they lead to
     /// a phone.
     fn steps<'a>(&'a self, met: &'a Met) -> impl Iterator<Item = (usize, bool)> + 'a {
@@ -462,21 +452,13 @@ impl Facts {
         }
     }
 
-    /// Rule 11, for a node that knew only what is in `before` a moment ago.
-    fn finds_back(&self, me: usize, before: &Self) -> Option<usize> {
-        let out = self.out(me);
-        let lost = self.came_through(me, &out);
-        if lost.is_empty() || !lost.is_subset(&out) || out.contains(&me) {
-            return None;
-        }
-        let stands = |node: &usize| *node != me && !out.contains(node) && !self.is_phone(*node);
-        let let_me_in = |node: &usize| self.has(*node, Verb::LetIn, me);
-        let threw_them_out = |node: &usize| !self.by(Verb::ThrewOut, *node).is_disjoint(&lost);
-        let known = before.reach(me, &before.out(me)).machines.into_iter();
-        let found: Nodes = known
-            .filter(|node| stands(node) && threw_them_out(node) && let_me_in(node))
-            .collect();
-        found.first().copied().filter(|_| found.len() == 1)
+    /// Rule 11.
+    fn is_cut_off(&self, me: usize) -> bool {
+        let came = self.by(Verb::CameThrough, me);
+        !came.is_empty()
+            && !self.out(me).contains(&me)
+            && came.is_disjoint(&self.trusted(me))
+            && !came.is_subset(&self.by(Verb::ThrewOut, me))
     }
 }
 
@@ -641,19 +623,11 @@ impl Group {
         let mut heard: Vec<_> = entries.into_iter().zip(news).collect();
         random.shuffle(&mut heard);
         let member = &mut self.members[to];
-        let knew = member.directory.clone();
         for ((_, entry), (saying, said)) in heard {
             if !random.percent(lost) {
                 member.directory.accept(entry).unwrap();
                 member.facts.0.insert(saying, said);
             }
-        }
-        let found = member.facts.finds_back(to, &before);
-        let way_back = member.directory.way_back(&knew);
-        let way_back = way_back.map(|node| self.number(node));
-        assert_eq!(way_back, found, "finding back: {:#?}", self.log);
-        if let Some(node) = found {
-            self.say(to, Verb::CameThrough, node, None);
         }
     }
 
@@ -750,6 +724,12 @@ impl Group {
             self.numbers(trusted),
             facts.trusted(by),
             "whom {by} trusts: {:#?}",
+            self.log
+        );
+        assert_eq!(
+            directory.is_cut_off(),
+            facts.is_cut_off(by),
+            "whether {by} is cut off: {:#?}",
             self.log
         );
         let phones = directory.trusted().filter(|node| directory.is_phone(*node));

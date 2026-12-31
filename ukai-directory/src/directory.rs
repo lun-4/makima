@@ -251,24 +251,13 @@ impl Directory {
             .collect()
     }
 
-    /// Whose tickets a node came in with, but for those that somebody who is `out` had it use: a
-    /// stolen phone must not choose where a machine holds on.
-    fn anchors<'a>(
-        &'a self,
-        author: NodeId,
-        out: &'a BTreeSet<NodeId>,
-    ) -> impl Iterator<Item = NodeId> + 'a {
-        self.held
-            .iter()
-            .filter(move |((_, by), _)| *by == author)
-            .filter_map(|((key, _), held)| match (key, &held.entry.body) {
-                (Key::Anchor { node }, Body::Anchor { asked_by })
-                    if asked_by.is_none_or(|asker| !out.contains(&asker)) =>
-                {
-                    Some(*node)
-                }
-                _ => None,
-            })
+    /// Whose tickets the owner came in with.
+    fn came_through(&self) -> impl Iterator<Item = NodeId> {
+        let own = self.held.keys().filter(|(_, author)| *author == self.owner);
+        own.filter_map(|(key, _)| match key {
+            Key::Anchor { node } => Some(*node),
+            _ => None,
+        })
     }
 
     /// Whether the owner trusts `node` for good already, by its own word or at the wish of the same
@@ -281,36 +270,24 @@ impl Directory {
         })
     }
 
-    /// Who the owner is to trust from now on because everybody that it came in through was revoked
-    /// since `before`. The one who did that may have kept the owner, and has no way to be reached.
+    /// Whether the owner trusts none of those it came in through any more, and not because it
+    /// revoked them itself. It then trusts only itself and whom it let in, until the user enrolls it
+    /// again.
     ///
-    /// Only somebody that `before` trusted can be it, who threw one of them out and let the owner in
-    /// again: the user chose that there. Whom those had come in through may be a friend of the thief,
-    /// and so may one of several. Then the user has to enroll again.
+    /// Nothing that others say brings it back by itself. Whoever revoked them and let the owner in
+    /// may be a machine of the thief that did so before the user could, and that looks the same as
+    /// the user keeping the owner.
     #[must_use]
-    pub fn way_back(&self, before: &Self) -> Option<NodeId> {
-        let lost: BTreeSet<NodeId> = self.anchors(self.owner, &self.revoked).collect();
-        if lost.is_empty() || !lost.is_subset(&self.revoked) || self.revoked.contains(&self.owner) {
-            return None;
-        }
-        let stands = |node: &NodeId| {
-            *node != self.owner && !self.revoked.contains(node) && self.is_machine(*node)
+    pub fn is_cut_off(&self) -> bool {
+        let came_through: Vec<NodeId> = self.came_through().collect();
+        let revoked_here = |node: &NodeId| {
+            let own = (Key::Revocation { node: *node }, self.owner);
+            self.held.contains_key(&own)
         };
-        let let_us_in = |node: &NodeId| {
-            let entry = (Key::Node { node: self.owner }, *node);
-            self.held.contains_key(&entry)
-        };
-        let threw_out = |node: &NodeId| {
-            let mut revoked = self.revocations_by(*node);
-            revoked.any(|target| lost.contains(&target))
-        };
-        let mut found = before
-            .machines
-            .iter()
-            .copied()
-            .filter(|node| stands(node) && threw_out(node) && let_us_in(node));
-        let first = found.next();
-        first.filter(|_| found.next().is_none())
+        !came_through.is_empty()
+            && !self.revoked.contains(&self.owner)
+            && !came_through.iter().any(|node| self.trusts(*node))
+            && !came_through.iter().all(revoked_here)
     }
 
     /// Writes an entry as the owner of `key`. The caller stores and spreads the result.

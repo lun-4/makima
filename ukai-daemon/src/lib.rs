@@ -33,7 +33,7 @@ pub use self::{
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     projects::{NoAnswer, ProjectError},
     server::{Daemon, NOT_FROM_ELSEWHERE, Network, OWNER_ONLY, Options, StartError, Web},
-    state::Now,
+    state::{CUT_OFF, Now},
     threads::{
         Attachment, BUSY, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,
         RESTS, SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
