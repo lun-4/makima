@@ -642,6 +642,12 @@ impl History {
         }
     }
 
+    pub(crate) fn run_cost(&self) -> f64 {
+        self.journal
+            .as_ref()
+            .map_or(0.0, |(_, journal)| journal.run_cost())
+    }
+
     pub(crate) fn record_usage(&self, model: &ModelId, usage: TokenUsage, cost: Option<f64>) {
         if let Some((_, journal)) = &self.journal {
             journal.record_usage(model, usage, cost);

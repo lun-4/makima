@@ -60,6 +60,7 @@ const COMPLETION_RECOVERY_EXHAUSTED: &str =
     "required output recovery exhausted before output was reported";
 const INSTRUCTION_BUDGET_EXHAUSTED: &str =
     "The request budget was exhausted before all accepted instructions reached the provider.";
+const BUDGET_SPENT: &str = "the run reached its spending cap";
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
 const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
@@ -863,6 +864,26 @@ impl<'h> Agent<'h> {
         }
     }
 
+    /// A request that was sent cannot be taken back, so the cap stops the next
+    /// one. All agents of the run share it, and what they have in flight when
+    /// it is reached still lands on top.
+    fn check_budget(&self) -> Result<(), AgentError> {
+        let Some(max) = self.config.max_budget_usd else {
+            return Ok(());
+        };
+        let spent = match self.temporary_usage() {
+            Some(temporary) => temporary.run_cost(),
+            None => self.history.run_cost(),
+        };
+        if spent < max {
+            return Ok(());
+        }
+        warn!(spent, max, agent_id = %self.agent_id, "spending cap reached");
+        Err(AgentError::Config {
+            message: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
+        })
+    }
+
     fn is_suspended(&self) -> bool {
         self.cancel_reason_source
             .as_ref()
@@ -933,6 +954,7 @@ impl<'h> Agent<'h> {
                 }
                 TurnProgress::Done(DoneReason::EndTurn)
             } else {
+                self.check_budget()?;
                 self.turn().await?
             };
             match progress {

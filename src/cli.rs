@@ -19,6 +19,7 @@ use makima_cli::storage_setup::{
 };
 
 pub const STORE_FLAG: &str = "--storage-server";
+const BUDGET_ERR: &str = "must be a number of US dollars above 0";
 
 pub fn flag_name(arg: &str) -> &str {
     arg.split_once('=').map_or(arg, |(name, _)| name)
@@ -144,6 +145,11 @@ pub struct Cli {
     #[arg(long)]
     pub max_turns: Option<u32>,
 
+    /// US dollars a headless run may spend. Once its agents together reach
+    /// it, no new request is sent and the run fails.
+    #[arg(long, value_name = "USD", value_parser = parse_budget)]
+    pub max_budget_usd: Option<f64>,
+
     /// Seconds a headless run waits for background calls while no agent runs
     /// a turn, before it interrupts them and exits; 0 waits without a limit.
     /// Overrides `agent.background_wait_timeout_secs`
@@ -200,8 +206,6 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub json_schema: Option<String>,
     #[arg(long, hide = true)]
-    pub max_budget_usd: Option<String>,
-    #[arg(long, hide = true)]
     pub thinking: Option<String>,
     #[arg(long, hide = true)]
     pub thinking_display: Option<String>,
@@ -257,6 +261,7 @@ impl Cli {
             session_id: _,
             fork_session: _,
             max_turns: _,
+            max_budget_usd: _,
             permission_mode: _,
             include_partial_messages: _,
             permission_prompt_tool: _,
@@ -273,7 +278,6 @@ impl Cli {
             max_thinking_tokens: _,
             effort: _,
             json_schema: _,
-            max_budget_usd: _,
             thinking: _,
             thinking_display: _,
         } = self;
@@ -340,7 +344,6 @@ impl Cli {
             ("max-thinking-tokens", self.max_thinking_tokens.is_some()),
             ("effort", self.effort.is_some()),
             ("json-schema", self.json_schema.is_some()),
-            ("max-budget-usd", self.max_budget_usd.is_some()),
             ("thinking", self.thinking.is_some()),
             ("thinking-display", self.thinking_display.is_some()),
         ];
@@ -553,6 +556,16 @@ pub enum AuthAction {
 /// snake_case.
 pub fn tool_name_forms(name: &str) -> [String; 2] {
     [name.to_owned(), snake_case(name)]
+}
+
+/// A cap of zero, or one that is no number, would never let a run start or
+/// never stop it.
+fn parse_budget(value: &str) -> Result<f64, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|usd: &f64| usd.is_finite() && *usd > 0.0)
+        .ok_or_else(|| BUDGET_ERR.to_owned())
 }
 
 fn snake_case(name: &str) -> String {

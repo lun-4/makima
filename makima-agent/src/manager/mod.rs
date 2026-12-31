@@ -355,6 +355,12 @@ impl TemporaryUsage {
             .collect()
     }
 
+    pub(crate) fn run_cost(&self) -> f64 {
+        self.manager
+            .upgrade()
+            .map_or(0.0, |manager| manager.journal.run_cost())
+    }
+
     pub(crate) fn charge(
         &self,
         model: &ModelId,
