@@ -1158,17 +1158,17 @@ fn a_code_lets_in_only_what_it_was_made_for(is_phone: bool) {
     desk_up.stop();
 }
 
-/// Wherever the newcomer is cut off, the code that it used is spent, and it gets in with a new one.
+/// Wherever the newcomer is cut off, it gets in with the code that it used, and nobody else does.
 #[test_case(0 ; "before its hello was answered")]
 #[test_case(1 ; "before it was welcomed")]
 #[test_case(2 ; "before it knew the directory")]
-fn an_enrollment_that_broke_off_goes_on_with_a_new_code(heard: usize) {
+fn an_enrollment_that_broke_off_goes_on_with_the_same_code(heard: usize) {
     let desk = Machine::new();
     let (desk_up, mut at_desk) = desk.up();
-    let spent = ticket(&mut at_desk);
+    let used = ticket(&mut at_desk);
     let newcomer = Actor::new(9);
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(&newcomer, Some(copies::secret_of(&spent))));
+    say(&link, &hello(&newcomer, Some(copies::secret_of(&used))));
     for _ in 0..heard {
         hear(&link);
     }
@@ -1180,16 +1180,19 @@ fn an_enrollment_that_broke_off_goes_on_with_a_new_code(heard: usize) {
     link.streams.cut();
     drop(link);
 
-    let again = |ticket: &str| {
-        let link = newcomer.dial(&desk_up);
-        say(&link, &hello(&newcomer, Some(copies::secret_of(ticket))));
+    let again = |actor: &Actor| {
+        let link = actor.dial(&desk_up);
+        say(&link, &hello(actor, Some(copies::secret_of(&used))));
         assert_eq!(hear(&link)["type"], "hello");
         hear(&link)
     };
-    assert_eq!(again(&spent)["reason"], BAD_SECRET);
-    let welcome = again(&ticket(&mut at_desk));
+    let other = Actor::new(8);
+    assert_eq!(again(&other)["reason"], BAD_SECRET);
+    let welcome = again(&newcomer);
     assert_eq!(welcome["type"], "welcome", "{welcome}");
-    drop((newcomer, at_desk));
+    assert_eq!(again(&other)["reason"], BAD_SECRET);
+    assert_eq!(nodes(&mut at_desk).len(), 2);
+    drop((newcomer, other, at_desk));
     desk_up.stop();
 }
 
@@ -1659,10 +1662,10 @@ fn revoke_spares_a_node_that_the_user_keeps() {
     enroll(&mut at_tablet, &used).unwrap();
     wait_until(&mut at_desk, |client| sees_online(client, &tablet_id, true));
     assert_eq!(says_why(&mut at_tablet), None);
-    refused(&mut at_tablet, &used);
 
     let laptop = Machine::new();
     let (laptop_up, mut at_laptop) = laptop.up();
+    refused(&mut at_laptop, &used);
     join(&mut at_desk, &mut at_laptop);
     laptop_up.learn.send(tablet_up.address.clone()).unwrap();
     wait_until(&mut at_laptop, |client| {

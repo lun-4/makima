@@ -221,7 +221,7 @@ pub(crate) struct Arrival {
     report: Option<flume::Sender<Result<(), MeshError>>>,
 }
 
-/// An unused invitation: one secret that lets in a phone, and one that lets in a machine.
+/// An invitation: one secret that lets in a phone, and one that lets in a machine.
 #[derive(Clone)]
 struct Invited {
     expires_ms: u64,
@@ -229,9 +229,13 @@ struct Invited {
     asked_by: Option<NodeId>,
     phone: String,
     machine: String,
+    /// The node that used it. It may come again with it until it expires, as a link may break
+    /// before the node heard that it was let in.
+    taken_by: Option<NodeId>,
 }
 
-/// Unused invitations, each under both of its secrets. Whichever is used spends both.
+/// Invitations that did not expire, each under both of its secrets. Whichever is used spends both,
+/// for every node but the one that used it.
 #[derive(Default)]
 struct Tickets(BTreeMap<String, Invited>);
 
@@ -241,15 +245,20 @@ impl Tickets {
         self.give_back(invited);
     }
 
-    /// Takes the whole invitation of `secret`, if it is `good` and lets in what the newcomer signed
-    /// that it is. One that lets in the other kind stays as it was.
+    /// Takes the whole invitation of `secret` for `node`, if it is `good` and lets in what the
+    /// newcomer signed that it is. One that lets in the other kind stays as it was. Gives the
+    /// invitation as it was before, for [`Self::give_back`].
     fn take(
         &mut self,
         secret: &str,
+        node: NodeId,
         client_only: bool,
         good: impl FnOnce(&Invited) -> bool,
     ) -> Result<Invited, &'static str> {
         let invited = self.0.get(secret).ok_or(BAD_SECRET)?;
+        if invited.taken_by.is_some_and(|taker| taker != node) {
+            return Err(BAD_SECRET);
+        }
         let is_good = good(invited);
         let lets_in_a_phone = invited.phone == secret;
         // What the device signs is up to whoever holds the code. What the code is for is not.
@@ -263,9 +272,17 @@ impl Tickets {
         let invited = self.0.remove(secret).ok_or(BAD_SECRET)?;
         self.0.remove(&invited.phone);
         self.0.remove(&invited.machine);
-        is_good.then_some(invited).ok_or(BAD_SECRET)
+        if !is_good {
+            return Err(BAD_SECRET);
+        }
+        self.give_back(Invited {
+            taken_by: Some(node),
+            ..invited.clone()
+        });
+        Ok(invited)
     }
 
+    /// Puts an invitation back as it was.
     fn give_back(&mut self, invited: Invited) {
         for secret in [&invited.phone, &invited.machine] {
             self.0.insert(secret.clone(), invited.clone());
@@ -740,7 +757,7 @@ impl Mesh {
             };
             let taken = tickets
                 .lock_unpoisoned()
-                .take(&secret, client_only, is_good);
+                .take(&secret, node, client_only, is_good);
             let invited = match taken {
                 Ok(invited) => invited,
                 Err(reason) => return Ok(Err(reason)),
@@ -826,6 +843,7 @@ impl Mesh {
             asked_by,
             phone: phone.clone(),
             machine: machine.clone(),
+            taken_by: None,
         };
         self.tickets.lock_unpoisoned().add(invited, now);
         let ticket = |secret| {
@@ -914,6 +932,8 @@ mod tests {
     const PHONE: &str = "phone";
     const MACHINE: &str = "machine";
     const NOW: u64 = 0;
+    const NEWCOMER: NodeId = NodeId::from_bytes([1; 32]);
+    const OTHER: NodeId = NodeId::from_bytes([2; 32]);
 
     fn tickets() -> Tickets {
         let mut tickets = Tickets::default();
@@ -922,6 +942,7 @@ mod tests {
             asked_by: None,
             phone: PHONE.to_owned(),
             machine: MACHINE.to_owned(),
+            taken_by: None,
         };
         tickets.add(invited, NOW);
         tickets
@@ -938,27 +959,51 @@ mod tests {
         (second, second_is_phone): (&str, bool),
     ) {
         let mut tickets = tickets();
-        assert!(tickets.take(first, first_is_phone, good).is_ok());
-        let refused = tickets.take(second, second_is_phone, good).err();
+        assert!(tickets.take(first, NEWCOMER, first_is_phone, good).is_ok());
+        let refused = tickets.take(second, OTHER, second_is_phone, good).err();
         assert_eq!(refused, Some(BAD_SECRET));
     }
 
     #[test]
     fn a_code_for_the_other_kind_spends_nothing() {
         let mut tickets = tickets();
-        assert_eq!(tickets.take(PHONE, false, good).err(), Some(PHONE_TICKET));
         assert_eq!(
-            tickets.take(MACHINE, true, good).err(),
+            tickets.take(PHONE, NEWCOMER, false, good).err(),
+            Some(PHONE_TICKET)
+        );
+        assert_eq!(
+            tickets.take(MACHINE, NEWCOMER, true, good).err(),
             Some(MACHINE_TICKET)
         );
-        assert!(tickets.take(MACHINE, false, good).is_ok());
+        assert!(tickets.take(MACHINE, NEWCOMER, false, good).is_ok());
     }
 
     #[test]
     fn an_invitation_that_is_given_back_lets_in_either_kind() {
         let mut tickets = tickets();
-        let invited = tickets.take(PHONE, true, good).ok().unwrap();
+        let invited = tickets.take(PHONE, NEWCOMER, true, good).ok().unwrap();
         tickets.give_back(invited);
-        assert!(tickets.take(MACHINE, false, good).is_ok());
+        assert!(tickets.take(MACHINE, OTHER, false, good).is_ok());
+    }
+
+    /// The link may have broken before it heard that it was let in.
+    #[test]
+    fn whoever_used_an_invitation_may_use_it_again_and_nobody_else() {
+        let mut tickets = tickets();
+        assert!(tickets.take(PHONE, NEWCOMER, true, good).is_ok());
+        assert!(tickets.take(PHONE, NEWCOMER, true, good).is_ok());
+        assert_eq!(
+            tickets.take(PHONE, OTHER, true, good).err(),
+            Some(BAD_SECRET)
+        );
+        let expired = |_: &Invited| false;
+        assert_eq!(
+            tickets.take(PHONE, NEWCOMER, true, expired).err(),
+            Some(BAD_SECRET)
+        );
+        assert_eq!(
+            tickets.take(PHONE, NEWCOMER, true, good).err(),
+            Some(BAD_SECRET)
+        );
     }
 }
