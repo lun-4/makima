@@ -25,7 +25,7 @@ use super::plugins;
 use super::terminal::Tui;
 use super::{
     ANSWER, BROKEN_INIT, HOME_ENV, Home, Host, PORT_ENV, PROMPT, Place, READY, Turn, WAITS, YOLO,
-    has_database_open, is_running, poll_until, signal, until_there,
+    can_look_into_workers, has_database_open, is_running, poll_until, signal, until_there,
 };
 
 pub(super) const MODEL_ARG: &str = "--model=mock/slow";
@@ -520,6 +520,9 @@ fn flags_and_environment_go_along_as_far_as_they_hold() {
     const RULE: &str = "only ever, read";
     const SHELL_ONLY: &str = "SHELL_ONLY";
     const SECRET: &str = "a-secret-of-the-shell";
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     let host = Host::start(&home.place);
     let added = format!("--append-system-prompt={RULE}");
@@ -560,6 +563,9 @@ fn flags_and_environment_go_along_as_far_as_they_hold() {
 /// Its project may have a sandbox of its own.
 #[test]
 fn a_session_from_below_a_project_belongs_to_it() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = plugins::home();
     let host = Host::start(&home.place);
     let mut cli = plugins::Cli::new(&home);
@@ -669,6 +675,9 @@ fn task_id(request: &str) -> String {
 
 #[test]
 fn rc_mid_turn() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     home.set_init(YOLO);
     let host = Host::start(&home.place);

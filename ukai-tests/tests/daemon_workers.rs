@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use event_listener::Listener;
 use flume::RecvTimeoutError;
 use makima_agent::RESTART_TOOL_INTERRUPTION;
+use makima_cli::storage_setup;
 use makima_domain::id::MakimaId;
 use makima_protocol::hello::PROTOCOL_VERSION;
 use makima_protocol::method::{JOURNAL, QUESTION, SUBSCRIBE};
@@ -94,6 +95,10 @@ const HOMES_PER_TEST: u16 = 8;
 const HOMES_IN: &str = "/tmp";
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
+/// The capability of the kernel to look into any process.
+const CAP_SYS_PTRACE: u32 = 19;
+const HIDDEN_WORKERS: &str = "left out: the workers are in a PID namespace of their own, as in a container, and hide from a \
+     test without CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE)";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(10);
@@ -904,6 +909,19 @@ fn signal(pid: u32, signal: i32) {
     assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// A worker in a PID namespace of its own keeps the other processes of its user out
+/// (`take_owned_token`). Only `CAP_SYS_PTRACE` lets a test look into it then.
+fn can_look_into_workers() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let effective = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+    let effective = u64::from_str_radix(effective.unwrap().trim(), 16).unwrap();
+    let can = !storage_setup::is_in_pid_namespace() || effective & 1 << CAP_SYS_PTRACE != 0;
+    if !can {
+        eprintln!("{HIDDEN_WORKERS}");
+    }
+    can
+}
+
 fn open_files(pid: u32) -> Vec<PathBuf> {
     fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
@@ -1062,6 +1080,9 @@ fn daemon_process() {
 
 #[test]
 fn db_modes() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     let host = Host::start(&home.place);
     let (session, turn) = host.asking(&home);

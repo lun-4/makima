@@ -176,6 +176,9 @@ pub(super) fn mark(host: &Host, session: &str) -> Option<String> {
 
 #[test]
 fn spawner_swap() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
@@ -399,6 +402,9 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case("return {", "could not be applied" ; "the file does not parse")]
 #[test_case("error 'no composition'", "no composition" ; "the file does not evaluate")]
 fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     write(&home, "plugins/greedy.luau", &greedy());
     write(&home, "plugins/torn.luau", "return {");
@@ -456,6 +462,9 @@ fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
 
 #[test]
 fn recovery_waits_for_the_spawner_of_the_user() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     compose(&home, &replaced("", ""));
     let host = Host::start(&home.place);
@@ -481,6 +490,9 @@ fn recovery_waits_for_the_spawner_of_the_user() {
 /// The spawner of the user is known then, so it goes on as it was.
 #[test]
 fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let good = replaced("", "");
     compose(&home, &good);
@@ -537,6 +549,9 @@ fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
 /// The folder with the configuration may not be there yet when the daemon starts.
 #[test]
 fn a_daemon_that_misses_the_file_starts_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let good = replaced("", "");
     compose(&home, &good);
@@ -595,6 +610,9 @@ fn a_daemon_that_misses_the_file_starts_no_worker() {
 
 #[test]
 fn realm_spawner() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
@@ -683,6 +701,9 @@ fn realm_spawner() {
 /// The user may count on a sandbox, so a file that never ran starts nothing.
 #[test]
 fn a_daemon_that_starts_with_a_broken_composition_starts_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     compose(&home, "return {");
     let host = Host::start(&home.place);
@@ -1070,6 +1091,9 @@ fn a_plugin_operates_threads_within_its_narrowing() {
 
 #[test]
 fn reload_plugins_watch_reloads_what_changed() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let marked = |mark: &str| replaced(&format!("mark = '{mark}'"), "");
     compose(&home, &marked("one"));
