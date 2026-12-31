@@ -39,7 +39,11 @@ fn rows(entries: &[SignedEntry]) -> Result<Vec<EntryRow>, StateError> {
             Body::Kind { .. } => serde_json::to_string(&(&entry.key, &entry.body))?,
             _ => serde_json::to_string(&entry.key)?,
         };
-        Ok((slot, entry.author.to_string(), serde_json::to_string(signed)?))
+        Ok((
+            slot,
+            entry.author.to_string(),
+            serde_json::to_string(signed)?,
+        ))
     });
     rows.collect()
 }

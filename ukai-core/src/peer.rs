@@ -269,7 +269,10 @@ mod tests {
 
     #[test]
     fn the_entry_that_counts_stays_in_whatever_order_they_come() {
-        let twins = [entry("a", 10, 1, "zzz"), entry("a", 10, 1, "at the same time")];
+        let twins = [
+            entry("a", 10, 1, "zzz"),
+            entry("a", 10, 1, "at the same time"),
+        ];
         let twin = twins.iter().max_by_key(|twin| EntryHash::of(&twin.payload));
         let other = entry("b", 1, 0, "other");
         let old = entry("a", 9, 9, "old");
@@ -288,7 +291,10 @@ mod tests {
     #[test]
     fn both_that_a_node_said_it_is_stay() {
         let mut known = BTreeMap::new();
-        merge(&mut known, vec![kind("a", true), kind("a", false), kind("a", true)]);
+        merge(
+            &mut known,
+            vec![kind("a", true), kind("a", false), kind("a", true)],
+        );
         assert_eq!(known.len(), 2);
     }
 
