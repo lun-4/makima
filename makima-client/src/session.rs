@@ -2577,8 +2577,8 @@ impl Session {
             }
             let agent = shown.unwrap_or_default();
             self.items.show(&self.journal, &mut self.calls, parts);
-            let writer = self.items.live_writer(&self.journal);
-            self.lives.written_by(writer);
+            let writers = self.items.live_writers(&self.journal);
+            self.lives.written_by(writers);
             self.lives.show(&agent, parts);
             self.setups.show(&agent, parts);
             self.surfaces.show(&agent, parts);

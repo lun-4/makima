@@ -15,7 +15,7 @@ use crate::{
     connection::Call,
     journal::{Change, Journal, Piece},
     view::{Item, MadeCall, Milestone, SessionPart, ToolState},
-    writers::{Writer, Writers},
+    writers::{Names, Writer, Writers},
 };
 
 /// Of one step.
@@ -193,14 +193,12 @@ impl Items {
     }
 
     /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by).
-    pub(crate) fn live_writer(&mut self, journal: &Journal) -> Option<String> {
+    pub(crate) fn live_writers(&mut self, journal: &Journal) -> Names {
         let agent = self.agent(journal).to_owned();
-        let generation = journal.generation(&agent)?;
-        self.writers.name(Writer {
-            agent,
-            is_thinking: false,
-            generation,
-        })
+        let Some(generation) = journal.generation(&agent) else {
+            return Names::default();
+        };
+        self.writers.names(&agent, generation)
     }
 
     /// As it is shown now.
@@ -775,6 +773,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_wrote_is_named_once_the_name_is_there() {
         const NAME: &str = "slow";
+        const THINKS: &str = "slow thinks";
         let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
             "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
         let config =
@@ -814,7 +813,17 @@ pub(crate) mod tests {
         assert_eq!(session.step(), 2);
         let name = Some(NAME.to_owned());
         assert_eq!(writers(&session), [name.clone(), name.clone()]);
-        assert_eq!(session.items.live_writer(&session.journal), name);
+        let live = session.items.live_writers(&session.journal);
+        assert_eq!((live.text, live.thinking), (name.clone(), None));
+        let (thinker, call) = session.items.ask_writers(&session.journal).remove(0);
+        let params = LabelParams {
+            label: MessageLabel::Thinking,
+            ..params
+        };
+        assert_eq!(call, Call::new(MESSAGE_LABEL, &params));
+        session.items.named(thinker, Some(THINKS.to_owned()));
+        let live = session.items.live_writers(&session.journal);
+        assert_eq!(live.thinking.as_deref(), Some(THINKS));
         session.items.names_changed(false);
         assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
         session.items.lost();

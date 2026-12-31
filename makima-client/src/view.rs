@@ -256,7 +256,10 @@ pub struct Live {
     pub is_anew: bool,
     pub text: String,
     pub thinking: String,
+    /// What plugins call the agent for its text.
     pub writer: Option<String>,
+    /// And for its thoughts.
+    pub thinker: Option<String>,
     /// The names of calls that it writes.
     pub coming: Vec<String>,
     /// The provider failed, and is asked again.

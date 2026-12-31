@@ -28,6 +28,7 @@ use crate::{
     session::Word,
     view::{Live, SessionPart, Status},
     wire::{Happened, Happening, TurnOutcome},
+    writers::Names,
 };
 
 /// Stands for what was written while the link was gone. No worker says it again.
@@ -73,7 +74,7 @@ pub(crate) struct Told {
     thinking: usize,
     coming: Vec<String>,
     retry: Option<String>,
-    writer: Option<String>,
+    writers: Names,
     status: Status,
 }
 
@@ -104,7 +105,7 @@ pub(crate) struct Lives {
     was_ready: bool,
     /// Agents beside which a command of the user runs. It can be stopped like a turn.
     shells: BTreeSet<String>,
-    writer: Option<String>,
+    writers: Names,
     has_plan: bool,
     told: Told,
 }
@@ -415,23 +416,23 @@ impl Lives {
     }
 
     /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.
-    pub(crate) fn written_by(&mut self, writer: Option<String>) {
-        self.writer = writer;
+    pub(crate) fn written_by(&mut self, writers: Names) {
+        self.writers = writers;
     }
 
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
         let mut told = mem::take(&mut self.told);
-        let writer = self.writer.clone();
-        self.tell(agent, writer, &mut told, parts);
+        let writers = self.writers.clone();
+        self.tell(agent, writers, &mut told, parts);
         self.told = told;
     }
 
-    /// As [`Self::show`], for a screen that has `told` and calls the agent `writer`.
+    /// As [`Self::show`], for a screen that has `told` and calls the agent as `writers` say.
     pub(crate) fn tell(
         &mut self,
         agent: &str,
-        writer: Option<String>,
+        writers: Names,
         told: &mut Told,
         parts: &mut Vec<SessionPart>,
     ) {
@@ -452,19 +453,20 @@ impl Lives {
         let coming: Vec<String> = coming.collect();
         let is_longer = writing.text.len() > told.text || writing.thinking.len() > told.thinking;
         let is_written = !writing.text.is_empty() || !writing.thinking.is_empty();
-        let writer = writer.filter(|_| is_written);
+        let writers = if is_written { writers } else { Names::default() };
         let is_other = coming != told.coming || writing.retry != told.retry;
-        if is_anew || is_longer || is_other || writer != told.writer {
+        if is_anew || is_longer || is_other || writers != told.writers {
             parts.push(SessionPart::Live(Live {
                 is_anew,
                 text: writing.text[told.text..].to_owned(),
                 thinking: writing.thinking[told.thinking..].to_owned(),
-                writer: writer.clone(),
+                writer: writers.text.clone(),
+                thinker: writers.thinking.clone(),
                 coming: coming.clone(),
                 retry: writing.retry.clone(),
             }));
             (told.text, told.thinking) = (writing.text.len(), writing.thinking.len());
-            (told.coming, told.writer) = (coming, writer);
+            (told.coming, told.writers) = (coming, writers);
             told.retry.clone_from(&writing.retry);
         }
         let failure = self.failures.get(agent);
@@ -1191,10 +1193,14 @@ mod tests {
     fn a_name_that_comes_later_is_told() {
         let mut lives = lives(&[text("Hello")]);
         show(&mut lives, ROOT);
-        lives.written_by(Some("slow".to_owned()));
-        let writer = Some("slow".to_owned());
+        let writers = Names {
+            text: Some("slow".to_owned()),
+            thinking: Some("slow thinks".to_owned()),
+        };
+        lives.written_by(writers.clone());
         let named = Live {
-            writer,
+            writer: writers.text,
+            thinker: writers.thinking,
             ..live(false, "")
         };
         assert_eq!(show(&mut lives, ROOT).0, Some(named));
