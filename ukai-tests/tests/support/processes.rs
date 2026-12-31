@@ -158,19 +158,20 @@ mod os {
             count.try_into().map_err(io::Error::other)?,
         ))
         .map_err(io::Error::other)?;
-        let mut parts = rest
-            .split(|byte| *byte == 0)
-            .filter(|part| !part.is_empty());
-        let _program = parts.next();
-        let ended = |parts: &mut dyn Iterator<Item = &[u8]>| {
-            parts.fold(Vec::new(), |mut all, part| {
-                all.extend_from_slice(part);
-                all.push(0);
-                all
-            })
-        };
-        let arguments = ended(&mut parts.by_ref().take(count));
-        Ok((arguments, ended(&mut parts)))
+        // The path of the program, the zero bytes that pad it, then `count` arguments and the variables.
+        let program = rest.iter().position(|byte| *byte == 0).unwrap_or(rest.len());
+        let padding = rest[program..].iter().take_while(|byte| **byte == 0).count();
+        let mut parts = rest[program + padding..].split(|byte| *byte == 0);
+        let arguments = ended(parts.by_ref().take(count));
+        Ok((arguments, ended(parts.filter(|part| !part.is_empty()))))
+    }
+
+    fn ended<'a>(parts: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+        parts.fold(Vec::new(), |mut all, part| {
+            all.extend_from_slice(part);
+            all.push(0);
+            all
+        })
     }
 
     pub fn environment(pid: u32) -> io::Result<Vec<u8>> {
@@ -251,6 +252,12 @@ mod os {
             .args(["-n", "-P", "-F", "n", "-p", &pid.to_string()])
             .output()
             .unwrap();
+        assert!(
+            listed.status.success(),
+            "{LSOF} could not list the files of {pid} ({}): {}",
+            listed.status,
+            String::from_utf8_lossy(&listed.stderr)
+        );
         let listed = String::from_utf8_lossy(&listed.stdout);
         let names = listed
             .lines()
