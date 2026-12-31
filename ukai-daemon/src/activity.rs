@@ -333,6 +333,7 @@ mod tests {
             presentation: 0,
             queue: Vec::new(),
             background_calls: 0,
+            missed_text: false,
         };
         change(&mut input);
         Work::of(&input)

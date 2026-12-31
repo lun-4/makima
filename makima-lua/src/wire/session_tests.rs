@@ -98,14 +98,17 @@ impl Fixture {
                 .unwrap();
         let (stream, raw) = flume::unbounded();
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
-        let client =
-            TypedClient::from(smol::block_on(self.port.open_for_test(id.into(), source)).unwrap());
         Open {
-            client,
+            client: self.follow(id, source.clone()),
             stream,
             root,
+            source,
             _manager: manager,
         }
+    }
+
+    fn follow(&self, id: &str, source: SessionSource) -> TypedClient {
+        TypedClient::from(smol::block_on(self.port.open_for_test(id.into(), source)).unwrap())
     }
 }
 
@@ -113,6 +116,7 @@ struct Open {
     client: TypedClient,
     stream: flume::Sender<Envelope>,
     root: AgentRef,
+    source: SessionSource,
     _manager: AgentManagerHandle,
 }
 
@@ -263,6 +267,31 @@ fn a_result_of_a_child_comes_between_the_answers() {
     let mut told: Vec<&str> = told.collect();
     told.dedup();
     assert_eq!(told, ["text", "complete", "result", "text"]);
+}
+
+#[test_case(0, false ; "before_an_answer")]
+#[test_case(1, true ; "in_the_middle_of_one")]
+#[test_case(2, false ; "after_it")]
+fn a_client_hears_whether_it_came_in_the_middle_of_an_answer(heard: usize, is_missed: bool) {
+    let session = Fixture::new(false).open(SESSION);
+    let complete = events()
+        .into_iter()
+        .find(|event| matches!(event, AgentEvent::TurnComplete(_)));
+    let answer = [
+        AgentEvent::TextDelta {
+            text: TEXT.to_owned(),
+        },
+        complete.unwrap(),
+    ];
+    for event in answer.into_iter().take(heard) {
+        session.send(event);
+        session.next();
+    }
+    let other = Fixture::new(false);
+    let client = other.follow(SESSION, session.source.clone());
+    let _ = client.sync().recv();
+    let state = client.input(session.root.id()).unwrap();
+    assert_eq!(state.missed_text, is_missed);
 }
 
 fn events() -> Vec<AgentEvent> {

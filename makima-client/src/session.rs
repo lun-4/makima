@@ -1061,6 +1061,9 @@ impl Session {
             SESSION_INPUT => {
                 if let Some(standing) = read::<Standing>(out, method, params) {
                     let is_idle = standing.status == IDLE;
+                    if standing.missed_text {
+                        self.lives.began_before(&standing.agent);
+                    }
                     self.lives.stands(&standing.agent, is_idle);
                     if is_idle {
                         let change = self.journal.rests(&standing.agent);

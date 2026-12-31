@@ -10,7 +10,8 @@
 //! - Of one that broke off, the record may lack thoughts, text and calls, or none comes. So it stays
 //!   here until its turn has a record, and then all of it goes to the journal, which knows what it lacks.
 //! - A retry voids the text, thoughts and calls of that try.
-//! - After a lost link the text goes on behind a mark for what was missed.
+//! - After a lost link, or when the worker says that an answer began before the subscription, the text
+//!   goes on behind a mark for what was missed.
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
 //! - Why a turn failed is also in the journal, in the `state` record with the change `turn`, for
 //!   whoever was away.
@@ -92,7 +93,7 @@ pub(crate) struct Lives {
     unsaid: Vec<(String, Unsaid)>,
     /// The journal has the end of their turn, and no other one since.
     ended: BTreeSet<String>,
-    /// They may have written something while the link was gone.
+    /// They may have written something while the link was gone, or before the subscription.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
     /// Of the whole session, for as long as it is so.
@@ -332,10 +333,16 @@ impl Lives {
     pub(crate) fn stands(&mut self, agent: &str, is_idle: bool) {
         if is_idle {
             self.working.remove(agent);
+            self.missed.remove(agent);
             self.leave(agent);
         } else {
             self.working.insert(agent.to_owned());
         }
+    }
+
+    /// The worker says that the client subscribed after the answer of `agent` began.
+    pub(crate) fn began_before(&mut self, agent: &str) {
+        self.missed.insert(agent.to_owned());
     }
 
     /// `SESSION_CANCELLED`, unless it was refused.
@@ -1130,6 +1137,22 @@ mod tests {
         lives.ready();
         hear(&mut lives, &[text("rld"), text("!")]);
         assert_eq!(show(&mut lives, ROOT).0.unwrap().text, "…\nrld!");
+    }
+
+    /// The states of a subscription come before its answer.
+    #[test_case(true, false, "…\nrld" ; "is_marked_when_it_began_before")]
+    #[test_case(false, false, "rld" ; "is_all_of_it_otherwise")]
+    #[test_case(true, true, "rld" ; "is_whole_once_its_agent_rested")]
+    fn an_answer_on_a_screen_that_opens(began_before: bool, rests: bool, expected: &str) {
+        let mut lives = Lives::default();
+        if began_before {
+            lives.began_before(ROOT);
+        }
+        lives.stands(ROOT, rests);
+        lives.ready();
+        lives.stands(ROOT, false);
+        hear(&mut lives, &[text("rld")]);
+        assert_eq!(show(&mut lives, ROOT).0.unwrap().text, expected);
     }
 
     #[test_case(2, None ; "before_the_fence")]
