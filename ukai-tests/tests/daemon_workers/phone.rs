@@ -632,6 +632,8 @@ fn a_phone_catches_up_after_a_lost_link() {
     let turn = desk.home.provider.next_turn();
     app.open(&id);
     app.wait_link(&ThreadLink::Ready);
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    near.wait_ready();
     // In the middle of an answer, what was missed is marked until the whole of it comes. What came
     // before it goes when the link broke before the machine had saved the last record.
     turn.say("before, ");
@@ -640,6 +642,9 @@ fn a_phone_catches_up_after_a_lost_link() {
     app.wait_thread_lost();
     assert_eq!(app.open.live.text, "before, ");
     turn.say("meanwhile, ");
+    // Missed only once the worker said it.
+    near.wait_text("meanwhile, ");
+    drop(near);
     desk.host.daemon.set_reachable(true);
     app.wait_link(&ThreadLink::Ready);
     turn.say("after, ");
