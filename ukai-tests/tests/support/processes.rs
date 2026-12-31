@@ -159,8 +159,14 @@ mod os {
         ))
         .map_err(io::Error::other)?;
         // The path of the program, the zero bytes that pad it, then `count` arguments and the variables.
-        let program = rest.iter().position(|byte| *byte == 0).unwrap_or(rest.len());
-        let padding = rest[program..].iter().take_while(|byte| **byte == 0).count();
+        let program = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(rest.len());
+        let padding = rest[program..]
+            .iter()
+            .take_while(|byte| **byte == 0)
+            .count();
         let mut parts = rest[program + padding..].split(|byte| *byte == 0);
         let arguments = ended(parts.by_ref().take(count));
         Ok((arguments, ended(parts.filter(|part| !part.is_empty()))))
