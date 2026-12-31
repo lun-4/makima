@@ -278,9 +278,11 @@ jobs:
   # Runs on the self-hosted ci-luna Mac, so only for pushes to this
   # repository's own branches; a PR from one of our branches is already
   # covered by its push run. This if: only keeps other runs from queueing:
-  # a PR can edit its own workflow file, so the runner enforces the same
-  # rule itself (macos-ci-supervisor's job-started hook fails anything that
-  # is not a push to lun-4/makima).
+  # a PR can edit its own workflow file, so the runner enforces the rule
+  # itself (macos-ci-supervisor's job-started hook fails any event of
+  # lun-4/makima that its allowed_events do not list). They have to list
+  # push, and workflow_dispatch for the rehearsals of release.yml, which
+  # only users with write access to the repository can start.
   macos:
     name: Lint + Test (macOS)
     needs: changes

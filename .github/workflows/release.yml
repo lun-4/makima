@@ -2,7 +2,9 @@
 #   git tag vX.Y.Z
 #   git push origin vX.Y.Z
 # To rehearse a release, start it by hand on the commit to be released: it builds and tests all of it,
-# keeps the archives as artifacts of the run and publishes nothing.
+# keeps the archives as artifacts of the run and publishes nothing. Only users with write access can start
+# one, and the self-hosted Mac has to allow workflow_dispatch (allowed_events of macos-ci-supervisor).
+# The jobs that build and test read the repository only; the jobs that write the release run on a tag push.
 name: Release
 
 on:
@@ -18,23 +20,27 @@ env:
   BINARY_NAME: makima
   # The same program: as `ukai` it is `makima ukai`.
   SECOND_NAME: ukai
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
-  PUBLISH: ${{ github.event_name == 'push' }}
   RELEASE_NAME: ${{ github.event_name == 'push' && github.ref_name || format('rehearsal-{0}', github.sha) }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   create-release:
     name: Create Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Create draft release
-        if: env.PUBLISH == 'true'
         run: |
           .github/scripts/retry.sh bash -c \
             'gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes'
@@ -47,7 +53,7 @@ jobs:
 
   build-linux:
     name: Build (${{ matrix.target }})
-    needs: [create-release, web]
+    needs: web
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -60,6 +66,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -92,22 +100,16 @@ jobs:
           tar czf "${archive}" "${BINARY_NAME}" "${SECOND_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
-      - name: Upload artifact
-        if: env.PUBLISH == 'true'
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
-
-      - name: Keep artifact of the rehearsal
-        if: env.PUBLISH != 'true'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: archive-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
           retention-days: 7
 
   build-other:
     name: Build (${{ matrix.target }})
-    needs: [create-release, web]
+    needs: web
     # The macOS targets build on the self-hosted ci-luna Mac (x86_64 is cross-compiled from arm64).
     if: github.repository == 'lun-4/makima'
     runs-on: ${{ matrix.runner }}
@@ -126,6 +128,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -162,16 +166,9 @@ jobs:
           7z a "${archive}" "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
-      - name: Upload artifact
-        if: env.PUBLISH == 'true'
-        shell: bash
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
-
-      - name: Keep artifact of the rehearsal
-        if: env.PUBLISH != 'true'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: archive-${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
           retention-days: 7
@@ -187,6 +184,8 @@ jobs:
       UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -210,13 +209,41 @@ jobs:
           export TMPDIR
           cargo nextest run --workspace -E 'not (package(ukai-tests) & test(/::web::/))'
 
-  publish:
-    name: Publish Release
-    needs: [build-linux, build-other, test-macos]
+  upload:
+    name: Upload archives
+    needs: [create-release, build-linux, build-other]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: archives
+      - run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" archives/* --clobber
+
+  publish:
+    name: Publish Release
+    needs: [upload, test-macos]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         run: .github/scripts/retry.sh gh release download "$GITHUB_REF_NAME" --dir artifacts
