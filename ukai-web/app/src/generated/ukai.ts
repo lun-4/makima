@@ -19,7 +19,11 @@ export const CONFIRM_CODE = -32004;
 
 export const NOT_TAKEN_CODE = -32003;
 
+export const NOT_SENT_CODE = -32005;
+
 export const WENT_AWAY = "the other machine went away";
+
+export const WORK_NOT_KNOWN = "What is only in this copy is not known";
 
 export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean };
 

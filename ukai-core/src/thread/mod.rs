@@ -611,7 +611,8 @@ impl Threads {
                 | SessionAction::Attachment { question, .. },
             ) => turn.out.answer(question, Err(Failed::undone(NO_PICTURE))),
             (_, SessionAction::SaveLate { question, .. }) => {
-                turn.out.answer(question, Err(Failed::undone(NOT_CONNECTED)));
+                turn.out
+                    .answer(question, Err(Failed::undone(NOT_CONNECTED)));
             }
             (Some(composer), SessionAction::Compose(act)) => {
                 let mut out = client::Out::default();

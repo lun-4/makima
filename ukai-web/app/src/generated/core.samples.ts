@@ -121,7 +121,7 @@ export const effects: Effect[] = [
   {"join":{"key":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"relay":null,"looks_up":true}},
   {"open":{"stream":1,"via":{"link":1}}},
   {"save":{"save":1,"slot":"1","text":null}},
-  {"answer":{"question":1,"answer":{"Err":"1"}}},
+  {"answer":{"question":1,"answer":{"Err":{"text":"1","may_be_done":true}}}},
   {"show":[{"name":"1"}]},
   {"wake_at":null},
   {"show":[{"machines":[{"id":"1","name":"1","is_online":true,"is_client":true,"answers":true,"is_this_device":true,"problem":"1"}]}]},

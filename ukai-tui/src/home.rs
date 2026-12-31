@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
+use ukai_client::work_in_copy;
 use ukai_core_host::view::{
     Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
 };
@@ -33,7 +34,6 @@ use ukai_core_host::{
 use ukai_protocol::{
     Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
 };
-use ukai_client::work_in_copy;
 use unicode_width::UnicodeWidthStr;
 
 use makima_ui::animation::SPINNER_FRAME;
@@ -980,7 +980,11 @@ impl Home {
                 self.show(picked);
             }
             Answer::NotSent { text, error } => {
-                let what = if error.may_be_done { MAYBE_LOST } else { NOT_SENT };
+                let what = if error.may_be_done {
+                    MAYBE_LOST
+                } else {
+                    NOT_SENT
+                };
                 let why = format!("{what}: {}", error.text);
                 let mut lines = vec![why.clone(), String::new()];
                 lines.extend(text.lines().map(str::to_owned));

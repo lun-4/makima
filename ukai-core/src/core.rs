@@ -765,7 +765,10 @@ mod tests {
         });
         let (question, answered) = answered.unwrap();
         assert_eq!(question, QUESTION);
-        let answered = answered.as_ref().map(|it| it.text()).map_err(|it| it.text.as_str());
+        let answered = answered
+            .as_ref()
+            .map(|it| it.text())
+            .map_err(|it| it.text.as_str());
         assert_eq!(answered, expected);
         assert!(effects.contains(&Effect::Close { stream: SECOND }));
     }
@@ -779,13 +782,19 @@ mod tests {
         let asked = Replay::written(&replay.says(SECOND, &welcome(None)), SECOND);
         assert_eq!(asked[0]["method"], LIST_COMMANDS);
         let reason = Some(CLOSED.to_owned());
-        let effects = replay.give(Input::Closed { stream: SECOND, reason });
+        let effects = replay.give(Input::Closed {
+            stream: SECOND,
+            reason,
+        });
         let failed = Failed {
             text: CLOSED.to_owned(),
             may_be_done: true,
         };
         let answer = Err(failed);
-        let expected = Effect::Answer { question: QUESTION, answer };
+        let expected = Effect::Answer {
+            question: QUESTION,
+            answer,
+        };
         assert!(effects.contains(&expected), "{effects:?}");
     }
 

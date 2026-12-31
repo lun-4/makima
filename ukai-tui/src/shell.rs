@@ -25,8 +25,8 @@ use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, dirs, find};
 use ukai_core_host::view::{Notice, SessionPart};
 use ukai_core_host::{
-    Action, Effect, Ended, Failed, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
-    Via, fresh_seed,
+    Action, Effect, Ended, Failed, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId,
+    Time, Via, fresh_seed,
 };
 
 use super::world::World;
@@ -956,7 +956,9 @@ mod tests {
         let reason = hear_until(&mut shell, |shell| {
             let happened = shell.take_happened().into_iter();
             let mut answers = happened.filter_map(|happened| match happened {
-                Happened::Answer { question, answer } if question == asked => answer.err().map(|failed| failed.text),
+                Happened::Answer { question, answer } if question == asked => {
+                    answer.err().map(|failed| failed.text)
+                }
                 _ => None,
             });
             answers.next()

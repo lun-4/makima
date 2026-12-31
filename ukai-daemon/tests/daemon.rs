@@ -39,9 +39,8 @@ use ukai_daemon::{
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
-    FAILED_CODE, PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
-    WORK_NOT_KNOWN,
+    Event, FAILED_CODE, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
+    PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo, WORK_NOT_KNOWN,
 };
 use ukai_store::{OwnedSession, UkaiStore};
 
@@ -769,7 +768,10 @@ fn a_machine_that_cannot_look_at_its_copy_says_that_it_is_not_known() {
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["type"], "welcome");
     say(&link, &json!({ "type": "welcome" }));
-    say(&link, &json!({ "type": "entries", "entries": [actor.entry()] }));
+    say(
+        &link,
+        &json!({ "type": "entries", "entries": [actor.entry()] }),
+    );
     wait_until(&mut at_desk, |client| sees_online(client, &id, true));
     let look = Request::LookAtCopy {
         project: "app".to_owned(),

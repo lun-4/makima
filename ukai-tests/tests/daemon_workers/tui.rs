@@ -24,6 +24,10 @@ pub(super) const TOO_EARLY: &str = "one moment...";
 const PERMISSION_TITLE: &str = " Permission Required ";
 /// Only below the list of threads.
 const LIST: &str = " delete";
+/// A thread in the list that has no message yet.
+const NOTHING_SAID: &str = "(nothing said yet)";
+/// Of a box, on each row of it.
+const BORDER: char = '│';
 
 /// The TUI of {machine}, started in its project folder.
 pub(super) fn open(machine: &Machine) -> Tui {
@@ -38,6 +42,14 @@ fn quit(mut tui: Tui) {
     assert!(tui.wait().success());
 }
 
+/// Whether {frame} has {text}, also where a box wrapped it.
+fn says(frame: &[u8], text: &str) -> bool {
+    let rows = rows(frame);
+    let words = rows.iter().flat_map(|row| row.split([' ', BORDER]));
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ").contains(text)
+}
+
 /// Before the copy goes, the machine with it says what is only there.
 #[test]
 fn removing_a_copy_names_what_is_only_there() {
@@ -50,7 +62,8 @@ fn removing_a_copy_names_what_is_only_there() {
     tui.type_keys(DOWN);
     tui.type_keys(DOWN);
     tui.type_keys(b"x");
-    tui.wait_for_text(&in_words(1, 1));
+    let work = in_words(1, 1);
+    tui.wait_until(&work, |frame| says(frame, &work));
     tui.type_keys(b"y");
     tui.wait_for_text("Removed the copy");
     assert!(!copy.exists());
@@ -97,12 +110,11 @@ fn a_thread_that_waits_for_its_project_is_not_stopped_but_deleted() {
     let new = New {
         project: Some(project.id),
         confirmed: true,
-        prompt: Some(PROMPT.to_owned()),
         ..on(&laptop.node)
     };
     let started = laptop.start(new).unwrap();
     let mut tui = open(&laptop);
-    tui.wait_for_text(PROMPT);
+    tui.wait_for_text(NOTHING_SAID);
     tui.type_keys(b"s");
     tui.wait_for_text("Stop the thread?");
     tui.type_keys(b"y");
@@ -112,7 +124,10 @@ fn a_thread_that_waits_for_its_project_is_not_stopped_but_deleted() {
     tui.type_keys(b"y");
     laptop.wait_for("the thread to go", |laptop| {
         let threads = laptop.threads();
-        threads.iter().all(|thread| thread.id != started.thread).then_some(())
+        threads
+            .iter()
+            .all(|thread| thread.id != started.thread)
+            .then_some(())
     });
     drop(tui);
     desk.stop();

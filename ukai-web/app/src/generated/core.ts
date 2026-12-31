@@ -63,6 +63,8 @@ export type Via =
   | "daemon"
   | { link: LinkId };
 
+export type Failed = { text: string; may_be_done: boolean };
+
 export type Effect =
   | { join: { key: Key; relay: string | null; looks_up: boolean } }
   | "leave"
@@ -72,7 +74,7 @@ export type Effect =
   | { write: { stream: StreamId } }
   | { close: { stream: StreamId } }
   | { save: { save: SaveId; slot: string; text: string | null } }
-  | { answer: { question: QuestionId; answer: ({ Ok: Raw } | { Err: string }) } }
+  | { answer: { question: QuestionId; answer: ({ Ok: Raw } | { Err: Failed }) } }
   | { show: Array<View> }
   | { wake_at: Time | null }
   | { log: string };

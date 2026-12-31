@@ -52,7 +52,14 @@ const RUNS_PROGRAMS: [&str; 6] = [
     "extensions.worktreeconfig",
     "extensions.partialclone",
 ];
-const KEYS: [&str; 6] = [CONFIG, "--no-includes", "--name-only", "--list", "-z", "--file"];
+const KEYS: [&str; 6] = [
+    CONFIG,
+    "--no-includes",
+    "--name-only",
+    "--list",
+    "-z",
+    "--file",
+];
 const CHANGED_FILES: [&str; 6] = [
     "status",
     "--porcelain",
@@ -111,10 +118,15 @@ fn counted(folder: &Path, deadline: Instant) -> Result<(usize, usize), String> {
         ));
     }
     let mut files = 0;
-    git(folder, &CHANGED_FILES.map(OsString::from), deadline, |chunk| {
-        files += chunk.iter().filter(|&&byte| byte == ENTRY_END).count();
-        Ok(())
-    })?;
+    git(
+        folder,
+        &CHANGED_FILES.map(OsString::from),
+        deadline,
+        |chunk| {
+            files += chunk.iter().filter(|&&byte| byte == ENTRY_END).count();
+            Ok(())
+        },
+    )?;
     let commits = text(folder, &LOCAL_COMMITS.map(OsString::from), deadline)?;
     let commits = commits
         .trim()
@@ -202,7 +214,10 @@ async fn read_all(
 ) -> Result<(), String> {
     let mut chunk = [0; CHUNK_BYTES];
     loop {
-        let count = out.read(&mut chunk).await.map_err(|error| error.to_string())?;
+        let count = out
+            .read(&mut chunk)
+            .await
+            .map_err(|error| error.to_string())?;
         if count == 0 {
             return Ok(());
         }
@@ -213,7 +228,10 @@ async fn read_all(
 /// The beginning of what git says on its error output, which is read to its end.
 async fn error_output(mut err: impl AsyncRead + Unpin) -> String {
     let mut said = Vec::new();
-    let _ = (&mut err).take(TEXT_BYTES as u64).read_to_end(&mut said).await;
+    let _ = (&mut err)
+        .take(TEXT_BYTES as u64)
+        .read_to_end(&mut said)
+        .await;
     let _ = copy(err, sink()).await;
     let said = String::from_utf8_lossy(&said);
     said.trim().trim_start_matches("fatal: ").to_owned()
@@ -352,7 +370,10 @@ mod tests {
             "include" => {
                 let included = programs.path().join("included");
                 fs::write(&included, format!("[filter \"spy\"]\n\tclean = {spy}\n")).unwrap();
-                run(path, &["config", "include.path", included.to_str().unwrap()]);
+                run(
+                    path,
+                    &["config", "include.path", included.to_str().unwrap()],
+                );
             }
             _ => {
                 let hooks = programs.path().join("hooks");
@@ -363,7 +384,10 @@ mod tests {
         }
         fs::write(path.join(".gitattributes"), "* filter=spy\n").unwrap();
         // Git looks again at a file whose time changed, and would write the index.
-        let a = fs::File::options().write(true).open(path.join("a")).unwrap();
+        let a = fs::File::options()
+            .write(true)
+            .open(path.join("a"))
+            .unwrap();
         a.set_modified(SystemTime::now() + HOUR).unwrap();
         let said = unsaved_work(path, LIMIT);
         assert!(!programs.path().join(RAN).exists(), "{said}");

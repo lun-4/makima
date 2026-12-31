@@ -525,10 +525,13 @@ impl Threads {
             let worker = self.ensure(&thread, &gate, Wish::GoOn).await;
             let worker = worker.map_err(ThreadError::not_sent)?;
             thread.activity.touch();
-            worker.prompt(session_id, text).await.map_err(|error| match error {
-                WorkerError::PromptRefused(_) => ThreadError::from(error).not_sent(),
-                error => error.into(),
-            })?;
+            worker
+                .prompt(session_id, text)
+                .await
+                .map_err(|error| match error {
+                    WorkerError::PromptRefused(_) => ThreadError::from(error).not_sent(),
+                    error => error.into(),
+                })?;
             worker
         };
         // Without the gate: a store that fails must not keep anybody from stopping the thread.
