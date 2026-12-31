@@ -5,7 +5,8 @@ use makima_agent::tools::ToolRegistry;
 use makima_config::{
     AgentConfig, BellConfig, ConfigField, DEFAULT_AUTOCOMPLETE_HEIGHT, DEFAULT_MAX_LOG_FILES,
     DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, MIN_TOOL_OUTPUT_LINES, NetConfig,
-    ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, ToolOutputLines, UiConfig,
+    OPT_IN_BUILTINS, PluginFileConfig, PluginsConfig, ProviderConfig, StorageConfig,
+    TOP_LEVEL_FIELDS, ToolOutputLines, UiConfig,
 };
 use makima_lua::{PluginHost, PluginOptionSpecs};
 
@@ -75,6 +76,9 @@ fn write_section(out: &mut String, heading: &str, fields: &[ConfigField]) {
 fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
     for (plugin, options) in specs {
         doc_line!(out, "### `plugins.{plugin}`\n");
+        if OPT_IN_BUILTINS.contains(&&**plugin) {
+            doc_line!(out, "Off by default.\n");
+        }
         doc_line!(out, "| Field | Type | Default | Min | Description |");
         doc_line!(out, "|-------|------|---------|-----|-------------|");
         for o in options {
@@ -96,7 +100,16 @@ fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
 }
 
 fn collect_plugin_options() -> PluginOptionSpecs {
-    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new()))
+    let opted_in = OPT_IN_BUILTINS.iter().map(|name| {
+        let config = PluginFileConfig {
+            enabled: Some(true),
+            ..Default::default()
+        };
+        (name.to_string(), config)
+    });
+    let mut host =
+        PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).expect("starting the plugin host");
+    host.load_builtins(&PluginsConfig::from_plugins(opted_in.collect()))
         .expect("loading builtins");
     let specs = host.plugin_options().expect("collecting plugin options");
     assert!(
@@ -361,8 +374,9 @@ All fields are optional. Typos in field names cause an error right away.
     doc_line!(
         out,
         "The `plugins` table turns plugins on or off and passes options to \
-         them. All bundled plugins are on by default. Set \
-         `enabled = false` to turn one off.\n\n\
+         them. All bundled plugins are on by default, except the ones that \
+         are marked as off below. Set `enabled = false` to turn one off, and \
+         `enabled = true` to turn one of these on.\n\n\
          A plugin that is off never loads, so its tool name is free for one \
          of your own plugins to take. Permission rules are keyed by the tool \
          name alone, and names such as `bash`, `write`, and `task_spawn` already \

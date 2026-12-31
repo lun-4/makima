@@ -227,7 +227,7 @@ makima.setup({
 
 ## Plugins
 
-The `plugins` table turns plugins on or off and passes options to them. All bundled plugins are on by default. Set `enabled = false` to turn one off.
+The `plugins` table turns plugins on or off and passes options to them. All bundled plugins are on by default, except the ones that are marked as off below. Set `enabled = false` to turn one off, and `enabled = true` to turn one of these on.
 
 A plugin that is off never loads, so its tool name is free for one of your own plugins to take. Permission rules are keyed by the tool name alone, and names such as `bash`, `write`, and `task_spawn` already have rules in makima. A plugin that takes one of them inherits those rules, together with any "always allow" you saved. Makima warns you at load when this happens.
 
@@ -304,6 +304,14 @@ makima.setup({
 |-------|------|---------|-----|-------------|
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool's model output. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool's model output. |
+
+### `plugins.redact`
+
+Off by default.
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `extra_names` | string | `""` | - | Names of environment variables whose values are secrets too, separated by commas. |
 
 ### `plugins.skill`
 
