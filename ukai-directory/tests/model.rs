@@ -56,7 +56,7 @@ use ed25519_dalek::SigningKey;
 use ukai_directory::{Body, Choices, Directory, Entry, EntryError, Key, Node, NodeId, SignedEntry};
 
 const SEEDS_ENV: &str = "UKAI_MODEL_SEEDS";
-const SEEDS: Range<u64> = 0..1500;
+const SEEDS: Range<u64> = 0..2500;
 const NOW: u64 = 1_000_000;
 
 type Nodes = BTreeSet<usize>;

@@ -1154,6 +1154,79 @@ fn a_phone_that_a_thief_called_a_machine_is_a_phone_once_the_thief_is_out() {
     assert!(desk.directory.is_phone(id(4)));
 }
 
+/// It can still choose its name before anybody let it in.
+#[test]
+fn what_a_machine_says_of_itself_counts_only_while_nobody_else_described_it() {
+    let mut laptop = Device::new(2);
+    laptop.describe_itself();
+    let named = |device: &Device| match device.directory.get(&node(2)) {
+        Some(Body::Node(entry)) => entry.name.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(named(&laptop), "device 2");
+    let mut desk = Device::founder(1);
+    desk.write(
+        node(2),
+        Body::Node(Node {
+            name: "laptop".to_owned(),
+            introduced_by: id(1),
+            client_only: false,
+            asked_by: None,
+        }),
+        NOW,
+    );
+    pull(&mut laptop, &desk);
+    laptop.anchor(1);
+    laptop.describe_itself();
+    sync(&mut desk, &mut laptop);
+    for device in [&desk, &laptop] {
+        assert_eq!(named(device), "laptop");
+    }
+}
+
+/// Whoever has the phone can make all others wait until the end of time for a project.
+#[test]
+fn the_date_of_a_phone_blocks_no_project() {
+    let mut desk = Device::founder(1);
+    desk.introduce_phone(2);
+    let mut phone = Device::new(2);
+    pull(&mut phone, &desk);
+    phone.anchor(1);
+    phone.write(project("p"), at(2, "/phone"), LAST_MS);
+    pull(&mut desk, &phone);
+    desk.write(project("p"), at(1, "/desk"), NOW);
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(1, "/desk")));
+}
+
+/// Somebody who has its key signs two of them, and gives each to another machine.
+#[test]
+fn of_two_entries_with_one_stamp_the_same_one_counts_everywhere() {
+    let stamp = Stamp {
+        wall_ms: NOW,
+        counter: 0,
+    };
+    let signed: Vec<SignedEntry> = ["/one", "/two"]
+        .into_iter()
+        .map(|path| {
+            let entry = Entry {
+                key: project("p"),
+                body: at(1, path),
+                stamp,
+                author: id(1),
+            };
+            SignedEntry::sign(&entry, &key(1)).unwrap()
+        })
+        .collect();
+    let read = |order: &[usize]| {
+        let mut desk = Device::founder(1);
+        for index in order {
+            desk.directory.accept(signed[*index].clone()).unwrap();
+        }
+        desk.directory.get(&project("p")).cloned()
+    };
+    assert_eq!(read(&[0, 1]), read(&[1, 0]));
+}
+
 /// The key of a node also signs for its connections.
 #[test]
 fn a_signature_without_the_prefix_is_none() {
