@@ -184,9 +184,7 @@ impl ThreadsHost for Backing {
         check_project(&caller, project.as_deref())?;
         let fleet = Arc::clone(&self.fleet);
         finished(async move {
-            let prompted = fleet
-                .ask::<()>(&machine, Errand::Prompt { thread, text })
-                .await;
+            let prompted = fleet.prompt(&machine, thread, text).await;
             prompted.map_err(|error| error.message)
         })
         .await

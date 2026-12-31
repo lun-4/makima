@@ -753,6 +753,60 @@ fn a_message_for_no_thread_is_not_sent() {
     desk_up.stop();
 }
 
+/// A message for a machine that is away never left this one. One that went out may have arrived,
+/// though no answer came, or the machine said no as an older one does.
+#[test_case("away", Some(Failure::NotSent) ; "to_a_machine_that_is_away_is_not_sent")]
+#[test_case("silent", None ; "that_got_no_answer_may_have_arrived")]
+#[test_case("refuses", None ; "that_a_machine_refuses_may_have_arrived")]
+fn a_message_for_another_machine_is_not_sent_only_before_it_leaves(
+    machine: &str,
+    failure: Option<Failure>,
+) {
+    const REFUSED: &str = "the ukai on that machine does not know this yet; update makima there";
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let actor = Actor::new(9);
+    let id = actor.node();
+    let (link, _) = admit(&desk_up, &mut at_desk, &actor, false);
+    let refuses = machine == "refuses";
+    // It is also asked to tell of its threads.
+    let streams = link.streams.accept();
+    let other = thread::spawn(move || {
+        while let Ok(stream) = streams.recv() {
+            let (mut reader, mut asked) = (BufReader::new(stream.reader), String::new());
+            reader.read_line(&mut asked).unwrap();
+            if refuses && asked.contains(r#""type":"prompt""#) {
+                let mut writer = stream.writer;
+                let refused = json!({ "Err": { "code": FAILED_CODE, "message": REFUSED } });
+                writeln!(writer, "{refused}").unwrap();
+                writer.finish().unwrap();
+            }
+        }
+    });
+    let link = match machine {
+        "away" => {
+            drop((link, actor));
+            wait_until(&mut at_desk, |client| sees_online(client, &id, false));
+            None
+        }
+        _ => Some((link, actor)),
+    };
+    let prompt = Request::PromptThread {
+        machine: id,
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    let refused = at_desk.request::<Value>(&prompt).unwrap_err();
+    let ClientError::Daemon(error) = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(Failure::of(&error), failure, "{error:?}");
+    assert!(!refuses || error.message == REFUSED, "{error:?}");
+    drop((link, at_desk));
+    desk_up.stop();
+    other.join().unwrap();
+}
+
 /// A machine of an older ukai cannot read the look before a copy is removed, and answers as it does to
 /// whatever it does not know. The question before removing still comes.
 #[test]

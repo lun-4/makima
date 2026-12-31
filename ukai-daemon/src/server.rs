@@ -1029,10 +1029,7 @@ async fn perform(
             machine,
             thread,
             text,
-        } => {
-            let prompt = Errand::Prompt { thread, text };
-            ask::PromptThread::written(fleet.ask(&machine, prompt).await?)
-        }
+        } => ask::PromptThread::written(fleet.prompt(&machine, thread, text).await?),
         Request::StopThread { machine, thread } => {
             ask::StopThread::written(fleet.ask(&machine, Errand::Stop { thread }).await?)
         }
