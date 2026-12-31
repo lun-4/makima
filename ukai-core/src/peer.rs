@@ -31,7 +31,7 @@ use crate::{
     part::{Turn, json},
     stored::SignedEntry,
     values::{LinkId, StreamId},
-    wire::{EntryHead, PeerHeard, PeerSaid, Stamp},
+    wire::{EntryBody, EntryHead, EntryKey, PeerHeard, PeerSaid, Stamp},
 };
 
 /// Of `ukai-daemon/src/mesh.rs`, which says what stays the same between versions, as the next one.
@@ -213,9 +213,12 @@ fn head(entry: &SignedEntry) -> Option<(String, (Stamp, EntryHash))> {
         stamp,
         body,
     } = from_str(&entry.payload).ok()?;
-    let about = match key.text() {
-        KIND_KEY => format!("[{KIND_KEY},{},{}]", json(&author), body.text()),
-        key => format!("[{key},{}]", json(&author)),
+    // Machines read both, so JSON that is written in another way is the same to them.
+    let about = match (from_str(key.text()), from_str(body.text())) {
+        (Ok(EntryKey::Kind), Ok(EntryBody::Kind { client_only })) => {
+            format!("[{KIND_KEY},{},{client_only}]", json(&author))
+        }
+        _ => format!("[{},{}]", key.text(), json(&author)),
     };
     Some((about, (stamp, EntryHash::of(&entry.payload))))
 }
@@ -237,10 +240,12 @@ pub(crate) fn merge(known: &mut BTreeMap<String, SignedEntry>, news: Vec<SignedE
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
 
     const OLD_KEY: &str = "as an older version wrote it";
+    const SPACED_KIND_KEY: &str = r#"{ "kind" : "kind" }"#;
 
     fn signed(payload: &serde_json::Value) -> SignedEntry {
         SignedEntry {
@@ -258,13 +263,14 @@ mod tests {
         }))
     }
 
-    fn kind(author: &str, client_only: bool) -> SignedEntry {
-        signed(&json!({
-            "key": { "kind": "kind" },
-            "body": { "type": "kind", "client_only": client_only },
-            "stamp": { "wall_ms": 1, "counter": 0 },
-            "author": author,
-        }))
+    /// The later one says it is a machine.
+    fn kind(key: &str, client_only: bool) -> SignedEntry {
+        let body = format!(r#"{{ "client_only" : {client_only}, "type" : "kind" }}"#);
+        let stamp = format!(r#"{{"wall_ms":{},"counter":0}}"#, u64::from(!client_only));
+        SignedEntry {
+            payload: format!(r#"{{"key":{key},"body":{body},"stamp":{stamp},"author":"a"}}"#),
+            signature: String::new(),
+        }
     }
 
     #[test]
@@ -288,14 +294,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn both_that_a_node_said_it_is_stay() {
+    /// A phone carries both on to a machine that heard neither, also as a changed program spelled
+    /// them.
+    #[test_case(KIND_KEY ; "as_machines_write_it")]
+    #[test_case(SPACED_KIND_KEY ; "spelled_otherwise")]
+    fn both_that_a_node_said_it_is_are_carried_on(key: &str) {
+        let said = [kind(key, true), kind(key, false)];
         let mut known = BTreeMap::new();
-        merge(
-            &mut known,
-            vec![kind("a", true), kind("a", false), kind("a", true)],
-        );
-        assert_eq!(known.len(), 2);
+        merge(&mut known, said.to_vec());
+        merge(&mut known, vec![said[0].clone()]);
+        let carried: Vec<SignedEntry> = known.into_values().collect();
+        assert_eq!(carried.len(), said.len());
+        assert!(said.iter().all(|entry| carried.contains(entry)));
     }
 
     #[test]

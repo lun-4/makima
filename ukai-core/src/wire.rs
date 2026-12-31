@@ -99,6 +99,20 @@ record! {
     }
 }
 
+tagged! {
+    /// Of `ukai_directory::Key`, as far as this client tells them apart.
+    pub(crate) enum EntryKey by "kind" {
+        "kind" => Kind,
+    }
+}
+
+tagged! {
+    /// Of `ukai_directory::Body`, as far as this client tells them apart.
+    pub(crate) enum EntryBody by "type" {
+        "kind" => Kind { client_only: bool },
+    }
+}
+
 record! {
     #[derive(Eq, Ord, PartialEq, PartialOrd)]
     pub(crate) struct Stamp {
