@@ -493,6 +493,7 @@ fn token_hash(token: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
 
     use tempfile::TempDir;
