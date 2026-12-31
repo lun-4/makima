@@ -12,5 +12,7 @@ mod revocation;
 pub use self::{
     clock::Stamp,
     directory::{Choices, Digest, Directory, Impact},
-    entry::{Body, Copy, Entry, EntryError, Key, Location, Node, NodeId, Project, SignedEntry},
+    entry::{
+        Body, Copy, Entry, EntryError, EntryHash, Key, Location, Node, NodeId, Project, SignedEntry,
+    },
 };

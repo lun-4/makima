@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, fmt};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::clock::{LATEST_WALL_MS, Stamp};
@@ -11,8 +12,8 @@ use crate::clock::{LATEST_WALL_MS, Stamp};
 const HEX_RADIX: u32 = 16;
 const SHORT_ID_BYTES: usize = 5;
 /// In front of what is signed. The key of a node also signs for its connections, and nothing that it
-/// signed there may ever pass for an entry.
-const SIGNED_PREFIX: &[u8] = b"ukai-entry-1\0";
+/// signed there may ever pass for an entry. Nor may an entry of another format: 1 was that of 0.8.0.
+const SIGNED_PREFIX: &[u8] = b"ukai-entry-2\0";
 
 /// A node's public key.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -62,6 +63,44 @@ impl TryFrom<String> for NodeId {
     }
 }
 
+/// SHA-256 of what was signed. Of two entries with the same key, author and stamp, the one with the
+/// larger hash counts.
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EntryHash([u8; 32]);
+
+impl EntryHash {
+    /// Of the entry whose `payload` this is.
+    #[must_use]
+    pub fn of(payload: &str) -> Self {
+        Self(Sha256::digest(signed_bytes(payload)).into())
+    }
+}
+
+impl fmt::Debug for EntryHash {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "EntryHash({})",
+            to_hex(&self.0[..SHORT_ID_BYTES])
+        )
+    }
+}
+
+impl From<EntryHash> for String {
+    fn from(hash: EntryHash) -> Self {
+        to_hex(&hash.0)
+    }
+}
+
+impl TryFrom<String> for EntryHash {
+    type Error = EntryError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        from_hex(&text).map(Self).ok_or(EntryError::InvalidHash)
+    }
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -97,18 +136,15 @@ pub enum Key {
     Anchor {
         node: NodeId,
     },
+    /// What the author is. It signs this once, when it makes its key.
+    Kind,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Node {
     pub name: String,
     pub introduced_by: NodeId,
-    /// A phone or a browser: nobody can dial it, it runs no threads, and nothing counts that it
-    /// writes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub client_only: bool,
-    /// Who had the author let it in, if that was another node: it goes when that one goes. Nodes of
-    /// older versions overlook this.
+    /// Who had the author let it in, if that was another node: it goes when that one goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_by: Option<NodeId>,
 }
@@ -151,6 +187,11 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asked_by: Option<NodeId>,
     },
+    Kind {
+        /// A phone or a browser: nobody can dial it, it runs no threads, and nothing counts that it
+        /// writes.
+        client_only: bool,
+    },
     /// The key was removed.
     Tombstone,
 }
@@ -177,7 +218,8 @@ impl Entry {
             | (Key::Project { .. }, Body::Project(_) | Body::Tombstone)
             | (Key::Copy { .. }, Body::Copy(_) | Body::Tombstone)
             | (Key::Revocation { .. }, Body::Revocation { .. })
-            | (Key::Anchor { .. }, Body::Anchor { .. }) => Ok(()),
+            | (Key::Anchor { .. }, Body::Anchor { .. })
+            | (Key::Kind, Body::Kind { .. }) => Ok(()),
             _ => Err(EntryError::WrongBody),
         }
     }
@@ -202,8 +244,9 @@ impl SignedEntry {
         Ok(Self { payload, signature })
     }
 
-    pub(crate) fn payload(&self) -> &str {
-        &self.payload
+    #[must_use]
+    pub fn hash(&self) -> EntryHash {
+        EntryHash::of(&self.payload)
     }
 
     /// The entry, once its signature and its shape hold.
@@ -244,6 +287,8 @@ pub enum EntryError {
     WrongBody,
     #[error("a node id is 64 hexadecimal digits")]
     InvalidNodeId,
+    #[error("the hash of an entry is 64 hexadecimal digits")]
+    InvalidHash,
     #[error("the entry does not decode: {0}")]
     Malformed(#[from] serde_json::Error),
 }

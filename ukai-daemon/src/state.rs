@@ -34,11 +34,12 @@ fn ignored(error: &impl Display) {
 fn rows(entries: &[SignedEntry]) -> Result<Vec<EntryRow>, StateError> {
     let rows = entries.iter().map(|signed| {
         let entry = signed.verify()?;
-        Ok((
-            serde_json::to_string(&entry.key)?,
-            entry.author.to_string(),
-            serde_json::to_string(signed)?,
-        ))
+        let slot = match &entry.body {
+            // Of two that differ both stay.
+            Body::Kind { .. } => serde_json::to_string(&(&entry.key, &entry.body))?,
+            _ => serde_json::to_string(&entry.key)?,
+        };
+        Ok((slot, entry.author.to_string(), serde_json::to_string(signed)?))
     });
     rows.collect()
 }
@@ -82,14 +83,21 @@ impl State {
             written,
             write_out,
         };
+        let mut own = Vec::new();
+        // A key is made when ukai.db is, and says then what it is.
+        if state.directory().kind_of(node).is_none() {
+            own.push((Key::Kind, Body::Kind { client_only: false }));
+        }
         if state.directory().get(&Key::Node { node }).is_none() {
             let entry = Node {
                 name: name.to_owned(),
                 introduced_by: node,
-                client_only: false,
                 asked_by: None,
             };
-            state.write(vec![(Key::Node { node }, Body::Node(entry))])?;
+            own.push((Key::Node { node }, Body::Node(entry)));
+        }
+        if !own.is_empty() {
+            state.write(own)?;
         }
         Ok(state)
     }
@@ -168,6 +176,15 @@ impl State {
             let _ = self.write_out.send(own);
         }
         Ok(news)
+    }
+
+    /// Takes what a node signed that it is, as its hello had it, and spreads it as its own.
+    pub(crate) fn take_kind(&self, kind: SignedEntry) -> Result<(), StateError> {
+        let news = self.accept(vec![kind])?;
+        if !news.is_empty() {
+            let _ = self.write_out.send(news);
+        }
+        Ok(())
     }
 
     pub(crate) fn revoke(&self, node: NodeId, choices: &Choices) -> Result<(), StateError> {
@@ -367,8 +384,8 @@ mod tests {
         second.join().unwrap();
         looker.join().unwrap();
         // Only what this node says about itself: the change is not on the disk.
-        assert_eq!(before, Ok((true, 1)));
-        assert_eq!(state.directory().digest().len(), 3);
+        assert_eq!(before, Ok((true, 2)));
+        assert_eq!(state.directory().digest().len(), 4);
         drop(state);
         let store = UkaiStore::open(root.path()).unwrap();
         let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
@@ -396,7 +413,6 @@ mod tests {
         let entry = Node {
             name: "phone".to_owned(),
             introduced_by: state.node,
-            client_only: true,
             asked_by: None,
         };
         let let_in = vec![(Key::Node { node: phone }, Body::Node(entry))];

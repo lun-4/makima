@@ -26,7 +26,9 @@ pub use self::{
     launch::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },
-    mesh::{BAD_SECRET, MeshError, NO_MACHINE, NOT_ENROLLED, REVOKED, TICKET_LIFETIME, TOO_OLD},
+    mesh::{
+        BAD_SECRET, MeshError, NO_KIND, NO_MACHINE, NOT_ENROLLED, REVOKED, TICKET_LIFETIME, TOO_OLD,
+    },
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     projects::{NoAnswer, ProjectError},
     server::{Daemon, NOT_FROM_ELSEWHERE, Network, OWNER_ONLY, Options, StartError, Web},

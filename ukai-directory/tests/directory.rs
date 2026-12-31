@@ -42,6 +42,20 @@ fn at(machine: u8, path: &str) -> Body {
     })
 }
 
+/// What a device says it is, as it signed that when it made its key.
+fn kind(seed: u8, client_only: bool) -> SignedEntry {
+    let entry = Entry {
+        key: Key::Kind,
+        body: Body::Kind { client_only },
+        stamp: Stamp {
+            wall_ms: NOW,
+            counter: 0,
+        },
+        author: id(seed),
+    };
+    SignedEntry::sign(&entry, &key(seed)).unwrap()
+}
+
 /// A machine with its own directory. Device numbers are key seeds.
 struct Device {
     seed: u8,
@@ -50,15 +64,22 @@ struct Device {
 
 impl Device {
     fn new(seed: u8) -> Self {
-        Self {
-            seed,
-            directory: Directory::new(id(seed)),
-        }
+        Self::of_kind(seed, false)
+    }
+
+    fn phone(seed: u8) -> Self {
+        Self::of_kind(seed, true)
+    }
+
+    fn of_kind(seed: u8, client_only: bool) -> Self {
+        let mut directory = Directory::new(id(seed));
+        directory.accept(kind(seed, client_only)).unwrap();
+        Self { seed, directory }
     }
 
     fn founder(seed: u8) -> Self {
         let mut device = Self::new(seed);
-        device.introduce(seed);
+        device.describe_itself();
         device
     }
 
@@ -72,21 +93,22 @@ impl Device {
         self.introduce_for(seed, None);
     }
 
+    /// With what the phone signed, as its hello brings that.
     fn introduce_phone(&mut self, seed: u8) {
-        let entry = Body::Node(Node {
-            name: format!("phone {seed}"),
-            introduced_by: id(self.seed),
-            client_only: true,
-            asked_by: None,
-        });
-        self.write(node(seed), entry, NOW);
+        self.directory.accept(kind(seed, true)).unwrap();
+        self.let_in(seed, None);
     }
 
     fn introduce_for(&mut self, seed: u8, asker: Option<u8>) {
+        self.directory.accept(kind(seed, false)).unwrap();
+        self.let_in(seed, asker);
+    }
+
+    /// Says no more than every node can: who that is, and not what.
+    fn let_in(&mut self, seed: u8, asker: Option<u8>) {
         let entry = Body::Node(Node {
             name: format!("device {seed}"),
             introduced_by: id(self.seed),
-            client_only: false,
             asked_by: asker.map(id),
         });
         self.write(node(seed), entry, NOW);
@@ -111,7 +133,7 @@ impl Device {
     }
 
     fn describe_itself(&mut self) {
-        self.introduce(self.seed);
+        self.let_in(self.seed, None);
     }
 
     fn revoke(&mut self, seed: u8, choices: &Choices) {
@@ -587,7 +609,6 @@ fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     let comeback = Body::Node(Node {
         name: "me again".to_owned(),
         introduced_by: id(2),
-        client_only: false,
         asked_by: None,
     });
     phone.write(node(2), comeback, NOW * 9);
@@ -664,7 +685,6 @@ fn a_node_cannot_claim_that_nobody_introduced_it() {
     let itself = Body::Node(Node {
         name: "tablet".to_owned(),
         introduced_by: id(3),
-        client_only: false,
         asked_by: None,
     });
     tablet.write(node(3), itself, NOW * 9);
@@ -1095,7 +1115,7 @@ fn what_a_phone_writes_counts_for_nobody_whoever_passes_it_on() {
     let mut laptop = desk.enroll(2);
     desk.introduce_phone(3);
     sync(&mut desk, &mut laptop);
-    let mut phone = Device::new(3);
+    let mut phone = Device::phone(3);
     pull(&mut phone, &desk);
     phone.anchor(1);
     phone.describe_itself();
@@ -1120,15 +1140,15 @@ fn what_a_phone_writes_counts_for_nobody_whoever_passes_it_on() {
 
 /// Or a stolen laptop could silence whoever would revoke it.
 #[test]
-fn nobody_loses_its_say_because_another_one_calls_it_a_phone() {
+fn nobody_loses_its_say_because_another_one_lets_it_in_again() {
     let mut desk = Device::founder(1);
     let mut laptop = desk.enroll(2);
     let mut thief = desk.enroll(3);
     for device in [&mut desk, &mut laptop] {
         pull(device, &thief);
     }
-    thief.introduce_phone(2);
-    thief.introduce_phone(1);
+    thief.let_in(2, None);
+    thief.let_in(1, None);
     pull(&mut desk, &thief);
     assert!(!desk.directory.is_phone(id(2)));
     laptop.revoke(3, &Choices::default());
@@ -1136,22 +1156,88 @@ fn nobody_loses_its_say_because_another_one_calls_it_a_phone() {
     assert!(desk.directory.is_revoked(id(3)));
 }
 
-/// The machine says itself who stays, and must not repeat what the thief had said.
 #[test]
-fn a_phone_that_a_thief_called_a_machine_is_a_phone_once_the_thief_is_out() {
+fn a_phone_stays_one_whoever_lets_it_in() {
     let mut desk = Device::founder(1);
     let mut laptop = desk.enroll(2);
     let mut thief = desk.enroll(3);
     laptop.introduce_phone(4);
     pull(&mut desk, &laptop);
     pull(&mut thief, &desk);
-    thief.introduce(4);
+    thief.let_in(4, None);
     pull(&mut desk, &thief);
-    assert!(!desk.directory.is_phone(id(4)));
+    assert!(desk.directory.is_phone(id(4)));
     desk.revoke(3, &Choices::default());
     assert!(desk.directory.is_phone(id(4)));
     desk.revoke(2, &keeping(&[4]));
     assert!(desk.directory.is_phone(id(4)));
+}
+
+/// The laptop that let the computer in was stolen and changed, and wrote what it could about it.
+#[test]
+fn a_computer_that_is_kept_stays_one_with_its_projects() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut computer = laptop.enroll(3);
+    computer.write(project("app"), at(3, "/app"), NOW);
+    sync(&mut laptop, &mut computer);
+    laptop.let_in(3, None);
+    sync(&mut desk, &mut laptop);
+    assert!(!desk.directory.is_phone(id(3)));
+
+    desk.revoke(2, &keeping(&[3]));
+    pull(&mut desk, &computer);
+    assert!(desk.directory.trusts(id(3)) && !desk.directory.is_phone(id(3)));
+    assert_eq!(desk.directory.get(&project("app")), Some(&at(3, "/app")));
+}
+
+/// Only whoever has its key can sign both, and a phone is lost more easily.
+#[test]
+fn a_node_that_said_both_is_a_phone_everywhere() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    desk.introduce(4);
+    assert!(!desk.directory.is_phone(id(4)));
+    laptop.directory.accept(kind(4, true)).unwrap();
+    sync(&mut desk, &mut laptop);
+    for device in [&desk, &laptop] {
+        assert!(device.directory.is_phone(id(4)), "{}", device.seed);
+    }
+}
+
+/// The machine signed two of them, and gave one to each of the others.
+#[test_case(0 ; "one way")]
+#[test_case(1 ; "the other way")]
+fn two_entries_with_one_stamp_become_one_after_a_sync(first: usize) {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let thief = desk.enroll(3);
+    pull(&mut laptop, &thief);
+    let stamp = Stamp {
+        wall_ms: NOW,
+        counter: 0,
+    };
+    let signed = ["/one", "/two"].map(|path| {
+        let entry = Entry {
+            key: project("p"),
+            body: at(3, path),
+            stamp,
+            author: id(3),
+        };
+        SignedEntry::sign(&entry, &key(3)).unwrap()
+    });
+    desk.directory.accept(signed[first].clone()).unwrap();
+    laptop.directory.accept(signed[1 - first].clone()).unwrap();
+    assert_ne!(
+        desk.directory.get(&project("p")),
+        laptop.directory.get(&project("p"))
+    );
+    sync(&mut desk, &mut laptop);
+    assert_eq!(
+        desk.directory.get(&project("p")),
+        laptop.directory.get(&project("p"))
+    );
+    assert_eq!(desk.directory.digest(), laptop.directory.digest());
 }
 
 /// It can still choose its name before anybody let it in.
@@ -1170,7 +1256,6 @@ fn what_a_machine_says_of_itself_counts_only_while_nobody_else_described_it() {
         Body::Node(Node {
             name: "laptop".to_owned(),
             introduced_by: id(1),
-            client_only: false,
             asked_by: None,
         }),
         NOW,
@@ -1189,7 +1274,7 @@ fn what_a_machine_says_of_itself_counts_only_while_nobody_else_described_it() {
 fn the_date_of_a_phone_blocks_no_project() {
     let mut desk = Device::founder(1);
     desk.introduce_phone(2);
-    let mut phone = Device::new(2);
+    let mut phone = Device::phone(2);
     pull(&mut phone, &desk);
     phone.anchor(1);
     phone.write(project("p"), at(2, "/phone"), LAST_MS);
@@ -1282,7 +1367,6 @@ fn forged_entries_are_refused() {
         body: Body::Node(Node {
             name: "tablet".to_owned(),
             introduced_by: id(1),
-            client_only: false,
             asked_by: None,
         }),
         stamp: Stamp::default(),

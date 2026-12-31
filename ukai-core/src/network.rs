@@ -31,8 +31,8 @@ use crate::{
     input::Start,
     known::Known,
     part::{Part, Turn},
-    peer::{Met, Peer},
-    stored::{Device, Enrolling, Stored},
+    peer::{Met, Peer, merge},
+    stored::{self, Device, Enrolling, Stored},
     ticket::Ticket,
     time::Pauses,
     values::{Key, LinkId, StreamId},
@@ -164,6 +164,7 @@ impl Network {
             *enrolling = Some(Enrolling {
                 ticket: ticket.secret.clone(),
                 key,
+                kind: stored::kind_of(&key, turn.now),
             });
         }
         turn.known.must_save = true;
@@ -380,10 +381,12 @@ impl Network {
             enrolling, device, ..
         } = &mut known.stored;
         if let Some(ticket) = self.ticket.take()
-            && let Some(Enrolling { key, .. }) = enrolling.take()
+            && let Some(Enrolling { key, kind, .. }) = enrolling.take()
         {
             self.text.clear();
             known.standing = None;
+            let mut directory = BTreeMap::new();
+            merge(&mut directory, kind.into_iter().collect());
             *device = Some(Device {
                 key,
                 name,
@@ -391,7 +394,7 @@ impl Network {
                 direct: ticket.direct,
                 first: ticket.node.clone(),
                 machines: vec![ticket.node],
-                directory: BTreeMap::new(),
+                directory,
             });
         } else if let Some(device) = device {
             device.machines.retain(|other| other != machine);
@@ -401,11 +404,13 @@ impl Network {
 
     pub(crate) fn link_up(&mut self, turn: &mut Turn<'_>, link: LinkId) {
         let secret = self.ticket.as_ref().map(|ticket| ticket.secret.as_str());
+        let enrolling = turn.known.stored.enrolling.as_ref();
+        let kind = enrolling.and_then(|enrolling| enrolling.kind.clone());
         if let State::Dialing(dialing) = &mut self.state
             && let Some(dial) = dialing.dials.iter_mut().find(|dial| dial.link == link)
             && dial.peer.is_none()
         {
-            dial.peer = Some(Peer::open(turn, link, secret));
+            dial.peer = Some(Peer::open(turn, link, secret, kind.as_ref()));
         }
     }
 
@@ -572,7 +577,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::{Raw, action::Action, input::Input, replay::Replay, stored::SLOT, values::SaveId};
+    use crate::{
+        Raw, action::Action, input::Input, peer::PEER_PROTOCOL_VERSION, replay::Replay,
+        stored::SLOT, values::SaveId,
+    };
 
     const RELAY: &str = "https://relay.example/";
     const DESK: &str = "desk";
@@ -639,7 +647,7 @@ mod tests {
         replay.give(Input::LinkUp { link });
         replay.says(
             GREETING,
-            &json!({ "type": "hello", "version": 3, "name": LAPTOP }),
+            &json!({ "type": "hello", "version": PEER_PROTOCOL_VERSION, "name": LAPTOP }),
         );
         replay.says(GREETING, &json!({ "type": "welcome" }))
     }

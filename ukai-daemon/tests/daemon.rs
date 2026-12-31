@@ -30,7 +30,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
+    NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
     Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
     TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
 };
@@ -45,7 +45,7 @@ use ukai_store::{OwnedSession, UkaiStore};
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
 /// How nodes talk to each other.
-const PEER_VERSION: u32 = 3;
+const PEER_VERSION: u32 = 4;
 const VERSION: &str = "1.2.3";
 const SESSION: &str = "CiH9VbhdECTNHWhseYhXf";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
@@ -617,10 +617,14 @@ impl Actor {
         let body = Body::Node(Node {
             name: "actor".to_owned(),
             introduced_by: node,
-            client_only: false,
             asked_by: None,
         });
         self.write(Key::Node { node }, body)
+    }
+
+    /// What it signed that it is.
+    fn kind(&self, client_only: bool) -> SignedEntry {
+        self.write(Key::Kind, Body::Kind { client_only })
     }
 }
 
@@ -633,8 +637,10 @@ fn hear(link: &Link) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-fn hello(secret: Option<&str>) -> Value {
-    json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret })
+/// Of a machine.
+fn hello(actor: &Actor, secret: Option<&str>) -> Value {
+    let kind = actor.kind(false);
+    json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret, "kind": kind })
 }
 
 #[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there, then enroll it again" ; "the other one")]
@@ -648,7 +654,7 @@ fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
         let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
         let link = issuer.net.links().recv().unwrap();
         hear(&link);
-        let mut hello = hello(None);
+        let mut hello = hello(&issuer, None);
         hello["version"] = json!(version);
         say(&link, &hello);
         enrolling.join().unwrap().unwrap_err()
@@ -680,7 +686,7 @@ fn revocations_pass_between_versions() {
         link
     };
     let ticket = ticket(&mut at_desk);
-    let link = meet(&hello(Some(copies::secret_of(&ticket))));
+    let link = meet(&hello(&actor, Some(copies::secret_of(&ticket))));
     say(
         &link,
         &json!({ "type": "entries", "entries": [actor.entry()] }),
@@ -690,10 +696,11 @@ fn revocations_pass_between_versions() {
     drop(link);
     wait_until(&mut at_desk, |client| sees_online(client, &id, false));
 
-    let mut other = hello(None);
+    let mut other = hello(&actor, None);
     other["version"] = json!(PEER_VERSION + 1);
     let link = meet(&other);
-    let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }]);
+    let hash = "00".repeat(32);
+    let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }, hash]);
     say(&link, &json!({ "type": "from_the_future" }));
     say(&link, &json!({ "type": "digest", "digest": [unknown] }));
     while hear(&link)["type"] != "entries" {}
@@ -738,7 +745,7 @@ fn a_machine_that_is_too_old_is_told_so_and_hears_nothing() {
     let ticket = ticket(&mut at_desk);
     for secret in [None, Some(copies::secret_of(&ticket))] {
         let link = actor.dial(&desk_up);
-        let mut old = hello(secret);
+        let mut old = hello(&actor, secret);
         old["version"] = json!(PEER_VERSION - 1);
         say(&link, &old);
         assert_eq!(hear(&link)["type"], "hello");
@@ -766,8 +773,8 @@ fn nobody_enrolls_with_a_phone(says_so: bool) {
         let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
         let link = phone.net.links().recv().unwrap();
         hear(&link);
-        let mut hello = hello(None);
-        hello["client_only"] = json!(says_so);
+        let mut hello = hello(&phone, None);
+        hello["kind"] = json!(phone.kind(says_so));
         say(&link, &hello);
         assert_eq!(hear(&link)["reason"], NO_MACHINE);
         enrolling.join().unwrap().unwrap_err()
@@ -974,8 +981,8 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
     let (laptop_up, mut at_laptop) = laptop.up();
     let answer = |phone: &Actor, ticket: &str| {
         let link = phone.dial(&desk_up);
-        let mut hello = hello(Some(copies::secret_of(ticket)));
-        hello["client_only"] = json!(true);
+        let mut hello = hello(phone, Some(copies::secret_of(ticket)));
+        hello["kind"] = json!(phone.kind(true));
         say(&link, &hello);
         assert_eq!(hear(&link)["type"], "hello");
         hear(&link)
@@ -1011,8 +1018,8 @@ fn only_the_owner_hands_a_session_over() {
     let ticket = ticket(&mut at_desk);
     let phone = Actor::new(9);
     let link = phone.dial(&desk_up);
-    let mut greeting = hello(Some(copies::secret_of(&ticket)));
-    greeting["client_only"] = json!(true);
+    let mut greeting = hello(&phone, Some(copies::secret_of(&ticket)));
+    greeting["kind"] = json!(phone.kind(true));
     say(&link, &greeting);
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["type"], "welcome");
@@ -1052,6 +1059,25 @@ fn only_the_owner_hands_a_session_over() {
     desk_up.stop();
 }
 
+/// What a device is comes from its own key, and from nobody else.
+#[test_case(None ; "nothing")]
+#[test_case(Some(8) ; "of_another_key")]
+fn a_newcomer_that_did_not_sign_what_it_is_is_refused(signer: Option<u8>) {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let newcomer = Actor::new(9);
+    let link = newcomer.dial(&desk_up);
+    let mut hello = hello(&newcomer, Some(copies::secret_of(&ticket)));
+    hello["kind"] = json!(signer.map(|seed| Actor::new(seed).kind(false)));
+    say(&link, &hello);
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["reason"], NO_KIND);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((link, newcomer, at_desk));
+    desk_up.stop();
+}
+
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
 #[test_case(0 ; "before its hello was answered")]
 #[test_case(1 ; "before it was welcomed")]
@@ -1063,7 +1089,7 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
     let secret = copies::secret_of(&ticket);
     let newcomer = Actor::new(9);
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
+    say(&link, &hello(&newcomer, Some(secret)));
     for _ in 0..heard {
         hear(&link);
     }
@@ -1076,13 +1102,13 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
     drop(link);
 
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
+    say(&link, &hello(&newcomer, Some(secret)));
     assert_eq!(hear(&link)["type"], "hello");
     let welcome = hear(&link);
     assert_eq!(welcome["type"], "welcome", "{welcome}");
     let other = Actor::new(8);
     let refused = other.dial(&desk_up);
-    say(&refused, &hello(Some(secret)));
+    say(&refused, &hello(&other, Some(secret)));
     assert_eq!(hear(&refused)["type"], "hello");
     assert_eq!(hear(&refused)["reason"], BAD_SECRET);
     drop((link, refused, newcomer, other, at_desk));
@@ -1105,7 +1131,7 @@ fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
         });
         let link = issuer.net.links().recv().unwrap();
         assert_eq!(hear(&link)["secret"], ACTOR_SECRET);
-        say(&link, &hello(None));
+        say(&link, &hello(&issuer, None));
         assert_eq!(hear(&link)["type"], "welcome");
         let rest = [
             json!({ "type": "welcome" }),
@@ -1147,7 +1173,7 @@ fn a_node_that_is_revoked_while_it_is_greeted_stays_out() {
     let newcomer = Actor::new(9);
     let id = newcomer.node();
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
+    say(&link, &hello(&newcomer, Some(secret)));
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["type"], "welcome");
     wait_until(&mut at_desk, |client| {
@@ -1175,7 +1201,7 @@ fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
     let (member, stranger) = (Actor::new(9), Actor::new(8));
     let link = member.dial(&desk_up);
     for line in [
-        hello(Some(secret)),
+        hello(&member, Some(secret)),
         json!({ "type": "welcome" }),
         json!({ "type": "entries", "entries": [member.entry(), stranger.entry()] }),
         // The answer to this comes after the entries were taken.
@@ -1185,7 +1211,7 @@ fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
     }
     while hear(&link)["type"] != "entries" {}
     let refused = stranger.dial(&desk_up);
-    say(&refused, &hello(None));
+    say(&refused, &hello(&stranger, None));
     assert_eq!(hear(&refused)["type"], "hello");
     assert_eq!(hear(&refused)["reason"], NOT_ENROLLED);
     let id = stranger.node();
@@ -1241,8 +1267,8 @@ fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> Link {
 fn admit(desk_up: &Running, at_desk: &mut Client, actor: &Actor, is_phone: bool) -> Link {
     let ticket = ticket(at_desk);
     let link = actor.dial(desk_up);
-    let mut hello = hello(Some(copies::secret_of(&ticket)));
-    hello["client_only"] = json!(is_phone);
+    let mut hello = hello(actor, Some(copies::secret_of(&ticket)));
+    hello["kind"] = json!(actor.kind(is_phone));
     say(&link, &hello);
     say(&link, &json!({ "type": "welcome" }));
     assert_eq!(hear(&link)["type"], "hello");

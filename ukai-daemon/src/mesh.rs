@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use smol::{LocalExecutor, Timer};
 use thiserror::Error;
-use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
+use ukai_directory::{Body, Choices, Digest, Entry, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams, TICKET_SECRET_CHARS, Ticket};
 use ukai_plugins::contracts::{Version, crossing};
 use ukai_protocol::{Event, Invitation, NodeInfo, RevocationImpact};
@@ -34,9 +34,10 @@ use crate::{
 ///
 /// 2: a node says whose ticket it came in with.
 /// 3: what is signed has a prefix, and what a phone writes counts for nobody.
-const PEER_PROTOCOL_VERSION: u32 = 3;
+/// 4: every node signs what it is, and a digest has the hash of every entry.
+const PEER_PROTOCOL_VERSION: u32 = 4;
 /// Those before cannot check a single entry of the others.
-const OLDEST_PEER_PROTOCOL_VERSION: u32 = 3;
+const OLDEST_PEER_PROTOCOL_VERSION: u32 = 4;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -45,6 +46,8 @@ pub const NOT_ENROLLED: &str = "this node is not enrolled here; it needs a new t
 pub const TOO_OLD: &str =
     "this version of ukai is too old for the other machine; update it, then enroll again";
 pub const NO_MACHINE: &str = "a phone cannot let anybody in";
+pub const NO_KIND: &str =
+    "the device did not sign whether it is a phone; update makima or the app there";
 pub const BAD_SECRET: &str = "the enrollment ticket was used or has expired";
 
 #[derive(Debug, Error)]
@@ -100,9 +103,9 @@ enum Peer {
         /// The contracts that other nodes may use. One that is not named is at its first version.
         #[serde(default)]
         contracts: Contracts,
-        /// As in [`Node::client_only`].
+        /// What the sender signed that it is, as in [`Body::Kind`]. Whoever lets it in keeps that.
         #[serde(default)]
-        client_only: bool,
+        kind: Option<SignedEntry>,
     },
     Welcome {},
     Refused {
@@ -156,6 +159,19 @@ fn other_version(theirs: u32, name: &str) -> Option<MeshError> {
         Ordering::Less => Some(MeshError::TheyAreOlder(name.to_owned())),
         Ordering::Equal => None,
         Ordering::Greater => Some(MeshError::WeAreOlder(name.to_owned())),
+    }
+}
+
+/// Whether `node` signed that it is a phone, if `kind` is what it signed.
+fn said_kind(node: NodeId, kind: Option<&SignedEntry>) -> Option<bool> {
+    match kind?.verify().ok()? {
+        Entry {
+            key: Key::Kind,
+            body: Body::Kind { client_only },
+            author,
+            ..
+        } if author == node => Some(client_only),
+        _ => None,
     }
 }
 
@@ -579,7 +595,7 @@ impl Mesh {
                 name: self.state.name.clone(),
                 secret,
                 contracts: crossing(),
-                client_only: false,
+                kind: self.state.directory().kind_of(self.state.node).cloned(),
             },
         );
         let Peer::Hello {
@@ -587,7 +603,7 @@ impl Mesh {
             name,
             secret,
             contracts,
-            client_only,
+            kind,
         } = receive(&link.incoming).await?
         else {
             return Err(MeshError::Unreadable);
@@ -597,17 +613,19 @@ impl Mesh {
             refuse(link, TOO_OLD);
             return Err(MeshError::TheyAreTooOld(name));
         }
+        let is_phone = said_kind(node, kind.as_ref());
         // It would be a machine for this one from then on. Others may know it as a phone, whatever it says.
-        if enrolling && (client_only || self.is_client_only(node)) {
+        if enrolling && (is_phone != Some(false) || self.is_client_only(node)) {
             return Err(refuse(link, NO_MACHINE));
         }
+        let kind = kind.filter(|_| is_phone.is_some());
         if (newcomer || enrolling)
             && let Some(error) = other_version(version, &name)
         {
             return Err(error);
         }
         if let Err(reason) = self
-            .admit(node, name, client_only, secret, enrolling)
+            .admit(node, name, kind.clone(), secret, enrolling)
             .await?
         {
             return Err(refuse(link, reason));
@@ -617,7 +635,11 @@ impl Mesh {
             Peer::Welcome {} => {
                 if enrolling {
                     let state = Arc::clone(&self.state);
-                    smol::unblock(move || state.anchor(node, asked_by)).await?;
+                    smol::unblock(move || {
+                        kind.map_or(Ok(()), |kind| state.take_kind(kind))?;
+                        state.anchor(node, asked_by)
+                    })
+                    .await?;
                 }
                 Ok(Greeted { version, contracts })
             }
@@ -633,7 +655,7 @@ impl Mesh {
         &self,
         node: NodeId,
         name: String,
-        client_only: bool,
+        kind: Option<SignedEntry>,
         secret: Option<String>,
         enrolling: bool,
     ) -> Result<Result<(), &'static str>, StateError> {
@@ -646,6 +668,9 @@ impl Mesh {
         }
         // One that was let in and never heard of it comes back with the ticket that it used up.
         if let Some(secret) = secret.filter(|_| !trusted) {
+            let Some(kind) = kind else {
+                return Ok(Err(NO_KIND));
+            };
             let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
             // In one step, however the link ends: the ticket is spent only once the node is let in.
             let admitted = smol::unblock(move || {
@@ -661,10 +686,11 @@ impl Mesh {
                 let entry = Node {
                     name,
                     introduced_by: state.node,
-                    client_only,
                     asked_by: ticketed.asked_by,
                 };
-                let written = state.write(vec![(Key::Node { node }, Body::Node(entry))]);
+                let written = state
+                    .take_kind(kind)
+                    .and_then(|()| state.write(vec![(Key::Node { node }, Body::Node(entry))]));
                 if written.is_err() {
                     tickets.lock_unpoisoned().insert(secret, ticketed);
                 }

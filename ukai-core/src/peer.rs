@@ -7,8 +7,9 @@
 //!
 //! `refused` instead of any answer ends it. With the reason `this node was revoked` that is for
 //! good. Then every `digest` is answered with all entries, and `entries` are merged into
-//! `Stored::device`: the newest entry of every author about everything stays. Machines check the
-//! signatures, so this does not.
+//! `Stored::device`: the newest entry of every author about everything stays, and of two with the
+//! same stamp the one with the larger hash. Of what a node said it is, each stays. Machines check
+//! the signatures, so this does not.
 //!
 //! With a machine of another version nothing but the directory is exchanged, once, and then the link
 //! fails with the reason, unless it is too old to check the entries. This device may be the only way on which that machine hears of a revocation.
@@ -21,6 +22,7 @@ use std::{cmp::Ordering, collections::BTreeMap, mem};
 
 use makima_json::{Read, from_slice, from_str};
 use makima_protocol::rpc::LINE_END;
+use ukai_directory::EntryHash;
 
 use makima_client::Lines;
 
@@ -33,9 +35,11 @@ use crate::{
 };
 
 /// Of `ukai-daemon/src/mesh.rs`, which says what stays the same between versions, as the next one.
-const PEER_PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PEER_PROTOCOL_VERSION: u32 = 4;
 /// Machines before cannot check what the others sign now.
-const OLDEST_PEER_PROTOCOL_VERSION: u32 = 3;
+const OLDEST_PEER_PROTOCOL_VERSION: u32 = 4;
+/// `ukai_directory::Key::Kind`, as machines write it.
+const KIND_KEY: &str = r#"{"kind":"kind"}"#;
 const REVOKED: &str = "this node was revoked";
 const UNREADABLE: &str = "The machine speaks another version of ukai: update makima or this app";
 
@@ -70,8 +74,13 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    /// Says hello. A device that is new shows the secret of its ticket.
-    pub(crate) fn open(turn: &mut Turn<'_>, link: LinkId, secret: Option<&str>) -> Self {
+    /// Says hello. A device that is new shows the secret of its ticket, and what it signed that it is.
+    pub(crate) fn open(
+        turn: &mut Turn<'_>,
+        link: LinkId,
+        secret: Option<&str>,
+        kind: Option<&SignedEntry>,
+    ) -> Self {
         let peer = Self {
             stream: turn.out.open(Via::Link(link)),
             lines: Lines::default(),
@@ -85,7 +94,7 @@ impl Peer {
             name: &name,
             secret,
             contracts: BTreeMap::new(),
-            client_only: true,
+            kind,
         };
         peer.say(turn, &hello);
         peer
@@ -197,22 +206,29 @@ fn refused(reason: String) -> Met {
 }
 
 /// What an entry is about and who wrote it, and what decides between two of those.
-fn head(entry: &SignedEntry) -> Option<(String, Stamp)> {
-    let EntryHead { key, author, stamp } = from_str(&entry.payload).ok()?;
-    let about = format!("[{},{}]", key.text(), json(&author));
-    Some((about, stamp))
+fn head(entry: &SignedEntry) -> Option<(String, (Stamp, EntryHash))> {
+    let EntryHead {
+        key,
+        author,
+        stamp,
+        body,
+    } = from_str(&entry.payload).ok()?;
+    let about = match key.text() {
+        KIND_KEY => format!("[{KIND_KEY},{},{}]", json(&author), body.text()),
+        key => format!("[{key},{}]", json(&author)),
+    };
+    Some((about, (stamp, EntryHash::of(&entry.payload))))
 }
 
-/// Keeps the newest entry of every author about everything, as machines decide it. Those that were
-/// known are sorted in anew, since older versions wrote the keys of the map in another way.
-fn merge(known: &mut BTreeMap<String, SignedEntry>, news: Vec<SignedEntry>) {
+/// Keeps the entry of every author about everything that counts, as machines decide it. Those that
+/// were known are sorted in anew, since older versions wrote the keys of the map in another way.
+pub(crate) fn merge(known: &mut BTreeMap<String, SignedEntry>, news: Vec<SignedEntry>) {
     for entry in mem::take(known).into_values().chain(news) {
-        let Some((about, stamp)) = head(&entry) else {
+        let Some((about, rank)) = head(&entry) else {
             continue;
         };
-        let before = known.get(&about);
-        let before = before.and_then(|before| Some((head(before)?.1, &before.payload)));
-        if before.is_none_or(|before| before < (stamp, &entry.payload)) {
+        let before = known.get(&about).and_then(head);
+        if before.is_none_or(|(_, before)| before < rank) {
             known.insert(about, entry);
         }
     }
@@ -226,38 +242,59 @@ mod tests {
 
     const OLD_KEY: &str = "as an older version wrote it";
 
-    fn entry(author: &str, wall_ms: u64, counter: u64, said: &str) -> SignedEntry {
-        let payload = json!({
-            "key": { "kind": "project", "project": "app" },
-            "body": { "type": "from_the_future", "said": said },
-            "stamp": { "wall_ms": wall_ms, "counter": counter },
-            "author": author,
-        });
+    fn signed(payload: &serde_json::Value) -> SignedEntry {
         SignedEntry {
             payload: payload.to_string(),
             signature: String::new(),
         }
     }
 
+    fn entry(author: &str, wall_ms: u64, counter: u64, said: &str) -> SignedEntry {
+        signed(&json!({
+            "key": { "kind": "project", "project": "app" },
+            "body": { "type": "from_the_future", "said": said },
+            "stamp": { "wall_ms": wall_ms, "counter": counter },
+            "author": author,
+        }))
+    }
+
+    fn kind(author: &str, client_only: bool) -> SignedEntry {
+        signed(&json!({
+            "key": { "kind": "kind" },
+            "body": { "type": "kind", "client_only": client_only },
+            "stamp": { "wall_ms": 1, "counter": 0 },
+            "author": author,
+        }))
+    }
+
     #[test]
-    fn the_newest_entry_of_each_author_stays_in_whatever_order_they_come() {
-        let twin = entry("a", 10, 1, "zzz");
+    fn the_entry_that_counts_stays_in_whatever_order_they_come() {
+        let twins = [entry("a", 10, 1, "zzz"), entry("a", 10, 1, "at the same time")];
+        let twin = twins.iter().max_by_key(|twin| EntryHash::of(&twin.payload));
         let other = entry("b", 1, 0, "other");
         let old = entry("a", 9, 9, "old");
-        let mut news = vec![
-            old.clone(),
-            entry("a", 10, 0, "later"),
-            entry("a", 10, 1, "at the same time"),
-            twin.clone(),
-            other.clone(),
-        ];
+        let mut news = vec![old.clone(), entry("a", 10, 0, "later"), other.clone()];
+        news.extend(twins.clone());
         for _ in 0..news.len() {
             news.rotate_left(1);
             let mut known = BTreeMap::from([(OLD_KEY.to_owned(), old.clone())]);
             merge(&mut known, news.clone());
             merge(&mut known, news.iter().rev().cloned().collect());
             let known: Vec<SignedEntry> = known.into_values().collect();
-            assert_eq!(known, [twin.clone(), other.clone()]);
+            assert_eq!(known, [twin.unwrap().clone(), other.clone()]);
         }
+    }
+
+    #[test]
+    fn both_that_a_node_said_it_is_stay() {
+        let mut known = BTreeMap::new();
+        merge(&mut known, vec![kind("a", true), kind("a", false), kind("a", true)]);
+        assert_eq!(known.len(), 2);
+    }
+
+    #[test]
+    fn what_a_node_says_it_is_is_known_by_its_key() {
+        let key = serde_json::to_string(&ukai_directory::Key::Kind).unwrap();
+        assert_eq!(key, KIND_KEY);
     }
 }

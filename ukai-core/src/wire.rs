@@ -76,7 +76,8 @@ pub(crate) enum PeerSaid<'a> {
         name: &'a str,
         secret: Option<&'a str>,
         contracts: BTreeMap<String, ()>,
-        client_only: bool,
+        /// What this device signed that it is, for whoever lets it in.
+        kind: Option<&'a SignedEntry>,
     },
     Welcome {},
     Digest {
@@ -93,6 +94,8 @@ record! {
         pub(crate) key: RawRef<'a>,
         pub(crate) author: Cow<'a, str>,
         pub(crate) stamp: Stamp,
+        /// Of two that a node said it is, both stay.
+        pub(crate) body: RawRef<'a>,
     }
 }
 

@@ -9263,6 +9263,7 @@ dependencies = [
 name = "ukai-core"
 version = "0.8.0"
 dependencies = [
+ "ed25519-dalek",
  "makima-client",
  "makima-domain",
  "makima-json",
@@ -9273,6 +9274,7 @@ dependencies = [
  "serde_json",
  "test-case",
  "ukai-core",
+ "ukai-directory",
  "ukai-protocol",
 ]
 
@@ -9330,6 +9332,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "test-case",
  "thiserror 2.0.20",
 ]
