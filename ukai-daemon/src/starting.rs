@@ -93,6 +93,9 @@ impl From<StartError> for RpcError {
                 Failure::PrimaryOffline(Some(copies)).into_error(message)
             }
             StartError::Copy(error) => error.into(),
+            StartError::TooManyPrompts | StartError::Thread(ThreadError::NotSent(_)) => {
+                Failure::NotSent.into_error(message)
+            }
             _ => Self::new(FAILED_CODE, message),
         }
     }

@@ -464,7 +464,7 @@ impl Shell<'_> {
             }
             Effect::Answer { question, answer } => {
                 if let Some(reply) = session.questions.remove(&question) {
-                    let _ = reply.send(answer);
+                    let _ = reply.send(answer.map_err(|failed| failed.text));
                 }
             }
             Effect::Show(views) => {

@@ -234,7 +234,7 @@ export class Shell {
     const waiting = this.#questions.get(question);
     this.#questions.delete(question);
     if ("Ok" in answer) waiting?.done(answer.Ok);
-    else waiting?.failed(new Error(answer.Err));
+    else waiting?.failed(new Error(answer.Err.text));
   }
 
   #save({ save, slot, text }: Of<"save">): void {

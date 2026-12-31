@@ -430,6 +430,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        effect::Failed,
         questions::BROKEN,
         replay::Replay,
         values::{LinkId, StreamId},
@@ -735,7 +736,7 @@ mod tests {
         assert!(matches!(contact(&effects), Some(Contact::Lost { .. })));
         assert!(effects.contains(&Effect::Answer {
             question: QUESTION,
-            answer: Err(BROKEN.to_owned()),
+            answer: Err(Failed::undone(BROKEN)),
         }));
         core.known.way = Ok(Via::Link(LinkId(1)));
         let effects = core.handle(Time::default(), Input::Drawn);
@@ -764,14 +765,33 @@ mod tests {
         });
         let (question, answered) = answered.unwrap();
         assert_eq!(question, QUESTION);
-        let answered = answered.as_ref().map(|it| it.text()).map_err(|it| &**it);
+        let answered = answered.as_ref().map(|it| it.text()).map_err(|it| it.text.as_str());
         assert_eq!(answered, expected);
         assert!(effects.contains(&Effect::Close { stream: SECOND }));
     }
 
+    /// The daemon may have done it before the connection closed.
+    #[test]
+    fn a_question_whose_connection_closes_after_it_went_out_may_have_been_done() {
+        const CLOSED: &str = "the daemon closed the connection";
+        let mut replay = connected();
+        assert_eq!(Replay::opened(&replay.give(ask())), [SECOND]);
+        let asked = Replay::written(&replay.says(SECOND, &welcome(None)), SECOND);
+        assert_eq!(asked[0]["method"], LIST_COMMANDS);
+        let reason = Some(CLOSED.to_owned());
+        let effects = replay.give(Input::Closed { stream: SECOND, reason });
+        let failed = Failed {
+            text: CLOSED.to_owned(),
+            may_be_done: true,
+        };
+        let answer = Err(failed);
+        let expected = Effect::Answer { question: QUESTION, answer };
+        assert!(effects.contains(&expected), "{effects:?}");
+    }
+
     #[test]
     fn a_question_without_a_way_is_answered_at_once() {
-        let answer = Err(NOT_CONNECTED.to_owned());
+        let answer = Err(Failed::undone(NOT_CONNECTED));
         let expected = Effect::Answer {
             question: QUESTION,
             answer,

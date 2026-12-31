@@ -16,6 +16,25 @@ pub enum Via {
     Link(LinkId),
 }
 
+/// Why a question got no answer, as a sentence for the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Failed {
+    pub text: String,
+    /// What was asked may have been done all the same: it went out to the daemon, and nothing said
+    /// that it was not done. A broken link after that leaves it open.
+    pub may_be_done: bool,
+}
+
+impl Failed {
+    /// Nothing of what was asked was done.
+    pub fn undone(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            may_be_done: false,
+        }
+    }
+}
+
 /// Something for the shell to do. Those of one input come in this order: what is for the
 /// network, with answers and logs between, as it was decided; then what is to be saved; then at most
 /// one [`Self::Show`]; and last at most one [`Self::WakeAt`].
@@ -67,7 +86,7 @@ pub enum Effect {
     /// Exactly one for each question, unless the core ends. A failure is a sentence for the user.
     Answer {
         question: QuestionId,
-        answer: Result<Raw, String>,
+        answer: Result<Raw, Failed>,
     },
     /// Never empty. Not again before [`Input::Drawn`](crate::Input::Drawn).
     Show(Vec<View>),

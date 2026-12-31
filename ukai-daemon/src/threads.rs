@@ -124,9 +124,16 @@ pub enum ThreadError {
     Worker(#[from] WorkerError),
     #[error(transparent)]
     State(#[from] StateError),
+    /// The message did not reach the agent, for certain.
+    #[error(transparent)]
+    NotSent(Box<ThreadError>),
 }
 
 impl ThreadError {
+    fn not_sent(self) -> Self {
+        Self::NotSent(Box::new(self))
+    }
+
     /// Whether another makima runs the session. Nothing else is a reason to give it up.
     fn is_held_elsewhere(&self) -> bool {
         matches!(self, Self::Worker(WorkerError::Refused(refusal)) if refusal.code == SESSION_BUSY_CODE)
@@ -512,12 +519,16 @@ impl Threads {
 
     /// Returns once the message is with the agent and saved.
     pub async fn prompt(&self, session_id: &str, text: String) -> Result<(), ThreadError> {
-        let thread = self.find(session_id)?;
+        let thread = self.find(session_id).map_err(ThreadError::not_sent)?;
         let worker = {
             let gate = thread.hold().await;
-            let worker = self.ensure(&thread, &gate, Wish::GoOn).await?;
+            let worker = self.ensure(&thread, &gate, Wish::GoOn).await;
+            let worker = worker.map_err(ThreadError::not_sent)?;
             thread.activity.touch();
-            worker.prompt(session_id, text).await?;
+            worker.prompt(session_id, text).await.map_err(|error| match error {
+                WorkerError::PromptRefused(_) => ThreadError::from(error).not_sent(),
+                error => error.into(),
+            })?;
             worker
         };
         // Without the gate: a store that fails must not keep anybody from stopping the thread.

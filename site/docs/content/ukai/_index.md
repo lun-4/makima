@@ -239,6 +239,8 @@ Beside the [directories of makima](/docs/configuration/#directory-layout), with 
 
 On Windows all of it is in `%APPDATA%\ukai\`. The sessions of threads are in `makima.db` like all others.
 
+A machine that was revoked by mistake comes back only with a new key, and its key is in `ukai.db`. Stop the daemon, move `ukai.db` aside (for example to `ukai.db.revoked`) instead of deleting it, start the daemon again and enroll the machine anew. The new `ukai.db` does not know which sessions were threads on this machine, the phones and browsers you added, what plugins kept, or which folders ukai made, so ukai never deletes those folders. The sessions themselves stay in `makima.db`, and the old file keeps all the rest.
+
 ## What it does not do
 
 - **Copies are not kept in sync.** A copy is made once. After that it is a folder of its own, so use git between them.

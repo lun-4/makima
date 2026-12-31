@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 
 use makima_client::{Call, Failure, QuestionId, Raw, Time};
 
+use ukai_protocol::NOT_SENT_CODE;
+
 use crate::{
     connection::{Connection, Heard, Pushes},
+    effect::Failed,
     known::Known,
     part::{Part, Turn},
     values::{AskId, StreamId},
@@ -11,7 +14,7 @@ use crate::{
 };
 
 /// What was asked may have been done.
-pub const BROKEN: &str = "the connection broke";
+pub(crate) const BROKEN: &str = "the connection broke";
 
 /// Who waits for an answer of the daemon.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +69,8 @@ pub(crate) struct Answered {
 struct Question {
     connection: Connection<()>,
     asked: Asked,
+    /// Whether it went out to the daemon, which may have done it from then on.
+    is_sent: bool,
 }
 
 /// Asks the daemon, each time on a connection of its own: a provider or a copy may take its time.
@@ -96,20 +101,33 @@ impl Questions {
             Ok(via) => *via,
             Err(reason) => {
                 let failure = Failure::here(reason);
-                return answer(turn, asked, Err(failure));
+                return answer(turn, asked, Err(failure), false);
             }
         };
         let connection = Connection::open(turn, via, Pushes::Ignored);
-        let question = Question { connection, asked };
+        let question = Question {
+            connection,
+            asked,
+            is_sent: false,
+        };
         self.0.insert(question.connection.stream, question);
     }
 }
 
-fn answer(turn: &mut Turn<'_>, Asked { id, asker, .. }: Asked, answer: Result<Raw, Failure>) {
+/// {is_sent}: the question went out.
+fn answer(
+    turn: &mut Turn<'_>,
+    Asked { id, asker, .. }: Asked,
+    answer: Result<Raw, Failure>,
+    is_sent: bool,
+) {
     match (asker, answer) {
         (Asker::Screen(question), answer) => {
-            turn.out
-                .answer(question, answer.map_err(|error| error.message));
+            let failed = |failure: Failure| Failed {
+                may_be_done: is_sent && failure.code != NOT_SENT_CODE,
+                text: failure.message,
+            };
+            turn.out.answer(question, answer.map_err(failed));
         }
         (Asker::Nobody | Asker::Told(_), Err(error)) => turn.out.notice(error.message, true),
         (Asker::Told(text), Ok(_)) => turn.out.notice(text, false),
@@ -130,7 +148,8 @@ impl Part for Questions {
 
     fn moved(&mut self, turn: &mut Turn<'_>) {
         for (_, question) in std::mem::take(&mut self.0) {
-            answer(turn, question.asked, Err(Failure::here(BROKEN)));
+            let failure = Failure::here(BROKEN);
+            answer(turn, question.asked, Err(failure), question.is_sent);
         }
     }
 
@@ -142,6 +161,7 @@ impl Part for Questions {
             let answered = match heard {
                 Heard::Welcome(_) => {
                     question.connection.ask(turn, &question.asked.call, ());
+                    question.is_sent = true;
                     continue;
                 }
                 Heard::Notice { .. } => continue,
@@ -154,7 +174,7 @@ impl Part for Questions {
             };
             turn.out.close(stream);
             if let Some(question) = self.0.remove(&stream) {
-                answer(turn, question.asked, answered);
+                answer(turn, question.asked, answered, question.is_sent);
             }
             break;
         }
@@ -166,7 +186,7 @@ impl Part for Questions {
             return false;
         };
         let failure = Failure::here(reason.unwrap_or(BROKEN));
-        answer(turn, question.asked, Err(failure));
+        answer(turn, question.asked, Err(failure), question.is_sent);
         true
     }
 
@@ -258,6 +278,54 @@ mod tests {
         let closed = Effect::Close { stream: STREAM };
         assert_eq!(turn.out.take().contains(&closed), is_dropped);
         assert!(turn.out.take_answered().is_empty());
+    }
+
+    /// Only what certainly never reached the daemon, or what it says it did not do, was not done.
+    #[test_case(false, None, false ; "closed_before_it_went_out")]
+    #[test_case(true, None, true ; "closed_after_it_went_out")]
+    #[test_case(true, Some(NOT_SENT_CODE), false ; "not_sent_says_the_daemon")]
+    #[test_case(true, Some(CODE), true ; "another_failure_of_the_daemon")]
+    fn a_failure_says_whether_it_may_have_been_done(
+        is_welcome: bool,
+        failure: Option<i64>,
+        may_be_done: bool,
+    ) {
+        const CLOSED: &str = "the daemon closed the connection";
+        let mut known = Known::new(&Replay::start(""), Stored::default());
+        known.way = Ok(Via::Daemon);
+        let mut out = Out::default();
+        let question = QuestionId(1);
+        out.ask(Asker::Screen(question), Call::without_params(METHOD));
+        let asked = out.take_asked().remove(0);
+        let now = Time::default();
+        let (known, out) = (&mut known, &mut out);
+        let mut turn = Turn { now, known, out };
+        let mut questions = Questions::default();
+        questions.ask(&mut turn, asked);
+        if is_welcome {
+            let welcome = json!({ "id": 1, "result": { "node": "" } });
+            assert!(questions.received(&mut turn, STREAM, format!("{welcome}\n").as_bytes()));
+        }
+        let text = match failure {
+            Some(code) => {
+                let error = json!({ "id": 2, "error": { "code": code, "message": REASON } });
+                assert!(questions.received(&mut turn, STREAM, format!("{error}\n").as_bytes()));
+                REASON
+            }
+            None => {
+                assert!(questions.closed(&mut turn, STREAM, Some(CLOSED)));
+                CLOSED
+            }
+        };
+        let failed = Failed {
+            text: text.to_owned(),
+            may_be_done,
+        };
+        let answered = Effect::Answer {
+            question,
+            answer: Err(failed),
+        };
+        assert!(turn.out.take().contains(&answered));
     }
 
     #[test]

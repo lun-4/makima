@@ -26,6 +26,7 @@ use ukai_protocol::REFUSED_CODE;
 use self::errands::{Errand, Reading, Step as ErrandStep};
 use crate::{
     connection::{Connection, Heard, Pushes},
+    effect::Failed,
     input::{Screen, Start},
     known::Known,
     part::{Part, Turn, read},
@@ -151,7 +152,9 @@ impl Thread {
                         self.rests_a_while(turn.now);
                     }
                 }
-                Effect::Answer { question, answer } => turn.out.answer(question, answer),
+                Effect::Answer { question, answer } => {
+                    turn.out.answer(question, answer.map_err(Failed::undone));
+                }
                 Effect::Sessions { request, asked } => self.run(turn, composer, request, asked),
                 Effect::Log(text) => turn.out.log(text),
             }
@@ -606,9 +609,9 @@ impl Threads {
                 _,
                 SessionAction::Picture { question, .. }
                 | SessionAction::Attachment { question, .. },
-            ) => turn.out.answer(question, Err(NO_PICTURE.to_owned())),
+            ) => turn.out.answer(question, Err(Failed::undone(NO_PICTURE))),
             (_, SessionAction::SaveLate { question, .. }) => {
-                turn.out.answer(question, Err(NOT_CONNECTED.to_owned()));
+                turn.out.answer(question, Err(Failed::undone(NOT_CONNECTED)));
             }
             (Some(composer), SessionAction::Compose(act)) => {
                 let mut out = client::Out::default();
@@ -703,7 +706,7 @@ impl Threads {
                 thread.session.ends(&mut out);
                 for effect in out.take() {
                     if let Effect::Answer { question, answer } = effect {
-                        turn.out.answer(question, answer);
+                        turn.out.answer(question, answer.map_err(Failed::undone));
                     }
                 }
                 tell(turn, thread.id(), &mut out);
@@ -1378,7 +1381,7 @@ mod tests {
         };
         let expected = match is_saved {
             true => Ok(Raw::default()),
-            false => Err(NOT_CONNECTED.to_owned()),
+            false => Err(Failed::undone(NOT_CONNECTED)),
         };
         assert!(effects.contains(&Effect::Answer {
             question: QUESTION,
@@ -1518,7 +1521,7 @@ mod tests {
             item: 0,
             picture: 0,
         }));
-        let answer = Err(NO_PICTURE.to_owned());
+        let answer = Err(Failed::undone(NO_PICTURE));
         assert_eq!(
             effects,
             [Effect::Answer {
@@ -1562,7 +1565,7 @@ mod tests {
         // It is not there any more, and is answered for.
         compose(&mut replay, ComposeAction::Detach { id });
         let effects = replay.give(act(SessionAction::Attachment { question, id }));
-        let answer = Err(NO_PICTURE.to_owned());
+        let answer = Err(Failed::undone(NO_PICTURE));
         assert!(effects.contains(&Effect::Answer { question, answer }));
     }
 

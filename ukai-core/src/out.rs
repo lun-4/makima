@@ -3,7 +3,7 @@ use std::mem;
 use makima_client::{Call, QuestionId, Raw};
 
 use crate::{
-    effect::{Effect, Via},
+    effect::{Effect, Failed, Via},
     questions::{Answered, Asked, Asker},
     values::{AskId, LinkId, SaveId, StreamId},
     view::Notice,
@@ -91,7 +91,7 @@ impl Out {
         save
     }
 
-    pub(crate) fn answer(&mut self, question: QuestionId, answer: Result<Raw, String>) {
+    pub(crate) fn answer(&mut self, question: QuestionId, answer: Result<Raw, Failed>) {
         self.effects.push(Effect::Answer { question, answer });
     }
 

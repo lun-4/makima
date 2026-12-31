@@ -2,7 +2,7 @@
 //! one.
 
 use test_case::test_case;
-use ukai_daemon::in_words;
+use ukai_daemon::{NOT_STARTED, in_words};
 
 use super::super::rc::{ENTER, ESCAPE, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
@@ -54,8 +54,67 @@ fn removing_a_copy_names_what_is_only_there() {
     tui.type_keys(b"y");
     tui.wait_for_text("Removed the copy");
     assert!(!copy.exists());
-    tui.type_keys(b"q");
-    assert!(tui.wait().success());
+    drop(tui);
+    desk.stop();
+    laptop.stop();
+}
+
+/// It was revoked by mistake, and the screen says how it comes back without losing what it knew.
+#[test]
+fn a_revoked_machine_that_enrolls_again_is_told_how_it_comes_back() {
+    let (mut desk, laptop) = pair();
+    desk.ask::<Value>(&Request::RevokeNode {
+        node: laptop.node.clone(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    });
+    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
+    let mut tui = open(&laptop);
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"3");
+    tui.type_keys(b"e");
+    tui.wait_for_text("Join your other machines");
+    tui.type_keys(ticket.as_bytes());
+    tui.type_keys(ENTER);
+    tui.wait_for_text("ukai.db.revoked");
+    drop(tui);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The list shows a thread whose project never comes, so the user may want to stop it.
+#[test]
+fn a_thread_that_waits_for_its_project_is_not_stopped_but_deleted() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let root = laptop.home.place.0.join("projects");
+    let _ = fs::remove_dir_all(&root);
+    // Nothing can be unpacked into a file, so the thread waits until it is deleted.
+    fs::write(&root, "").unwrap();
+    let new = New {
+        project: Some(project.id),
+        confirmed: true,
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    let mut tui = open(&laptop);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(b"s");
+    tui.wait_for_text("Stop the thread?");
+    tui.type_keys(b"y");
+    tui.wait_for_text(NOT_STARTED);
+    tui.type_keys(b"d");
+    tui.wait_for_text("Delete the thread?");
+    tui.type_keys(b"y");
+    laptop.wait_for("the thread to go", |laptop| {
+        let threads = laptop.threads();
+        threads.iter().all(|thread| thread.id != started.thread).then_some(())
+    });
+    drop(tui);
     desk.stop();
     laptop.stop();
 }

@@ -42,7 +42,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
 /// What a machine that was revoked by mistake does.
-pub const NEW_KEY: &str = "It comes back only with a new key: stop `makima ukai daemon` here, delete ukai/ukai.db in the state folder of makima, start the daemon again and enroll anew";
+pub const NEW_KEY: &str = "It comes back only with a new key. Stop `makima ukai daemon` here, move ukai.db aside to keep it, for example to ukai.db.revoked in the same folder (~/.local/state/ukai/ on Linux and macOS), start the daemon again and enroll anew. The new ukai.db has a new key, and does not know which sessions were threads here, the phones and browsers that were added, what plugins kept, or which folders ukai made, so ukai never deletes those. The old file keeps all of it";
 pub const NOT_ENROLLED: &str = "this node is not enrolled here; it needs a new ticket";
 pub const TOO_OLD: &str =
     "this version of ukai is too old for the other machine; update it, then enroll again";

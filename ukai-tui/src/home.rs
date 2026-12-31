@@ -27,12 +27,13 @@ use ukai_core_host::view::{
     Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
 };
 use ukai_core_host::{
-    Action, BROKEN, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
+    Action, ComposeAction, Failed, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
     SourceAnswer,
 };
 use ukai_protocol::{
-    Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, WENT_AWAY, ask,
+    Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
 };
+use ukai_client::work_in_copy;
 use unicode_width::UnicodeWidthStr;
 
 use makima_ui::animation::SPINNER_FRAME;
@@ -149,11 +150,11 @@ pub(super) enum Answer {
     /// {text} is nowhere but here, unless only the answer got lost.
     NotSent {
         text: String,
-        error: String,
+        error: Failed,
     },
 }
 
-type Reply = Box<dyn FnOnce(Result<Raw, String>) -> Answer>;
+type Reply = Box<dyn FnOnce(Result<Raw, Failed>) -> Answer>;
 
 /// Wakes the screen for what a thread found out.
 #[derive(Clone)]
@@ -322,7 +323,7 @@ impl Home {
                     };
                     self.question(act, move |answer| Answer::SavedLate {
                         save,
-                        problem: answer.err(),
+                        problem: answer.err().map(|failed| failed.text),
                     });
                 }
                 LateNews::Unsaved(text) => self.complain(text),
@@ -859,7 +860,7 @@ impl Home {
             thread,
             text: text.clone(),
         };
-        self.ask(request, move |answer| match answer {
+        self.ask_for_deed(request, move |answer| match answer {
             Ok(()) => Answer::Done("Sent".to_owned()),
             Err(error) => Answer::NotSent { text, error },
         });
@@ -880,6 +881,15 @@ impl Home {
         request: impl Asks<T>,
         then: impl FnOnce(Result<T, String>) -> Answer + 'static,
     ) {
+        self.ask_for_deed(request, |answer| then(answer.map_err(|failed| failed.text)));
+    }
+
+    /// As [`Self::ask`], for a deed that may have been done although it failed.
+    fn ask_for_deed<T: DeserializeOwned>(
+        &mut self,
+        request: impl Asks<T>,
+        then: impl FnOnce(Result<T, Failed>) -> Answer + 'static,
+    ) {
         let (method, params) = match wire(&request.into_request()) {
             Ok(wire) => wire,
             Err(error) => return self.complain(error.to_string()),
@@ -891,14 +901,19 @@ impl Home {
         };
         self.question(act, move |answer| {
             let read = |answer: Raw| serde_json::from_str(answer.text());
-            then(answer.and_then(|answer| read(answer).map_err(|error| error.to_string())))
+            // The daemon did it, and only its answer cannot be read.
+            let unread = |error: serde_json::Error| Failed {
+                text: error.to_string(),
+                may_be_done: true,
+            };
+            then(answer.and_then(|answer| read(answer).map_err(unread)))
         });
     }
 
     fn question(
         &mut self,
         act: impl FnOnce(QuestionId) -> Action,
-        reply: impl FnOnce(Result<Raw, String>) -> Answer + 'static,
+        reply: impl FnOnce(Result<Raw, Failed>) -> Answer + 'static,
     ) {
         if let Some(shell) = &mut self.shell {
             let question = shell.question(act);
@@ -965,9 +980,8 @@ impl Home {
                 self.show(picked);
             }
             Answer::NotSent { text, error } => {
-                let is_unsure = error == BROKEN || error.starts_with(WENT_AWAY);
-                let what = if is_unsure { MAYBE_LOST } else { NOT_SENT };
-                let why = format!("{what}: {error}");
+                let what = if error.may_be_done { MAYBE_LOST } else { NOT_SENT };
+                let why = format!("{what}: {}", error.text);
                 let mut lines = vec![why.clone(), String::new()];
                 lines.extend(text.lines().map(str::to_owned));
                 self.complain(why);
@@ -1171,7 +1185,7 @@ impl Home {
                 self.say(LOOKING_AT_COPY);
                 // The machine with the copy says what it has that may be nowhere else.
                 self.ask(look, move |looked| {
-                    let work = looked.unwrap_or_else(|error| error);
+                    let work = work_in_copy(looked);
                     Answer::Ask(Above::Confirm {
                         title: " Remove the copy? ",
                         text: vec![place, work, fate.to_owned()],
