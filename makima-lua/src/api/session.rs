@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use makima_agent::SessionMailbox;
-use makima_agent::session::writer::StoredSession;
+use makima_agent::session::writer::{StoredSession, store_new};
 use makima_domain::id::{MakimaId, RANDOM_BYTES};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_protocol::session::SessionNotify;
@@ -446,9 +446,6 @@ fn save_imported(
     opts: ImportOpts,
 ) -> Result<Option<MakimaId>, SessionError> {
     let id = imported_id(&opts.key);
-    if state_dir.store()?.journal_head(&id.to_string())?.is_some() {
-        return Ok(None);
-    }
     let model = read_recents(state_dir)
         .into_iter()
         .next()
@@ -459,8 +456,7 @@ fn save_imported(
     session.set_title(opts.title);
     session.created_at = opts.updated_at;
     session.updated_at = opts.updated_at;
-    session.save(state_dir)?;
-    Ok(Some(id))
+    Ok(store_new(state_dir, &session)?.then_some(id))
 }
 
 /// Carries no time: the conversation may grow, and its id must not follow.

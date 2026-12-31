@@ -28,7 +28,7 @@ local LEDGER_FILE = "inherit.json"
 local MAX_NAMED_SESSIONS = 3
 
 local options = makima.api.register_options({
-  memories = { default = true, desc = "At launch, import the memories Claude Code keeps for this project." },
+  memories = { default = true, desc = "At launch, import the memories Claude Code and oh-my-pi keep for this project." },
   rules = { default = true, desc = "Add the global instruction files of other coding agents to the system prompt." },
   sessions = { default = true, desc = "At launch, import this project's conversations from other coding agents." },
 })
@@ -570,7 +570,10 @@ local function run_picker(cwd)
     { label = "Rules (" .. #plan.rules .. ")", detail = "foreign rule files makima does not load itself" },
     { label = "Skills (" .. #plan.skills .. ")", detail = "SKILL.md trees from Claude Code plugins" },
     { label = "MCP servers (" .. #plan.mcp .. ")", detail = "append to ~/.config/makima/mcp.toml" },
-    { label = "Memories (" .. #plan.memories .. ")", detail = "Claude Code project memories" },
+    {
+      label = "Memories (" .. #plan.memories .. ")",
+      detail = "what Claude Code and oh-my-pi remember of this project",
+    },
     { label = "Conversations (" .. #plan.conversations .. ")", detail = "import as resumable sessions" },
   }
   local event = makima.ui.open_list_picker(items, {

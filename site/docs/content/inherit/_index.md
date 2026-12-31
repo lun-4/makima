@@ -14,7 +14,7 @@ Switching to Makima should not mean starting from an empty config. Makima finds 
 | Kind | From | How |
 |------|------|-----|
 | Conversations | Claude Code, Codex, oh-my-pi, Gemini CLI, Continue, Cline and Copilot Chat | this project's chats become sessions when the UI starts, and after `/cd` |
-| Memories | Claude Code | this project's memories are copied into the Makima memory store at the same time |
+| Memories | Claude Code, oh-my-pi | this project's memories are copied into the Makima memory store at the same time |
 | Global rules | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md`, `~/.gemini/GEMINI.md`, and the Copilot and Windsurf ones | read in place, added to the system prompt |
 | Skills | every agent's `skills/` directory | read in place, see [Skills](/docs/skills/#where-skills-live) |
 | MCP servers | every agent's config in your home directory | read in place, see [MCP](/docs/mcp/#inherited-servers) |
@@ -45,7 +45,7 @@ The rest needs you to ask, because it lands in your own files or comes from a re
 | Rules | `.cursorrules`, `.windsurfrules`, `.clinerules`, `.cursor/rules/*.mdc`, `.windsurf/rules/`, `.github/instructions/*.instructions.md` | `~/.config/makima/AGENTS.md`, inside a marked block |
 | Skills | installed Claude Code plugins | `<project>/.claude/skills/<name>/SKILL.md` |
 | MCP servers | `mcp.json`, `.claude.json`, `.codex/config.toml`, `.gemini/settings.json`, `.vscode/mcp.json`, Cline settings and more | appended to `~/.config/makima/mcp.toml` |
-| Memories | Claude Code `<project>/memory/*.md` | the project's Makima memory store, so `/memory` sees them |
+| Memories | Claude Code `<project>/memory/*.md`, oh-my-pi `memories/<project>/MEMORY.md` and `learned.md` | the project's Makima memory store, so `/memory` sees them |
 | Conversations | Claude Code, OpenAI Codex, oh-my-pi, Gemini CLI, Continue, Cline and Copilot Chat | new resumable Makima sessions |
 
 Makima already loads the first of `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `GEMINI.md` and the rest from each project directory, so those are skipped: importing them again would pay for the same text on every request.
@@ -66,3 +66,5 @@ Every import is a no-op when there is nothing new. A rule block is replaced in p
 
 - A conversation is converted to Makima's own message shape. The text, thinking, tool calls and tool results come across; tool output that a source stored separately is dropped.
 - Very large transcripts (over 24 MB) are skipped rather than read into memory.
+- A memory is copied once. What the other agent adds to the same file later does not follow.
+- oh-my-pi's memories come across from its `local` backend. The `mnemopi` database and a `hindsight` server are not read.

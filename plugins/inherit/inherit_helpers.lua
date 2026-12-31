@@ -621,14 +621,41 @@ function M.skills()
   return out
 end
 
--- Claude Code memories: `<dir>/<name>.md` with YAML frontmatter, indexed by a
--- MEMORY.md line per file. Only memories for this project are imported.
+-- What oh-my-pi's `local` memory backend keeps for a project: the document it
+-- consolidates from past sessions, and the lessons its `learn` tool saved.
+-- `memory_summary.md` next to them only shortens the first one.
+local OMP_MEMORY_FILES = {
+  { file = "MEMORY.md", name = "omp-memory", description = "oh-my-pi's long-term memory of this project" },
+  { file = "learned.md", name = "omp-learned", description = "lessons oh-my-pi learned in this project" },
+}
+
+local function add_omp_memories(out, h, cwd)
+  local project_dir = "--" .. cwd:gsub("^[/\\]", ""):gsub("[/\\:]", "-") .. "--"
+  local dir = join(h, ".omp", "agent", "memories", project_dir)
+  for _, memory in ipairs(OMP_MEMORY_FILES) do
+    local path = join(dir, memory.file)
+    local content = trim(read(path) or "")
+    if content ~= "" then
+      out[#out + 1] = {
+        source = "omp",
+        name = memory.name,
+        description = memory.description,
+        content = content,
+        path = path,
+      }
+    end
+  end
+end
+
+-- The memories other agents keep for this project. Claude Code has one
+-- `<name>.md` with YAML frontmatter for each, and an index in MEMORY.md.
 function M.memories(cwd)
   local out = {}
   local h = home()
   if not h then
     return out
   end
+  add_omp_memories(out, h, cwd)
   local root = join(h, ".claude", "projects")
   for _, project_dir in ipairs(sorted_entries(root, "directory")) do
     if M.same_project({ encoded = project_dir }, cwd) then

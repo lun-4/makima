@@ -216,6 +216,31 @@ fn importing_by_hand_after_the_launch_makes_no_second_copy() {
     assert_eq!(machine.sessions().len(), 1);
 }
 
+#[test]
+fn omp_memories_of_this_project_are_imported() {
+    let machine = Machine::new();
+    let root = home().join(".omp/agent/memories");
+    let cwd = cwd();
+    let project = cwd
+        .strip_prefix(['/', '\\'])
+        .unwrap_or(&cwd)
+        .replace(['/', '\\', ':'], "-");
+    for (dir, file) in [
+        (format!("--{project}--"), "MEMORY.md"),
+        (format!("--{project}--"), "learned.md"),
+        (format!("--{project}--"), "memory_summary.md"),
+        ("--another-project--".to_owned(), "MEMORY.md"),
+    ] {
+        machine
+            .fs
+            .seed(&root.join(dir).join(file), MEMORY_BODY.as_bytes().to_vec());
+    }
+    let host = machine.boot(json!({}));
+    launch(&host);
+    machine.fence(&host, "fence");
+    assert_eq!(machine.imported_memories(), 2);
+}
+
 #[test_case(json!({}), 1, 1 ; "all_on")]
 #[test_case(json!({ "sessions": false }), 0, 1 ; "sessions_off")]
 #[test_case(json!({ "memories": false }), 1, 0 ; "memories_off")]
