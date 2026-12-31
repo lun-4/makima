@@ -62,4 +62,4 @@ nix run github:lun-4/makima
 
 ## documentation
 
-more info at the [official docs](https://lun-4.github.io/makima/docs).
+more info at the [official docs](https://makima.ln4.net/docs/).
