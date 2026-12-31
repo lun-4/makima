@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use flume::RecvTimeoutError;
+use flume::{RecvTimeoutError, SendTimeoutError};
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::{AnswerRouter, PendingAnswer, SessionEventPump};
 use makima_agent::test_util::MockBackend;
@@ -1262,10 +1262,15 @@ fn a_late_answer_does_not_reach_the_worker_that_took_over() {
     drop(first);
     settle_again(&client);
     let (answer, reply) = pick(&second);
-    late.send(PickerResult::Choice(0)).unwrap();
-    // The channel holds one answer, so this returns once the client took the first. It takes it in
-    // the step that hands it on, before it can take the answer that comes next.
-    late.send(PickerResult::Choice(0)).unwrap();
+    // The client lets go of the channel in the step that hands the answer it took on, before it can
+    // take the answer that comes next.
+    loop {
+        match late.send_timeout(PickerResult::Choice(0), HANG_GUARD) {
+            Ok(()) => {}
+            Err(SendTimeoutError::Disconnected(_)) => break,
+            Err(SendTimeoutError::Timeout(_)) => panic!("the client never took the late answer"),
+        }
+    }
     answer.send(PickerResult::Close).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(PickerResult::Close));
 }
