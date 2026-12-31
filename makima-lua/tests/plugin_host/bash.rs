@@ -355,3 +355,65 @@ fn bash_auto_mode_skips_outer_permission_gate_for_its_session() {
     assert!(smol::block_on(inv.permission_scopes(Some(&session_ref))).is_none());
     smol::block_on(session.close()).unwrap();
 }
+
+const SAME_BODY_CALL_ID: &str = "bash-same-body-1";
+
+fn final_body(events: &flume::Receiver<makima_agent::Envelope>) -> String {
+    events
+        .drain()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+            _ => None,
+        })
+        .last()
+        .expect("the call drew a body")
+}
+
+/// A client that opens a call after it ended draws it again from the journal,
+/// and has to see what one that watched it run saw.
+#[cfg(unix)]
+#[test_case::test_case("exit 3" ; "failed_without_output")]
+#[test_case::test_case("true" ; "without_output")]
+#[test_case::test_case("echo hi; exit 2" ; "failed_with_output")]
+#[test_case::test_case("echo hi" ; "with_output")]
+fn a_restored_bash_call_shows_what_it_showed_live(command: &str) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+    let input = json!({ "command": command });
+
+    let done = block_on(run_as(
+        SAME_BODY_CALL_ID.to_owned(),
+        "bash",
+        &input,
+        &ctx,
+        CallOrigin::Model,
+    ));
+    let live = final_body(&events);
+
+    let (restored_tx, restored) = flume::unbounded();
+    let handle = host.event_handle();
+    handle.request_restore(
+        makima_lua::RestoreItem {
+            state_target: None,
+            header_only: false,
+            tool: Arc::from("bash"),
+            tool_use_id: SAME_BODY_CALL_ID.to_owned(),
+            output: done.output.as_text(),
+            input,
+            is_error: done.is_error,
+            tool_output_lines: ctx.tool_output_lines,
+            theme_gen: None,
+            clicks: Vec::new(),
+            state: None,
+        },
+        EventSender::new(restored_tx),
+    );
+    handle.wait_restore_complete_for_test();
+
+    assert_eq!(final_body(&restored), live);
+}

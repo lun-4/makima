@@ -438,6 +438,14 @@ makima.api.register_tool({
       local body, code = output:match("^(.-)\nExit code: (%d+)$")
       if body then
         view:append_text(body)
+      else
+        code = output:match("^Exit code: (%d+)$")
+        if code then
+          view:clear()
+          view:append({ { "No output", "dim" } })
+        end
+      end
+      if code then
         view:append({ { "Exit code: " .. code, "dim" } })
       else
         view:append_text(output)
