@@ -645,6 +645,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
   }, [shell, id]);
   const covers = (["window", "picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
   const isCovered = own !== undefined || covers.length > 0;
+  useEffect(() => tell({ cover: { is_covered: isCovered } }), [tell, isCovered]);
   useKeymaps(here, isCovered || thread.dialog !== null);
   const title = thread.title || info?.title || "Thread";
   useTitle(surface(thread, "title") || title);

@@ -594,6 +594,45 @@ fn what_comes_up_under_the_mouse_is_not_answered() {
     desk.stop();
 }
 
+/// A tap that was meant for a menu of the page answers nothing that was below it.
+#[test]
+fn an_answer_right_after_a_menu_closes_does_not_count() {
+    let takes = format!("{ALLOW}?.matches(':disabled') === false");
+    let mut desk = Machine::new();
+    desk.home.set_init(PLUGIN);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/menu");
+    page.click("Ask before a tool runs");
+    page.wait_until_gone("Ask before a tool runs");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+    turn.call("bash", &json!({ "command": "echo it ran" }));
+    page.wait_until(&takes);
+
+    page.click("Keys");
+    page.wait_for_text("Says so");
+    page.eval(&format!(
+        "new MutationObserver((_, observer) => {{
+            if (document.querySelector('[role=dialog]')) return;
+            observer.disconnect();
+            {ALLOW}.click();
+        }}).observe(document.body, {{ childList: true, subtree: true }})"
+    ));
+    page.press("Escape");
+    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === true"));
+    page.wait_until(&takes);
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// Nobody should allow what they did not see.
 #[test]
 fn a_long_command_is_read_on_the_way_to_allow() {

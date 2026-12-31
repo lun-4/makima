@@ -159,6 +159,9 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun turnTo(agent: Agent) = act(ThreadAction.Agent(agent.id))
 
+    /** Something of the app itself lies above what the thread asks, and takes the taps that were meant for it. */
+    fun cover(isCovered: Boolean) = act(ThreadAction.Cover(isCovered))
+
     /** [bodies] has the whole output of a call from then on, for as long as somebody looks. */
     fun look(call: String, isSeen: Boolean) {
         act(ThreadAction.Look(call, isSeen))
