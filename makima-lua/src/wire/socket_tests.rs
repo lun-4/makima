@@ -1263,6 +1263,9 @@ fn a_late_answer_does_not_reach_the_worker_that_took_over() {
     settle_again(&client);
     let (answer, reply) = pick(&second);
     late.send(PickerResult::Choice(0)).unwrap();
+    // The channel holds one answer, so this returns once the client took the first. It takes it in
+    // the step that hands it on, before it can take the answer that comes next.
+    late.send(PickerResult::Choice(0)).unwrap();
     answer.send(PickerResult::Close).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(PickerResult::Close));
 }
