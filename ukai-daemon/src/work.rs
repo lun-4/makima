@@ -347,9 +347,9 @@ fn counts(count: usize, thing: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, process::Command as Process};
+    #[cfg(unix)]
     use std::{
-        fs,
-        process::Command as Process,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -357,18 +357,24 @@ mod tests {
         time::SystemTime,
     };
 
+    #[cfg(unix)]
     use makima_domain::LockExt;
     use tempfile::TempDir;
+    #[cfg(unix)]
     use test_case::test_case;
     use ukai_protocol::WORK_NOT_KNOWN;
 
     use super::*;
+    #[cfg(unix)]
     use crate::folders::Looks;
 
+    #[cfg(unix)]
     const CONFIG: &str = "config";
     const LIMIT: Duration = Duration::from_secs(60);
+    #[cfg(unix)]
     const HOUR: Duration = Duration::from_secs(3600);
     /// What a program that git must not run leaves behind.
+    #[cfg(unix)]
     const RAN: &str = "ran";
 
     fn run(folder: &Path, args: &[&str]) {
