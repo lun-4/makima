@@ -130,11 +130,12 @@ jobs:
       - run: just plain
         env:
           NEXTEST_TEST_THREADS: 16
-      # The same with the folders of ukai deleted, so that a path into one of them fails too.
+      # The same with the folders of ukai deleted, so that a path into one of them fails too. In a target
+      # folder of its own, so that nothing built while they were there is used again.
       - run: scripts/without-ukai.sh
-      - run: cargo clippy --workspace --tests -- -D warnings
-      - run: cargo nextest run --workspace
+      - run: just plain
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/without-ukai
           NEXTEST_TEST_THREADS: 16
 
   web:
