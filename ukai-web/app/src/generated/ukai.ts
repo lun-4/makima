@@ -62,7 +62,7 @@ export type Requests = {
 export type Answers = {
   "_ukai/nodes/list": Array<NodeInfo>;
   "_ukai/nodes/invite": Invitation;
-  "_ukai/nodes/enroll": Enrolled;
+  "_ukai/nodes/enroll": null;
   "_ukai/nodes/impact": RevocationImpact;
   "_ukai/nodes/revoke": null;
   "_ukai/projects/list": Array<ProjectInfo>;
@@ -143,8 +143,6 @@ export type Placement =
   | "offline";
 
 export type ModelInfo = { id: string; provider: string };
-
-export type Enrolled = { device_token: string | null };
 
 export type Push = { title: string; body: string | null; thread: StartedThread | null };
 
