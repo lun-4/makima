@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use test_case::test_case;
 
-use super::super::rc::{ENTER, INTERRUPT, only_session, open_by, store, until_turn};
+use super::super::rc::{ENTER, INTERRUPT, PROMPT_MARK, only_session, open_by, store, until_turn};
 use super::super::terminal::Tui;
 use super::both::rows;
 use super::tui::TOO_EARLY;
@@ -61,7 +61,7 @@ impl Talk {
         let home = Home::new();
         home.set_init(init);
         prepare(&home);
-        let tui = Self::open(&home, 0, &[]);
+        let tui = Self::open(&home, 0, &[], PROMPT_MARK);
         Self {
             home,
             tui,
@@ -74,16 +74,22 @@ impl Talk {
         home.place.0.join(format!("conversations-{opened}.jsonl"))
     }
 
-    fn open(home: &Home, opened: usize, args: &[&str]) -> Tui {
+    /// Once it `shows` that.
+    fn open(home: &Home, opened: usize, args: &[&str], shows: &str) -> Tui {
         let mut command = home.command();
         command.env(FILE_ENV, Self::file(home, opened));
         let tui = open_by(command, args);
-        tui.wait_for_text("\u{276f}");
+        tui.wait_for_text(shows);
         tui
     }
 
     /// Waits for this makima to end, and opens the session in another one, from what was saved.
     fn opens_again(self) -> Self {
+        self.opens_again_to(PROMPT_MARK)
+    }
+
+    /// As [`Self::opens_again`], until the new one `shows` that.
+    fn opens_again_to(self, shows: &str) -> Self {
         let Self {
             home,
             tui,
@@ -94,7 +100,7 @@ impl Talk {
         let session = only_session(&home);
         poll_until("the session to be free", || home.place.is_free(&session));
         let opened = opened + 1;
-        let tui = Self::open(&home, opened, &["-c", &session]);
+        let tui = Self::open(&home, opened, &["-c", &session], shows);
         Self {
             home,
             tui,
@@ -105,10 +111,15 @@ impl Talk {
 
     /// Opens the session again after a `kill -9`.
     fn dies(self) -> Self {
+        self.dies_to(PROMPT_MARK)
+    }
+
+    /// As [`Self::dies`], until the new one `shows` that.
+    fn dies_to(self, shows: &str) -> Self {
         let id = i32::try_from(self.tui.child.id()).unwrap();
         // SAFETY: no memory is involved.
         unsafe { libc::kill(id, libc::SIGKILL) };
-        self.opens_again()
+        self.opens_again_to(shows)
     }
 
     fn write(&mut self, text: &str) {
@@ -670,6 +681,18 @@ fn a_makima_that_died_in_a_call() {
     talk.tui.wait_for_text(SLEEPS_SAYS);
     let talk = talk.dies();
     talk.next_turn().finish(DONE);
+    talk.compare_both();
+}
+
+/// The question that was open is asked again, and is one call.
+#[test]
+fn a_makima_that_died_in_a_question() {
+    let mut talk = Talk::new("died-in-a-question", YOLO);
+    talk.ask(PROMPT).call("question", &a_question());
+    talk.tui.wait_for_text("the right one");
+    let mut talk = talk.dies_to("the right one");
+    talk.compare("asked");
+    until_turn(&talk.home, &mut talk.tui, ENTER).finish(DONE);
     talk.compare_both();
 }
 
