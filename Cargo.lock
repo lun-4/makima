@@ -9449,6 +9449,7 @@ dependencies = [
  "futures-lite",
  "libc",
  "makima-agent",
+ "makima-cli",
  "makima-domain",
  "makima-protocol",
  "makima-storage",
