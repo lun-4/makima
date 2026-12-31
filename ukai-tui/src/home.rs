@@ -27,11 +27,11 @@ use ukai_core_host::view::{
     Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
 };
 use ukai_core_host::{
-    Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
+    Action, BROKEN, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
     SourceAnswer,
 };
 use ukai_protocol::{
-    Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
+    Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, WENT_AWAY, ask,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -97,6 +97,8 @@ const NOWHERE_TO_COPY: &str = "every machine that is online has this project alr
 const COPY_IS_THERE: &str = "a copy is not kept in sync: ask a thread on it to pull";
 const ALREADY_COMING: &str = "The copy is on its way";
 const MAYBE_LOST: &str = "The message may not have arrived";
+const NOT_SENT: &str = "Not sent";
+pub(super) const LOADED_AGAIN: &str = "The thread was loaded again after an error";
 const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
@@ -291,9 +293,12 @@ impl Home {
         if let (Edited::File { id, .. }, Some(thread)) = (what, &self.thread) {
             let is_open = copy.at_once && !copy.is_changed;
             let said = is_open.then(|| copy.may_change());
-            self.late.watch(thread.id.clone(), *id, copy);
+            let dropped = self.late.watch(thread.id.clone(), *id, copy);
             if let Some(said) = said {
                 self.say(said);
+            }
+            if let Some(dropped) = dropped {
+                self.complain(dropped);
             }
         }
     }
@@ -378,11 +383,12 @@ impl Home {
         }
         for happened in happened {
             match happened {
-                Happened::Anew => {
+                Happened::Anew(fault) => {
                     if let Some(mut open) = self.thread.take() {
                         open.end();
                         self.late.opened(&open.id);
                         self.thread = Some(self.blank(open.id));
+                        self.complain(format!("{LOADED_AGAIN}: {fault}"));
                     }
                 }
                 Happened::Notice(notice) => {
@@ -955,7 +961,9 @@ impl Home {
                 self.show(picked);
             }
             Answer::NotSent { text, error } => {
-                let why = format!("{MAYBE_LOST}: {error}");
+                let is_unsure = error == BROKEN || error.starts_with(WENT_AWAY);
+                let what = if is_unsure { MAYBE_LOST } else { NOT_SENT };
+                let why = format!("{what}: {error}");
                 let mut lines = vec![why.clone(), String::new()];
                 lines.extend(text.lines().map(str::to_owned));
                 self.complain(why);

@@ -1718,6 +1718,20 @@ mod tests {
         replay.assert_same_again();
     }
 
+    /// The form for a new thread takes no picture.
+    #[test]
+    fn a_picture_behind_new_is_told_to_stay() {
+        let mut replay = ready();
+        write(&mut replay, "/new");
+        compose(&mut replay, ComposeAction::Send);
+        attach(&mut replay);
+        let effects = replay.give(Input::Drawn);
+        let told = Replay::views(&effects).into_iter().any(|view| {
+            matches!(view, View::Notice(notice) if notice.text.contains("The picture stays in this one"))
+        });
+        assert!(told);
+    }
+
     /// A plugin may have a command of this name that stays here.
     #[test]
     fn what_is_written_behind_a_new_that_leaves_nothing_can_be_sent() {

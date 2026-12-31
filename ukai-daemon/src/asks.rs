@@ -12,7 +12,7 @@ use thiserror::Error;
 use ukai_directory::NodeId;
 use ukai_net::{ByteReader, ByteStream, ByteWriter};
 use ukai_plugins::contracts::{self, Happening};
-use ukai_protocol::{FAILED_CODE, NewThread, ThreadInfo};
+use ukai_protocol::{FAILED_CODE, NewThread, ThreadInfo, WENT_AWAY};
 
 use crate::mesh::{Mesh, MeshError};
 
@@ -149,7 +149,7 @@ pub(crate) enum Told {
 pub(crate) enum PeerError {
     #[error(transparent)]
     Mesh(#[from] MeshError),
-    #[error("the other machine went away: {0}")]
+    #[error("{WENT_AWAY}: {0}")]
     Stream(#[from] io::Error),
     #[error("{0}")]
     Refused(RpcError),

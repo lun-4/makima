@@ -34,7 +34,7 @@ use crate::{
     plugins::{News, Plugins, thread_of},
     projects,
     server::Clients,
-    starting::Starter,
+    starting::{NOT_STARTED, Starter},
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
 };
@@ -505,6 +505,7 @@ impl Fleet {
             }
             Errand::Start { thread } => written(self.starter.start(*thread).await?),
             Errand::Prompt { thread, text } => written(self.starter.prompt(&thread, text).await?),
+            Errand::Stop { thread } if self.starter.is_waiting(&thread) => Err(failed(NOT_STARTED)),
             Errand::Stop { thread } => {
                 written(self.threads.end_worker(&thread).await.map_err(failed)?)
             }

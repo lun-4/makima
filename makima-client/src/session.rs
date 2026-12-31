@@ -131,6 +131,9 @@ const ONLY_CD: &str = "Only /cd can change the working directory";
 /// Behind the command, which the user typed.
 const WAITS_TO_LEAVE: &str =
     "may open another {it}, and the message is for that one. Esc to send it here";
+/// Behind the command too.
+const PICTURE_STAYS: &str =
+    "may open another {it}, and only the text goes there. The picture stays in this one";
 
 /// What an answer of the worker is about.
 enum About {
@@ -2101,6 +2104,10 @@ impl Session {
                 let workplace = self.workplaces.get(agent);
                 if workplace.is_some_and(|it| !it.model.has_vision) {
                     return refuse_pictures(turn.out);
+                }
+                if let Some(command) = self.leaving_with() {
+                    let text = format!("{command} {}", self.word.within(PICTURE_STAYS));
+                    self.tell(turn, text, false);
                 }
                 let picture = Picture {
                     name,

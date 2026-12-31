@@ -41,6 +41,8 @@ pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
+/// What a machine that was revoked by mistake does.
+pub const NEW_KEY: &str = "It comes back only with a new key: stop `makima ukai daemon` here, delete ukai/ukai.db in the state folder of makima, start the daemon again and enroll anew";
 pub const NOT_ENROLLED: &str = "this node is not enrolled here; it needs a new ticket";
 pub const TOO_OLD: &str =
     "this version of ukai is too old for the other machine; update it, then enroll again";
@@ -55,6 +57,8 @@ pub enum MeshError {
     OwnTicket,
     #[error("the other node refused: {0}")]
     Refused(String),
+    #[error("the other node refused: {REVOKED}. {NEW_KEY}")]
+    Revoked,
     #[error("the other node speaks another version of ukai; update one of them")]
     Unreadable,
     #[error("{0} has an older version of ukai; update makima there")]
@@ -644,6 +648,7 @@ impl Mesh {
                     enrolled: Enrolled { device_token },
                 })
             }
+            Peer::Refused { reason } if enrolling && reason == REVOKED => Err(MeshError::Revoked),
             Peer::Refused { reason } => Err(MeshError::Refused(reason)),
             Peer::Hello { .. } | Peer::Digest { .. } | Peer::Entries { .. } | Peer::Unknown => {
                 Err(MeshError::Unreadable)

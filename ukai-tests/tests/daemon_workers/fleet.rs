@@ -18,7 +18,7 @@ use ukai_protocol::{
     ThreadState as State,
 };
 
-use ukai_daemon::{BROKEN_OFF, INTERRUPTED, RECOVERY_PAUSE};
+use ukai_daemon::{BROKEN_OFF, INTERRUPTED, NOT_STARTED, RECOVERY_PAUSE};
 
 use super::follower::{LocalDoor, News, Thread};
 use super::rc::{DaemonProcess, Halt};
@@ -1868,6 +1868,40 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon(is_from_a_copy: bool) {
     if let Some(tablet) = tablet.take() {
         tablet.stop();
     }
+    desk.stop();
+    laptop.stop();
+}
+
+/// The list shows it, so the user may want to stop it.
+#[test]
+fn a_thread_that_waits_for_its_project_is_not_stopped_but_deleted() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    let big = fs::File::create(desk.home.place.project().join("big")).unwrap();
+    big.set_len(8 << 30).unwrap();
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let new = New {
+        project: Some(project.id),
+        confirmed: true,
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    laptop.wait_state(&started.thread, "the copy to begin", |thread| {
+        matches!(thread.state, State::Copying { .. })
+    });
+    let stop = Request::StopThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+    };
+    let refused = laptop.try_ask::<Value>(&stop).unwrap_err();
+    assert!(refused.to_string().contains(NOT_STARTED), "{refused}");
+    let delete = Request::DeleteThread {
+        machine: laptop.node.clone(),
+        thread: started.thread,
+    };
+    laptop.ask::<Value>(&delete);
     desk.stop();
     laptop.stop();
 }

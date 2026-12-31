@@ -28,6 +28,9 @@ pub const CONFIRM_CODE: i64 = -32004;
 /// The daemon does not have the session, and never will from this request. After any other failure of
 /// [`Request::TakeThread`] it may.
 pub const NOT_TAKEN_CODE: i64 = -32003;
+/// How a failure begins after which another machine may have done what was asked: the link broke after the
+/// request went out.
+pub const WENT_AWAY: &str = "the other machine went away";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {

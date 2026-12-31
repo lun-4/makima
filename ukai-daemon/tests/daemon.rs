@@ -31,9 +31,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
-    Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
-    TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
+    NEW_KEY, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon,
+    OWNER_ONLY, Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner,
+    StartError, TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -1512,6 +1512,7 @@ fn revoke_reaches_a_daemon_that_was_away() {
     });
     let refused = enroll(&mut at_phone, &ticket(&mut at_laptop)).unwrap_err();
     assert!(refused.to_string().contains(REVOKED), "{refused}");
+    assert!(refused.to_string().contains(NEW_KEY), "{refused}");
     drop((at_desk, at_laptop, at_phone));
     for running in [desk_up, laptop_up, phone_up] {
         running.stop();

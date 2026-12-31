@@ -10,7 +10,8 @@ use crate::{
     view::View,
 };
 
-pub(crate) const BROKEN: &str = "the connection broke";
+/// What was asked may have been done.
+pub const BROKEN: &str = "the connection broke";
 
 /// Who waits for an answer of the daemon.
 #[derive(Clone, Debug, Eq, PartialEq)]

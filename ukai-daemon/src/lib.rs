@@ -26,7 +26,9 @@ pub use self::{
     launch::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },
-    mesh::{BAD_SECRET, MeshError, NO_MACHINE, NOT_ENROLLED, REVOKED, TICKET_LIFETIME, TOO_OLD},
+    mesh::{
+        BAD_SECRET, MeshError, NEW_KEY, NO_MACHINE, NOT_ENROLLED, REVOKED, TICKET_LIFETIME, TOO_OLD,
+    },
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     projects::{NoAnswer, ProjectError},
     server::{Daemon, NOT_FROM_ELSEWHERE, Network, OWNER_ONLY, Options, StartError, Web},
@@ -38,6 +40,6 @@ pub use self::{
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::{PATIENCE, STUCK, WorkerError},
 };
-pub use starting::{BROKEN_OFF, INTERRUPTED, STILL_COPYING, TOO_MANY_PROMPTS};
+pub use starting::{BROKEN_OFF, INTERRUPTED, NOT_STARTED, STILL_COPYING, TOO_MANY_PROMPTS};
 pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};
 pub use ukai_net::{Address, Relay};

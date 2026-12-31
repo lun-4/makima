@@ -39,6 +39,8 @@ const DELIVERY_LIMIT: Duration = Duration::from_secs(10);
 const MAX_PROMPTS: usize = 64;
 pub const TOO_MANY_PROMPTS: &str = "too many messages wait for the copy of the project already";
 pub const STILL_COPYING: &str = "the project of this thread is still being copied";
+pub const NOT_STARTED: &str =
+    "this thread has not started yet, as its project is not here yet; it can be deleted instead";
 pub const INTERRUPTED: &str =
     "the daemon stopped before the copy was done; it goes on once the other machine is there";
 pub const BROKEN_OFF: &str =

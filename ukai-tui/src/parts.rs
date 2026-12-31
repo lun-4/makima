@@ -35,6 +35,8 @@ const CARET_ROOM: usize = 3;
 const CONFIRM_HINT: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "no")];
 const PROMPT_HINT: &[(&str, &str)] = &[("Enter", "go on"), ("Esc", "leave it")];
 const NOTE_HINT: &[(&str, &str)] = &[("Esc", "close")];
+/// Below a text that is longer than its box, behind the number of rows that are cut off.
+const MORE_ROWS: &str = " more rows";
 const MODEL_HINT: &[(&str, &str)] = &[
     ("Enter", "choose"),
     (key::REFRESH.label, "refresh"),
@@ -485,19 +487,49 @@ fn boxed(frame: &mut Frame, area: Rect, title: &str, text: &[String], hint: &[(&
         height: 1.min(inner.height),
         ..inner
     };
+    let room = inner.height.saturating_sub(CHROME_LINES);
+    let is_cut = wrapped > u32::from(room);
     let body = Rect {
-        height: inner.height.saturating_sub(CHROME_LINES),
+        height: room.saturating_sub(u16::from(is_cut)),
         ..inner
     };
     frame.render_widget(text, body);
+    if is_cut {
+        let missing = wrapped.saturating_sub(u32::from(body.height));
+        let more = Rect {
+            y: body.bottom(),
+            height: 1,
+            ..inner
+        };
+        let said = format!("{ELLIPSIS} {missing}{MORE_ROWS}");
+        let said = Line::styled(said, theme::current().tool_dim);
+        frame.render_widget(Paragraph::new(said), more);
+    }
     frame.render_widget(Paragraph::new(hint_line(hint)), foot);
 }
 
 #[cfg(test)]
 mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     use super::*;
+
+    /// Nothing scrolls in such a box.
+    #[test]
+    fn a_note_that_is_too_long_says_how_much_is_cut_off() {
+        const ROWS: usize = 100;
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let text: Vec<String> = (0..ROWS).map(|row| format!("row {row}")).collect();
+        terminal
+            .draw(|frame| boxed(frame, frame.area(), "a note", &text, NOTE_HINT))
+            .unwrap();
+        let shown = format!("{:?}", terminal.backend().buffer());
+        let last = (0..ROWS).rfind(|row| shown.contains(&format!("row {row} ")));
+        let missing = ROWS - 1 - last.unwrap();
+        assert!(shown.contains(&format!("{missing}{MORE_ROWS}")), "{shown}");
+    }
 
     #[test_case(20 ; "narrow")]
     #[test_case(60 ; "wide")]

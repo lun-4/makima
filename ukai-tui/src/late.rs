@@ -13,7 +13,10 @@ const LOOKS_EVERY: Duration = Duration::from_secs(2);
 /// The editor may still be writing what is newer.
 const SETTLES_IN: Duration = Duration::from_millis(200);
 /// As many as the core knows.
-const MOST: usize = 32;
+pub(super) const MOST: usize = 32;
+/// Behind the name of a copy that is not watched any more, as so many others came after it.
+pub(super) const NOT_WATCHED: &str =
+    ": what its editor saves from now on does not reach the file. Open it again to go on";
 
 pub(super) struct ReturnedCopy {
     pub(super) name: String,
@@ -130,14 +133,22 @@ pub(super) struct LateCopies {
 }
 
 impl LateCopies {
-    pub(super) fn watch(&mut self, thread: String, editor: u64, copy: ReturnedCopy) {
+    /// Gives what to tell of the oldest copy without changes, which goes once too many are watched.
+    pub(super) fn watch(
+        &mut self,
+        thread: String,
+        editor: u64,
+        copy: ReturnedCopy,
+    ) -> Option<String> {
+        let mut dropped = None;
         if self.copies.len() == MOST
             && let Some(at) = self
                 .copies
                 .iter()
                 .position(|it| it.standing == Standing::Same)
         {
-            self.copies.remove(at);
+            let gone = self.copies.remove(at);
+            dropped = Some(format!("{}{NOT_WATCHED}", gone.copy.name));
         }
         let standing = match copy.is_changed {
             true => Standing::Written,
@@ -151,6 +162,7 @@ impl LateCopies {
             is_orphan: false,
             standing,
         });
+        dropped
     }
 
     fn of(&mut self, thread: &str, editor: u64) -> Option<&mut Watched> {
