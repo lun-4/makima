@@ -5,7 +5,7 @@
 //! binary again (`daemon_process`). Time that decides anything is injected.
 //!
 //! Linux and macOS: the tests look into the workers (`support/processes.rs`).
-#![cfg(unix)]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/browser.rs"]
 mod browser;
