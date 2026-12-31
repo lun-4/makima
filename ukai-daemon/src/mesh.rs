@@ -717,8 +717,7 @@ impl Mesh {
         if revoked {
             return Ok(Err(REVOKED));
         }
-        // One that was let in and never heard of it comes back with the ticket that it used up.
-        let Some(secret) = secret.filter(|_| !trusted) else {
+        let Some(secret) = secret else {
             // The ticket named this node. The newcomer trusts it for good once it was welcomed.
             return Ok(if trusted || enrolling {
                 Ok(())
@@ -746,6 +745,10 @@ impl Mesh {
                 Ok(invited) => invited,
                 Err(reason) => return Ok(Err(reason)),
             };
+            // One that was cut off, or never heard that it was let in, only comes back.
+            if trusted {
+                return Ok(Ok(()));
+            }
             let entry = Node {
                 name,
                 introduced_by: state.node,
