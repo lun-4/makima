@@ -41,6 +41,7 @@ use test_case::test_case;
 use super::client::TOO_LARGE;
 use super::typed_client::{SessionNews, TypedClient};
 use super::*;
+use crate::api::util::picker::{PickerConfig, PickerResult};
 use crate::bundle::BUNDLE;
 use crate::session_host::tests::{Fixture, hold_next_claim};
 use crate::test_support::{HANG_GUARD, block_on_bounded, hostless_handle, poll_until};
@@ -330,21 +331,30 @@ impl Pacer {
     }
 }
 
-/// Leads through a cable, and counts how often its client tried.
+/// Leads to a worker, as the daemon does, and counts how often its client tried.
 struct Tunnel {
-    address: WorkerAddress,
+    address: Mutex<WorkerAddress>,
     dials: AtomicUsize,
 }
 
 impl Tunnel {
-    fn through(cable: &Cable, worker: &WorkerAddress) -> Arc<Self> {
+    fn to(address: WorkerAddress) -> Arc<Self> {
         Arc::new(Self {
-            address: WorkerAddress {
-                port: cable.port,
-                token: worker.token.clone(),
-            },
+            address: Mutex::new(address),
             dials: AtomicUsize::new(0),
         })
+    }
+
+    fn through(cable: &Cable, worker: &WorkerAddress) -> Arc<Self> {
+        Self::to(WorkerAddress {
+            port: cable.port,
+            token: worker.token.clone(),
+        })
+    }
+
+    /// From now on it leads to another worker, as after the first one was replaced.
+    fn lead_to(&self, worker: WorkerAddress) {
+        *self.address.lock_unpoisoned() = worker;
     }
 
     fn dials(&self) -> usize {
@@ -362,13 +372,13 @@ impl Tunnel {
 impl Passage for Tunnel {
     fn open(&self) -> Result<(BufReader<TcpStream>, TcpStream), String> {
         self.dials.fetch_add(1, Ordering::AcqRel);
+        let address = self.address.lock_unpoisoned().clone();
         let told = |error: io::Error| error.to_string();
-        let mut stream =
-            TcpStream::connect((Ipv4Addr::LOCALHOST, self.address.port)).map_err(told)?;
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, address.port)).map_err(told)?;
         // The hello may get lost too.
         stream.set_read_timeout(Some(SHORT)).map_err(told)?;
         let mut lines = BufReader::new(stream.try_clone().map_err(told)?);
-        let hello = hello(&self.address.token.0, PROTOCOL_VERSION) + "\n";
+        let hello = hello(&address.token.0, PROTOCOL_VERSION) + "\n";
         stream.write_all(hello.as_bytes()).map_err(told)?;
         let mut answer = String::new();
         if lines.read_line(&mut answer).map_err(told)? == 0 {
@@ -1218,6 +1228,43 @@ fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
     cable.plug_in();
     wait_back(&client);
     assert_eq!(posts(&client), ["before", "meanwhile"]);
+}
+
+/// What the user picked in the first worker's picker is no answer to the picker of its
+/// replacement, although the request has the same number there.
+#[test]
+fn a_late_answer_does_not_reach_the_worker_that_took_over() {
+    let first = Served::new();
+    let tunnel = Tunnel::to(first.address());
+    let client =
+        Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
+    let pick = |served: &Served| {
+        let (reply_tx, reply) = flume::bounded(1);
+        let open = UiAction::OpenListPicker {
+            asker: None,
+            id: 0,
+            items: Vec::new(),
+            config: PickerConfig::default(),
+            reply_tx,
+        };
+        served.host.send(open).unwrap();
+        loop {
+            let action = client.actions().recv_timeout(HANG_GUARD).unwrap();
+            if let UiAction::OpenListPicker { reply_tx, .. } = action {
+                break (reply_tx, reply);
+            }
+        }
+    };
+    let (late, _) = pick(&first);
+
+    let second = Served::new();
+    tunnel.lead_to(second.address());
+    drop(first);
+    settle_again(&client);
+    let (answer, reply) = pick(&second);
+    late.send(PickerResult::Choice(0)).unwrap();
+    answer.send(PickerResult::Close).unwrap();
+    assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(PickerResult::Close));
 }
 
 #[test]
