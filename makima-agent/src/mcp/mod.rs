@@ -163,9 +163,27 @@ struct ServerEntry {
     /// Held, not detached: dropping a pending connect drops the transport it
     /// owns, which kills the child process group it just spawned.
     connect: Option<smol::Task<()>>,
+    /// Earlier transports that end beside the command loop, each closing once it ended. A server may
+    /// run only once, so the next connect waits for them.
+    ending: Vec<flume::Receiver<Infallible>>,
 }
 
 impl ServerEntry {
+    /// Ends {transport} without holding up the commands behind it, as a server may take its time.
+    fn end_beside(&mut self, transport: Option<Arc<dyn McpTransport>>) {
+        self.ending.retain(|ending| !ending.is_disconnected());
+        let Some(transport) = transport else {
+            return;
+        };
+        let (ended, ending) = flume::bounded::<Infallible>(0);
+        smol::spawn(async move {
+            shutdown_transport(Some(transport)).await;
+            drop(ended);
+        })
+        .detach();
+        self.ending.push(ending);
+    }
+
     /// Also abandons a connect in flight.
     fn clear_connection(&mut self) -> Option<Arc<dyn McpTransport>> {
         self.attempt += 1;
@@ -1146,6 +1164,7 @@ async fn run(
                     }
                 }
                 shutdown_transports(transports).await;
+                wait_for_endings(&mut inner).await;
                 // Whoever waited for it looks at once.
                 inner.generation += 1;
                 publish(&inner, &published);
@@ -1215,9 +1234,9 @@ async fn handle_toggle(
         restart_server(inner, published, connected_tx, server_name).await;
     } else if let Some(entry) = inner.entries.iter_mut().find(|e| e.name == server_name) {
         let old = entry.clear_connection();
+        entry.end_beside(old);
         entry.status = McpServerStatus::Disabled;
         publish_next(inner, published);
-        shutdown_transport(old).await;
     }
 
     info!(server = server_name, enabled, "MCP server toggled");
@@ -1254,7 +1273,19 @@ async fn shutdown_all(inner: &mut McpManagerInner) {
         }
     }
     shutdown_transports(transports).await;
+    wait_for_endings(inner).await;
     info!("MCP command loop shutting down");
+}
+
+/// Nothing runs any more once this returns.
+async fn wait_for_endings(inner: &mut McpManagerInner) {
+    let endings = inner
+        .entries
+        .iter_mut()
+        .flat_map(|entry| entry.ending.drain(..));
+    for ending in endings.collect::<Vec<_>>() {
+        let _ = ending.recv_async().await;
+    }
 }
 
 /// Tear the old transport down and wipe tools/prompts *before* starting the new one. That way
@@ -1279,9 +1310,9 @@ async fn restart_server(
         return;
     }
     let old = entry.clear_connection();
+    entry.end_beside(old);
     entry.status = McpServerStatus::Connecting;
     publish_next(inner, published);
-    shutdown_transport(old).await;
     begin_connect(&mut inner.entries[index], index, connected_tx);
 }
 
@@ -1407,6 +1438,7 @@ fn parse_entries(
             prompts: Vec::new(),
             attempt: 0,
             connect: None,
+            ending: Vec::new(),
         });
     }
 
@@ -1431,7 +1463,11 @@ fn begin_connect(entry: &mut ServerEntry, index: usize, tx: &flume::Sender<Conne
     };
     let attempt = entry.attempt;
     let tx = tx.clone();
+    let ending = entry.ending.clone();
     entry.connect = Some(smol::spawn(async move {
+        for ended in ending {
+            let _ = ended.recv_async().await;
+        }
         let result = start_server(&config).await;
         let _ = tx.send((index, attempt, result));
     }));
@@ -1751,6 +1787,7 @@ pub mod test_support {
                 .collect(),
             attempt: 0,
             connect: None,
+            ending: Vec::new(),
         };
         let inner = McpManagerInner {
             entries: vec![entry],

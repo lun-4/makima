@@ -6,10 +6,13 @@ use std::collections::HashSet;
 use makima_lua::session_host::DAEMONS_ALREADY;
 use makima_lua::{SessionElsewhere, SessionsElsewhere, Taken, TakesSessions};
 use makima_storage::session_lock;
+use test_case::test_case;
 
 use super::*;
-use crate::app::{NOT_KEPT, Phase, REPLACED};
-use crate::event_loop::handoff::{CALLED_OFF, DROPPED_WITH_SESSION, NO_DAEMON, NOT_HANDED_OVER};
+use crate::app::{GIVING_IN_PROGRESS, NOT_KEPT, Phase, REPLACED};
+use crate::event_loop::handoff::{
+    CALLED_OFF, DROPPED_WITH_SESSION, NO_DAEMON, NOT_HANDED_OVER, NOT_REACHED,
+};
 
 /// Longer than any draft waits to be saved.
 const LONG_PAUSE: Duration = Duration::from_secs(60);
@@ -17,6 +20,7 @@ const DRAFT: &str = "typed before";
 const TYPED: &str = "typed before, and while it was closed";
 
 const NOBODY: &str = "nobody is there";
+const NO_WAY_THERE: &str = "the worker of the daemon does not answer";
 
 /// A daemon that does not run.
 struct NoDaemon;
@@ -177,5 +181,92 @@ fn what_is_typed_while_the_session_is_closed_is_in_the_history_when_makima_leave
         assert_eq!(app.input_box.buffer.value(), "");
         app.input_box.history_up();
         assert_eq!(app.input_box.buffer.value(), TYPED);
+    });
+}
+
+/// A daemon that takes the session, and then says nothing until the test lets it go, or whose
+/// session this makima cannot reach.
+struct OddDaemon {
+    taking: flume::Sender<()>,
+    answers: flume::Receiver<()>,
+}
+
+impl SessionsElsewhere for OddDaemon {
+    fn attach(&self, _: MakimaId) -> Result<Option<SessionElsewhere>, String> {
+        Err(NO_WAY_THERE.to_owned())
+    }
+
+    fn running(&self) -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn busy(&self, _: MakimaId) -> Option<String> {
+        None
+    }
+
+    fn taker(&self) -> Option<&dyn TakesSessions> {
+        Some(self)
+    }
+}
+
+impl TakesSessions for OddDaemon {
+    fn would_take(&self, _: MakimaId) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn take(&self, _: MakimaId, _: String) -> Taken {
+        let _ = self.taking.send(());
+        let _ = self.answers.recv();
+        Taken::Taken
+    }
+
+    fn ends_after(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Runs {test} once the daemon was asked to take the session of the first tab. It answers
+/// once {test} drops the sender it gets.
+fn with_daemon_taking(test: impl FnOnce(&mut EventLoop<'_>, flume::Sender<()>)) {
+    with_event_loop(|event_loop| {
+        let (taking, taken) = flume::unbounded();
+        let (answer, answers) = flume::unbounded();
+        event_loop.elsewhere = Some(Arc::new(OddDaemon { taking, answers }));
+        event_loop.hand_over_as_if_asked(0);
+        pump_until(event_loop, |_| !taken.is_empty());
+        test(event_loop, answer);
+    });
+}
+
+/// It may take minutes to answer, and what is typed meanwhile has no session.
+#[test_case("exit" ; "the word")]
+#[test_case("/exit" ; "the command")]
+fn a_tab_that_waits_for_the_daemon_can_be_left(typed: &str) {
+    with_daemon_taking(|event_loop, _answer| {
+        let app = &mut event_loop.sessions[0].app;
+        app.input_box.set_input(DRAFT.into());
+        app.update(Msg::Key(crate::components::key(KeyCode::Enter)));
+        assert_eq!(app.last_notice(), Some(GIVING_IN_PROGRESS));
+        app.input_box.set_input(typed.into());
+        let actions = app.update(Msg::Key(crate::components::key(KeyCode::Enter)));
+        assert!(matches!(actions[..], [Action::ManualExit]));
+    });
+}
+
+/// It is open there, and not saved and closed.
+#[test]
+fn a_session_that_the_daemon_runs_out_of_reach_is_named_so() {
+    with_daemon_taking(|event_loop, answer| {
+        drop(answer);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].handoff.is_none()
+        });
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.phase, Phase::WorkerLost { restarts: false });
+        let told = app.chats[0].last_message_text();
+        assert!(
+            told.starts_with(NOT_REACHED) && told.contains(NO_WAY_THERE),
+            "{told}"
+        );
     });
 }

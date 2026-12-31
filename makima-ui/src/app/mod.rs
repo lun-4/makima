@@ -143,6 +143,8 @@ use asked::{Asks, Demand, Over};
 pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 pub(crate) use notice::Notice;
+#[cfg(test)]
+pub(crate) use phase::GIVING_IN_PROGRESS;
 pub(crate) use phase::{LOCK_LOST_ERR, Phase, Reset, WAITS_FOR_NEW};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
@@ -163,6 +165,8 @@ const WORKER_LOST_MSG: &str =
     "What runs the sessions of this makima stopped unexpectedly, and the log says why.";
 const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
+const REACH_HINT: &str =
+    "Press Enter to try again. `makima ukai` shows it among the threads of this machine.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 const FLASH_COPIED: &str = "Copied selection";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
@@ -2588,11 +2592,12 @@ impl App {
         self.sync_command_arguments(&value, self.input_box.buffer.cursor_byte_offset());
     }
 
-    /// Whether {typed} leaves without the worker. Its `/exit` cannot run once that is gone.
+    /// Whether {typed} leaves without the worker. Its `/exit` cannot run once that is gone, or once the
+    /// session is on its way to the daemon.
     fn leaves(&self, typed: &str) -> bool {
         match typed.trim() {
             EXIT_COMMAND => true,
-            EXIT_SLASH_COMMAND => self.phase.is_over(),
+            EXIT_SLASH_COMMAND => self.phase.is_over() || self.phase == Phase::Giving,
             _ => false,
         }
     }
@@ -2695,6 +2700,12 @@ impl App {
         self.say_without_worker(&format!("{text} {RESTART_HINT}"));
     }
 
+    /// The daemon runs the session, and {text} says why this tab could not reach it.
+    pub(crate) fn not_reached(&mut self, text: &str) {
+        self.phase = Phase::WorkerLost { restarts: false };
+        self.say_without_worker(&format!("{text} {REACH_HINT}"));
+    }
+
     /// Where in the session the user is: the agent whose chat is in front, and
     /// how far down unless it follows.
     pub(crate) fn place(&self) -> (Option<AgentId>, Option<u32>) {
@@ -2766,12 +2777,13 @@ impl App {
         if sub.is_empty() {
             return vec![];
         }
-        if self.refuses_input() {
-            return vec![];
-        }
+        // As Ctrl+C does, also while the session takes nothing.
         if self.leaves(&sub.text) {
             self.accept_submission(&sub);
             return self.quit();
+        }
+        if self.refuses_input() {
+            return vec![];
         }
         if self.input_wake_pending() {
             return vec![];
