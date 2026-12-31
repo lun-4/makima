@@ -1604,10 +1604,10 @@ impl Session {
                 let back = self.queue.decided(request, None);
                 self.comes_back(turn, composer, &agent, back, Why::Dropped);
             }
-            (About::Run { number, .. }, Ok(outcome)) => {
+            (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if self.has_fields {
-                    turn.out.field_news(FieldNews::Ran { number, outcome });
+                    turn.out.field_news(FieldNews::Ran { outcome });
                 } else if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
                     self.ran(turn, outcome);
                 }
@@ -2122,11 +2122,7 @@ impl Session {
             ComposeAction::Send => {
                 let message = composer.send(turn.out, self.barred().as_deref());
                 if let Some(message) = message {
-                    let command = Commands::may_begin_anew(&message.text);
-                    self.leaving = command.map(|command| Leaving {
-                        command: command.to_owned(),
-                        field: composer.text().to_owned(),
-                    });
+                    self.may_leave(&message.text, composer.text());
                     let agent = self.agent().unwrap_or_default();
                     self.goes_out(turn, composer, agent, message);
                 }
@@ -2207,8 +2203,19 @@ impl Session {
                 let text = message.text.clone();
                 self.goes_to_agent(turn, agent.to_owned(), message, &text);
             }
-            None => self.goes_out(turn, composer, agent.to_owned(), message),
+            None => {
+                self.may_leave(&message.text, "");
+                self.goes_out(turn, composer, agent.to_owned(), message);
+            }
         }
+    }
+
+    /// Keeps the command that `text` calls if it may put another session on screen, with what is in the `field` then.
+    fn may_leave(&mut self, text: &str, field: &str) {
+        self.leaving = Commands::may_begin_anew(text).map(|command| Leaving {
+            command: command.to_owned(),
+            field: field.to_owned(),
+        });
     }
 
     /// Only over a link that is [ready](Step::Ready).
@@ -2435,8 +2442,10 @@ impl Session {
         connection.is_some_and(|connection| connection.waits_for(is_it))
     }
 
-    /// The command that the user sent, and that may put another session on screen, while it runs.
-    fn leaving_with(&self) -> Option<&str> {
+    /// The command that the user sent, and that may put another session on screen, while it runs and
+    /// until [`SessionAction::Stay`]. What the user sends meanwhile is for the next session.
+    #[must_use]
+    pub fn leaving_with(&self) -> Option<&str> {
         let leaving = self.leaving.as_ref().filter(|_| self.is_leaving());
         leaving.map(|leaving| leaving.command.as_str())
     }

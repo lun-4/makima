@@ -145,7 +145,7 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 pub(crate) use notice::Notice;
 #[cfg(test)]
 pub(crate) use phase::GIVING_IN_PROGRESS;
-pub(crate) use phase::{LOCK_LOST_ERR, Phase, Reset, WAITS_FOR_NEW};
+pub(crate) use phase::{LOCK_LOST_ERR, Phase};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) use queue::{
@@ -171,7 +171,9 @@ pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this sess
 const FLASH_COPIED: &str = "Copied selection";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
-const FLASH_STAY: &str = "Press esc again to write here, without waiting for /new...";
+const FLASH_STAY: &str = "Press esc again to write here instead of waiting for ";
+const WAITS_FOR: &str = "This tab waits for ";
+const MAY_LEAVE: &str = ", which may open another session, and keeps your prompt for it. Press esc twice to send it here";
 const ESC_HINT_KEY: &str = "esc_hint";
 pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const UNSHOWABLE_QUESTION: &str = "This question cannot be shown";
@@ -381,7 +383,6 @@ pub struct App {
     asks: Asks,
     /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
-    pub(super) reset: Reset,
     pub(crate) pending_dirty: Dirty,
 
     pub(crate) trust_question: Option<TrustQuestion>,
@@ -545,7 +546,6 @@ impl App {
             last_esc: None,
             asks: Asks::default(),
             pending_bell: false,
-            reset: Reset::None,
             trust_question: None,
             goes_to_daemon: None,
             theme_provider,
@@ -2433,9 +2433,9 @@ impl App {
                         if let Some(t) = self.last_esc.take()
                             && t.elapsed() < self.ui_config.flash_duration()
                         {
-                            if self.reset != Reset::None {
+                            if self.leaving_with().is_some() {
                                 // The command may never end, as a plugin's can.
-                                self.reset = Reset::None;
+                                self.stay();
                                 vec![]
                             } else if self.focused_can_cancel() {
                                 self.handle_cancel()
@@ -2444,12 +2444,10 @@ impl App {
                             }
                         } else {
                             self.last_esc = Some(Instant::now());
-                            let hint = if self.reset != Reset::None {
-                                FLASH_STAY
-                            } else if self.focused_can_cancel() {
-                                FLASH_CANCEL
-                            } else {
-                                FLASH_REWIND
+                            let hint = match self.leaving_with() {
+                                Some(command) => format!("{FLASH_STAY}{command}"),
+                                None if self.focused_can_cancel() => FLASH_CANCEL.to_owned(),
+                                None => FLASH_REWIND.to_owned(),
                             };
                             self.notify(Notice::info(hint).key(ESC_HINT_KEY));
                             vec![]
@@ -2683,7 +2681,6 @@ impl App {
     /// worker: nothing that a worker draws, such as a toast, shows any more.
     pub(crate) fn worker_lost(&mut self) {
         self.phase = Phase::WorkerLost { restarts: false };
-        self.reset = Reset::None;
         self.close_asks();
         self.plan_approval_pending = false;
         self.status = Status::Idle;
@@ -2755,18 +2752,18 @@ impl App {
     }
 
     /// As [`Phase::refusal`]. A message behind `/new` is for the next session.
-    pub(super) fn refusal(&self) -> Option<&'static str> {
-        let resets = (self.reset != Reset::None).then_some(WAITS_FOR_NEW);
-        self.phase.refusal().or(resets)
+    pub(super) fn refusal(&self) -> Option<String> {
+        let refusal = self.phase.refusal().map(str::to_owned);
+        refusal.or_else(|| self.leaving_with().map(waits_for))
     }
 
     /// Says why the session takes nothing, if so.
     fn refuses_input(&mut self) -> bool {
-        let refusal = self.refusal();
-        if let Some(reason) = refusal {
-            self.notify(Notice::warn(reason));
-        }
-        refusal.is_some()
+        let Some(reason) = self.refusal() else {
+            return false;
+        };
+        self.notify(Notice::warn(reason));
+        true
     }
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
@@ -2824,13 +2821,9 @@ impl App {
             })
     }
 
-    /// The only way for a command from the input, with the palette open or not. What the user sends behind
-    /// one that begins a new session is not for this one.
+    /// The only way for a command from the input, with the palette open or not.
     fn run_typed_command(&mut self, command: Submission) -> Vec<Action> {
         let Submission { text, images } = command;
-        if self.command_palette.resets_session(&text) {
-            self.reset = Reset::Sent;
-        }
         vec![Action::RunCommand { text, images }]
     }
 
@@ -2845,13 +2838,13 @@ impl App {
         self.waking_agents.remove(&agent);
         let is_command = matches!(classify_input(&sub.text), SlashClass::Command(_));
         woken
-            .and_then(|()| match is_command {
-                true if self.refusal().is_some() => Err(self.refusal().unwrap_or_default().into()),
-                true => Ok(vec![Action::AgentCommand {
+            .and_then(|()| match (is_command, self.refusal()) {
+                (true, Some(refusal)) => Err(refusal),
+                (true, None) => Ok(vec![Action::AgentCommand {
                     agent,
                     submission: sub,
                 }]),
-                false => self.send_submission(Some(agent), sub),
+                (false, _) => self.send_submission(Some(agent), sub),
             })
             .unwrap_or_else(|error| {
                 self.notify_not_sent(agent, &error);
@@ -3945,6 +3938,11 @@ impl App {
         self.main_chat().show_implementation(content, path, prompt);
         self.record_run_start(run_id);
     }
+}
+
+/// Why a message waits in the field behind `command`.
+pub(crate) fn waits_for(command: &str) -> String {
+    format!("{WAITS_FOR}{command}{MAY_LEAVE}")
 }
 
 fn say_in(chat: &mut Chat, text: &str) {

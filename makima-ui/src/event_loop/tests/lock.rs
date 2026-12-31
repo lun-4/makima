@@ -577,6 +577,8 @@ fn a_message_in_one_write_with_new_is_for_the_new_session(command: &str, is_past
         }
         let runtime = &event_loop.sessions[0];
         assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
+        let waits = crate::app::waits_for(command);
+        assert_eq!(runtime.app.last_notice(), Some(waits.as_str()));
         let (manager, root) = runtime.handles.manager_and_root();
         let (actor, storage) = (manager.actor(root).unwrap(), event_loop.ctx.storage.clone());
 

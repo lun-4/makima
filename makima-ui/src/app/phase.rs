@@ -4,7 +4,6 @@ use super::queue::REPLACEMENT_IN_PROGRESS;
 
 pub(crate) const GIVING_IN_PROGRESS: &str = "This session is on its way to the ukai daemon, which has not opened it yet. Your prompt is kept, and exit leaves";
 pub(crate) const LOCK_LOST_ERR: &str = "session lock was lost; replacement is disabled";
-pub(crate) const WAITS_FOR_NEW: &str = "This tab waits for /new, which may open another session, and keeps your prompt for it. Press esc twice to send it here";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Rewind {
@@ -34,18 +33,6 @@ pub(crate) enum Phase {
         /// Another one is on its way.
         restarts: bool,
     },
-}
-
-/// A command that ends the session, as `/new`. Until it is over the session takes nothing, as what the user
-/// sends behind it is for the next one.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Reset {
-    #[default]
-    None,
-    /// The user sent it.
-    Sent,
-    /// The worker has it, under this number.
-    Runs(u64),
 }
 
 impl Phase {

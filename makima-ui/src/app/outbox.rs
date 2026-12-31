@@ -18,8 +18,8 @@ use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentEvent, Envelope};
 use makima_client::{
     Around, Call, Composer, Departed, Effect, FieldNews, Message, ModelCall, Notice as Told, Out,
-    Picture, QuestionId, Raw, Screen, Session, Shown, Time, Turn, Unsettled, Whereabouts, Why,
-    Word, ask_named, notification,
+    Picture, QuestionId, Raw, Screen, Session, SessionAction, Shown, Time, Turn, Unsettled,
+    Whereabouts, Why, Word, ask_named, notification,
 };
 use makima_domain::id::AgentId;
 use makima_lua::orchestration::ModelListing;
@@ -36,7 +36,7 @@ use self::drawn::Drawn;
 use self::typed::Typed;
 use super::late::{Sent, WORKER_BUSY, WORKER_BUSY_KEY};
 use super::saved::SavedSession;
-use super::{App, Msg, Notice, Reset};
+use super::{App, Msg, Notice};
 use crate::components::Status;
 use crate::components::input::Submission;
 
@@ -1095,13 +1095,10 @@ impl App {
                     self.ask_news(AskNews::Withdrawn(key));
                 }
             }
-            FieldNews::Ran { number, outcome } => {
-                self.command_is_over(number);
-                match serde_json::from_str(outcome.text()) {
-                    Ok(outcome) => self.show_command_outcome(Ok(outcome)),
-                    Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
-                }
-            }
+            FieldNews::Ran { outcome } => match serde_json::from_str(outcome.text()) {
+                Ok(outcome) => self.show_command_outcome(Ok(outcome)),
+                Err(error) => tracing::warn!(%error, "the end of a command is unknown"),
+            },
             FieldNews::Stopped {
                 agent,
                 fence,
@@ -1137,20 +1134,7 @@ impl App {
         }
     }
 
-    /// The outcome of another one says nothing of whether the session ends.
-    fn command_is_over(&mut self, number: u64) {
-        if self.reset == Reset::Runs(number) {
-            self.reset = Reset::None;
-        }
-    }
-
     fn takes_back(&mut self, agent: &str, messages: Vec<Message>, why: &Why) {
-        // Of a command that gives its pictures back it says nothing.
-        if *why != Why::Spare {
-            messages
-                .iter()
-                .for_each(|it| self.command_is_over(it.number));
-        }
         let agent = agent_of(agent);
         let chat = agent.and_then(|agent| self.chat_key(agent));
         // Each goes before what is there, but for those that were dropped.
@@ -1198,6 +1182,21 @@ impl App {
         }
     }
 
+    /// The command of the user that may put another session into the tab, while what is typed waits for it.
+    pub(super) fn leaving_with(&self) -> Option<&str> {
+        if self.phase.is_over() {
+            return None;
+        }
+        self.queue.outbox.as_ref()?.session.leaving_with()
+    }
+
+    /// What is typed is for this session again, as the command that may leave it may never end.
+    pub(super) fn stay(&mut self) {
+        if let Some(outbox) = self.outbox() {
+            outbox.act(|session, turn, composer| session.act(turn, composer, SessionAction::Stay));
+        }
+    }
+
     /// Whether a message is on its way that nobody has answered for.
     pub(crate) fn is_sending(&self) -> bool {
         !self.drafts.departed().is_empty()
@@ -1230,7 +1229,6 @@ impl App {
         images: Vec<ImageSource>,
     ) {
         let Some(outbox) = self.outbox() else {
-            self.reset = Reset::None;
             return;
         };
         let pictures = images.iter().map(picture_of).collect();
@@ -1243,9 +1241,6 @@ impl App {
         let agent = agent.map(|agent| agent.to_string()).unwrap_or_default();
         outbox.act(|session, turn, _| session.send(turn, &agent, message, false));
         outbox.flush();
-        if self.reset == Reset::Sent {
-            self.reset = Reset::Runs(number);
-        }
         self.follow_outbox();
     }
 }
