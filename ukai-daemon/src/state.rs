@@ -11,9 +11,7 @@ use makima_domain::LockExt;
 use makima_storage::store::StoreError;
 use serde_json::Value as Json;
 use thiserror::Error;
-use ukai_directory::{
-    Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry,
-};
+use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
 use ukai_store::{EntryRow, OwnedSession, UkaiStore};
 
 #[derive(Debug, Error)]

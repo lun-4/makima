@@ -131,9 +131,10 @@ impl UkaiStore {
     /// Opens or creates `ukai.db` under `root`, readable by its owner only.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         let conn = open_private(root, UKAI_DB_FILE, MIGRATIONS).map_err(|error| match error {
-            StoreError::SchemaTooNew { .. } => {
-                StoreError::Io(format!("{} {OTHER_FORMAT}", root.join(UKAI_DB_FILE).display()))
-            }
+            StoreError::SchemaTooNew { .. } => StoreError::Io(format!(
+                "{} {OTHER_FORMAT}",
+                root.join(UKAI_DB_FILE).display()
+            )),
             error => error,
         })?;
         Ok(Self {

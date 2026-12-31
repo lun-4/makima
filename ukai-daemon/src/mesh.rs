@@ -755,11 +755,7 @@ impl Mesh {
 
     /// Joins the mesh of the node that made the ticket, for another node if one asked. Blocks until
     /// it answered.
-    pub(crate) fn enroll(
-        &self,
-        ticket: &str,
-        asked_by: Option<NodeId>,
-    ) -> Result<(), MeshError> {
+    pub(crate) fn enroll(&self, ticket: &str, asked_by: Option<NodeId>) -> Result<(), MeshError> {
         let Ticket { address, secret } = Ticket::find(ticket).ok_or(MeshError::BadTicket)?;
         let node = address.node();
         if node == *self.state.node.as_bytes() {

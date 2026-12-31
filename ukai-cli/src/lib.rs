@@ -67,7 +67,9 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>, program: Program) -> R
             logging::init(&config.storage, &ClientEnv::default());
             daemon::daemon(&state, args)
         }
-        Some(command) => commands::on_stdio(|input, out| commands::run(command, &state, input, out)),
+        Some(command) => {
+            commands::on_stdio(|input, out| commands::run(command, &state, input, out))
+        }
     }
 }
 
