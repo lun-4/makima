@@ -60,6 +60,8 @@ pub struct Tui {
     pub terminal: Option<File>,
     screen: Arc<Mutex<Vec<u8>>>,
     columns: Cell<u16>,
+    /// The width of the last whole frame that a wait saw.
+    drawn: Cell<u16>,
     has_drawn: Cell<bool>,
 }
 
@@ -80,6 +82,7 @@ impl Tui {
             terminal: Some(terminal),
             screen,
             columns: Cell::new(COLUMNS),
+            drawn: Cell::new(COLUMNS),
             has_drawn: Cell::new(false),
         }
     }
@@ -156,14 +159,17 @@ impl Tui {
     pub fn wait_until(&self, what: &str, check: impl Fn(&[u8]) -> bool) {
         self.wait_for_first_frame();
         wait_for(what, || {
-            // The same size again would draw nothing.
-            self.resize(match self.columns.get() {
-                COLUMNS => COLUMNS - 1,
-                _ => COLUMNS,
-            });
+            // The TUI has the size that was set last, or that of the last frame if it has not drawn
+            // since, and it draws nothing for the same size again.
+            let other = [self.columns.get(), self.drawn.get()];
+            let columns = (COLUMNS - 2..=COLUMNS)
+                .rev()
+                .find(|columns| !other.contains(columns));
+            self.resize(columns.unwrap());
             let asked = Instant::now();
             while asked.elapsed() < REDRAW {
                 if let Some(frame) = whole_frame(&self.screen.lock().unwrap()) {
+                    self.drawn.set(self.columns.get());
                     return check(frame).then_some(());
                 }
                 thread::sleep(POLL);

@@ -89,6 +89,9 @@ const STORE_TOKEN: &str = "the token of the store";
 const FIRST_PORT: u16 = 20_000;
 const PORTS: u16 = 12_000;
 const HOMES_PER_TEST: u16 = 8;
+/// Homes are not below `TMPDIR`, whose path can be long: theirs is on screen, and wraps where a list expects
+/// none.
+const HOMES_IN: &str = "/tmp";
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -461,7 +464,7 @@ impl Home {
     }
 
     fn without_provider() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(HOMES_IN).unwrap();
         let place = Place::new(fs::canonicalize(root.path()).unwrap());
         for dir in [place.config(), place.ukai_config(), place.project()] {
             fs::create_dir_all(dir).unwrap();
