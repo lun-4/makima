@@ -65,6 +65,7 @@ jobs:
               - "makima-protocol/**"
               - "ukai-core/**"
               - "ukai-core-host/**"
+              - "ukai-directory/**"
               - "ukai-net/**"
               - "ukai-phone/**"
               - "ukai-protocol/**"
