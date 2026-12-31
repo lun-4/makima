@@ -141,6 +141,7 @@ impl SeenThread {
             "asks": self.asks,
             "answers": self.answers,
             "waiting": waiting.collect::<Vec<_>>(),
+            "leaving": self.waiting.leaving,
             "draft": { "text": self.typed.text, "pictures": self.pictures },
             "choices": self.choices.iter().map(|choice| &choice.label).collect::<Vec<_>>(),
             "setup": self.setup,

@@ -143,7 +143,7 @@ use asked::{Asks, Demand, Over};
 pub(crate) use composer::{DRAFT_CARRIED, NOT_KEPT, REPLACED};
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 pub(crate) use notice::Notice;
-pub(crate) use phase::{LOCK_LOST_ERR, Phase, Reset};
+pub(crate) use phase::{LOCK_LOST_ERR, Phase, Reset, WAITS_FOR_NEW};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) use queue::{
@@ -167,6 +167,7 @@ pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this sess
 const FLASH_COPIED: &str = "Copied selection";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
+const FLASH_STAY: &str = "Press esc again to write here, without waiting for /new...";
 const ESC_HINT_KEY: &str = "esc_hint";
 pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const UNSHOWABLE_QUESTION: &str = "This question cannot be shown";
@@ -2428,14 +2429,20 @@ impl App {
                         if let Some(t) = self.last_esc.take()
                             && t.elapsed() < self.ui_config.flash_duration()
                         {
-                            if self.focused_can_cancel() {
+                            if self.reset != Reset::None {
+                                // The command may never end, as a plugin's can.
+                                self.reset = Reset::None;
+                                vec![]
+                            } else if self.focused_can_cancel() {
                                 self.handle_cancel()
                             } else {
                                 self.open_rewind()
                             }
                         } else {
                             self.last_esc = Some(Instant::now());
-                            let hint = if self.focused_can_cancel() {
+                            let hint = if self.reset != Reset::None {
+                                FLASH_STAY
+                            } else if self.focused_can_cancel() {
                                 FLASH_CANCEL
                             } else {
                                 FLASH_REWIND
@@ -2738,7 +2745,7 @@ impl App {
 
     /// As [`Phase::refusal`]. A message behind `/new` is for the next session.
     pub(super) fn refusal(&self) -> Option<&'static str> {
-        let resets = (self.reset != Reset::None).then_some(queue::REPLACEMENT_IN_PROGRESS);
+        let resets = (self.reset != Reset::None).then_some(WAITS_FOR_NEW);
         self.phase.refusal().or(resets)
     }
 

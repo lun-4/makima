@@ -1713,9 +1713,8 @@ fn what_waits_can_be_deleted_and_edited() {
         goes_in: Some("goes in later".to_owned()),
     });
     screen.part(SessionPart::Waiting(Waiting {
-        sending: Vec::new(),
-        is_moving: false,
         queued: queued.into(),
+        ..Waiting::default()
     }));
     assert!(screen.row("first").contains("goes in later"));
     screen.keys("/queue");
@@ -1737,9 +1736,8 @@ fn waiting(texts: &[&str]) -> SessionPart {
         goes_in: None,
     });
     SessionPart::Waiting(Waiting {
-        sending: Vec::new(),
-        is_moving: false,
         queued: queued.collect(),
+        ..Waiting::default()
     })
 }
 
@@ -1807,6 +1805,19 @@ fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
     screen.home.set_escaped(Some(long_ago));
     screen.key(KeyCode::Esc);
     assert_eq!(screen.told(), [SessionAction::Escape]);
+}
+
+/// A plugin's `/new` may never end, and the user can go on here.
+#[test]
+fn escape_stays_behind_a_new_that_runs() {
+    let mut screen = opened();
+    screen.part(SessionPart::Waiting(Waiting {
+        leaving: Some("/new".to_owned()),
+        ..Waiting::default()
+    }));
+    assert!(screen.text().contains("waiting for /new"));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [SessionAction::Stay]);
 }
 
 /// The first key would otherwise leave a thread that works.

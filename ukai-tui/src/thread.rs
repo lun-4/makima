@@ -80,6 +80,8 @@ const EXIT_COMMAND: &str = "/exit";
 const THEME_COMMAND: &str = "/theme ";
 const THEME_APPLIED: &str = "Theme applied";
 const AGAIN_TO_REWIND: &str = "Press esc again to rewind...";
+const WAITS_FOR: &str = "waiting for ";
+const MAY_LEAVE: &str = ", which may open another thread with what you write. Esc to write here";
 const TRUST_THERE: &str = "A thread cannot ask that. Run `makima trust add` in its folder on its machine, then stop the thread and write to it";
 const SLASH: char = '/';
 const SHELL: char = '!';
@@ -1311,6 +1313,7 @@ impl Open {
         }
         match key.code {
             KeyCode::BackTab if !self.is_shell_command() => self.next_mode(),
+            KeyCode::Esc if self.waiting.leaving.is_some() => self.act(SessionAction::Stay),
             KeyCode::Esc if is_working => self.act(SessionAction::Escape),
             KeyCode::Esc => self.go_back(),
             KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
@@ -1741,6 +1744,10 @@ impl Open {
             let text = text.replace('\n', " ");
             Line::styled(format!("on its way: {text}"), t.tool_dim)
         }));
+        if let Some(command) = &self.waiting.leaving {
+            let text = format!("{WAITS_FOR}{command}{MAY_LEAVE}");
+            notes.push(Line::styled(text, t.todo_in_progress));
+        }
         if self.is_deferred {
             notes.push(Line::from(vec![
                 Span::styled(key::DEFER_INPUT.label, t.keybind_key),

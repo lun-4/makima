@@ -165,6 +165,7 @@ export type SessionAction =
   | { compose: ComposeAction }
   | "stop"
   | "escape"
+  | "stay"
   | { stop_asker: { ask: string } }
   | "put_off"
   | "take_up"
@@ -285,7 +286,7 @@ export type QuestionOption = { label: string; description: string | null };
 
 export type Status = { is_working: boolean; failure: string | null; has_plan: boolean };
 
-export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving: boolean };
+export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving: boolean; leaving: string | null };
 
 export type Queued = { id: string; text: string; pictures: number; goes_in: string | null };
 

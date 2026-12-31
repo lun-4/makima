@@ -145,11 +145,11 @@ impl Commands {
         text.starts_with(SLASH) && !text.starts_with(ESCAPED)
     }
 
-    /// Whether `text` calls a command that may put a new session on screen. What it does is up to the worker, as a
-    /// plugin may have one of the same name.
-    pub(crate) fn may_begin_anew(text: &str) -> bool {
+    /// The command that `text` calls, if it may put a new session on screen. What it does is up to the worker, as
+    /// a plugin may have one of the same name.
+    pub(crate) fn may_begin_anew(text: &str) -> Option<&str> {
         let name = text.split(char::is_whitespace).next();
-        name.is_some_and(|name| BEGIN_ANEW.contains(&name))
+        name.filter(|name| BEGIN_ANEW.contains(name))
     }
 
     /// Whether the command that `text` calls is in the list.

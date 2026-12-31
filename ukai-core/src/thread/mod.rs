@@ -1677,6 +1677,47 @@ mod tests {
         replay.assert_same_again();
     }
 
+    /// A plugin's `/new` may never end. The screen names it, and the user can stay with what they typed.
+    #[test]
+    fn the_user_can_stay_behind_a_new_that_never_ends() {
+        let mut replay = ready();
+        write(&mut replay, "/new");
+        compose(&mut replay, ComposeAction::Send);
+        write_later(&mut replay, LATER);
+        let effects = compose(&mut replay, ComposeAction::Send);
+        let effects = drawn(&mut replay, effects);
+        let views = Replay::views(&effects);
+        let notice = views.iter().find_map(|view| match view {
+            View::Notice(notice) => Some(notice.text.clone()),
+            _ => None,
+        });
+        assert!(notice.is_some_and(|text| text.starts_with("/new ")));
+        let leaving = views.iter().find_map(|view| match view {
+            View::Thread {
+                part: SessionPart::Waiting(waiting),
+                ..
+            } => Some(waiting.leaving.clone()),
+            _ => None,
+        });
+        assert_eq!(leaving, Some(Some("/new".to_owned())));
+
+        let effects = replay.give(act(SessionAction::Stay));
+        let effects = drawn(&mut replay, effects);
+        let left = Replay::views(&effects)
+            .into_iter()
+            .find_map(|view| match view {
+                View::Thread {
+                    part: SessionPart::Waiting(waiting),
+                    ..
+                } => Some(waiting.leaving),
+                _ => None,
+            });
+        assert_eq!(left, Some(None));
+        let sent = compose(&mut replay, ComposeAction::Send);
+        assert_eq!(methods(&sent, WORKER)[0], SESSION_PROMPT);
+        replay.assert_same_again();
+    }
+
     /// A plugin may have a command of this name that stays here.
     #[test]
     fn what_is_written_behind_a_new_that_leaves_nothing_can_be_sent() {

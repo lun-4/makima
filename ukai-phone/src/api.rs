@@ -316,6 +316,7 @@ pub enum ThreadAction {
     Compose(ComposeAction),
     Stop,
     Escape,
+    Stay,
     StopAsker {
         ask: String,
     },
@@ -844,6 +845,8 @@ pub struct Waiting {
     pub sending: Vec<String>,
     pub queued: Vec<Queued>,
     pub is_moving: bool,
+    #[uniffi(default = None)]
+    pub leaving: Option<String>,
 }
 
 #[uniffi::remote(Record)]

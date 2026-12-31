@@ -598,10 +598,16 @@ impl Queue {
         self.moves_until.take_if(|until| *until <= now);
     }
 
-    /// What changed of `agent`, which is on screen.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
+    /// What changed of `agent`, which is on screen, while the command `leaving` may put another session there.
+    pub(crate) fn show(
+        &mut self,
+        agent: &str,
+        leaving: Option<String>,
+        parts: &mut Vec<SessionPart>,
+    ) {
         let waiting = Waiting {
             is_moving: self.moves_until.is_some(),
+            leaving,
             ..self.rows_of(agent)
         };
         if waiting != self.told {
@@ -623,6 +629,7 @@ impl Queue {
             sending: sending.map(|sent| sent.message.text.clone()).collect(),
             queued: queued.collect(),
             is_moving: false,
+            leaving: None,
         }
     }
 }
@@ -807,7 +814,7 @@ mod tests {
                 json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": entries });
             queue.stands(from_str(&standing.to_string()).unwrap());
             let mut parts = Vec::new();
-            queue.show(ROOT, &mut parts);
+            queue.show(ROOT, None, &mut parts);
             (queue.told.sending.len(), queue.told.queued.len())
         };
         let mut queue = Queue::default();
@@ -919,7 +926,7 @@ mod tests {
             queue.stands(from_str(&standing.to_string()).unwrap());
             queue.late(Time(now));
             queue.look_up(Time(now), ROOT);
-            queue.show(ROOT, &mut Vec::new());
+            queue.show(ROOT, None, &mut Vec::new());
             queue.told.is_moving
         };
         let both = [entry(1), entry(2)];
@@ -942,7 +949,7 @@ mod tests {
         queue.stands(from_str(&standing.to_string()).unwrap());
         queue.sends(1, "child".to_owned(), message(SECOND), Way::Sent);
         let mut parts = Vec::new();
-        queue.show(ROOT, &mut parts);
+        queue.show(ROOT, None, &mut parts);
         let Some(SessionPart::Waiting(waiting)) = parts.pop() else {
             panic!("nothing waits");
         };
@@ -956,7 +963,7 @@ mod tests {
             (r#"{"operation":5}"#, COMPACTION)
         );
         assert_eq!(queue.messages(ROOT).len(), 1);
-        queue.show(ROOT, &mut parts);
+        queue.show(ROOT, None, &mut parts);
         assert_eq!(parts, []);
     }
 

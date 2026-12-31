@@ -5,6 +5,7 @@ use super::queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) const GIVING_IN_PROGRESS: &str =
     "This session is on its way to the ukai daemon; try again in a moment, your prompt is kept";
 pub(crate) const LOCK_LOST_ERR: &str = "session lock was lost; replacement is disabled";
+pub(crate) const WAITS_FOR_NEW: &str = "This tab waits for /new, which may open another session, and keeps your prompt for it. Press esc twice to send it here";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Rewind {

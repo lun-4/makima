@@ -1196,10 +1196,7 @@ fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &st
         }
         app.update(Msg::Key(key(KeyCode::Enter)));
         assert_eq!(app.input_box.buffer.value() == MESSAGE, waits);
-        assert_eq!(
-            app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
-            waits
-        );
+        assert_eq!(app.last_notice() == Some(crate::app::WAITS_FOR_NEW), waits);
         let worker = app.far_end();
         for action in actions {
             if let Action::RunCommand { text, images } = action {
@@ -1587,6 +1584,35 @@ fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(reason));
     assert_eq!(app.input_box.buffer.value(), COMMAND);
+}
+
+/// A plugin's `/new` may never end. The user goes on in this session, with what they typed.
+#[test]
+fn esc_twice_ends_the_wait_for_the_next_session() {
+    const MESSAGE: &str = "hello";
+    let mut app = test_app();
+    let worker = app.far_end();
+    settle_command_palette(&mut app);
+    let new = Submission {
+        text: "/new".to_owned(),
+        ..Submission::default()
+    };
+    for action in app.run_typed_command(new) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    worker.asked(COMMANDS_RUN).unwrap();
+    app.input_box.set_input(MESSAGE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.last_notice(), Some(crate::app::WAITS_FOR_NEW));
+    for _ in 0..2 {
+        app.update(Msg::Key(key(KeyCode::Esc)));
+    }
+    assert!(app.refusal().is_none());
+    assert_eq!(app.input_box.buffer.value(), MESSAGE);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(worker.asked(SESSION_PROMPT).is_some());
 }
 
 /// The user stops the turn that runs, and the worker has `/new` still.
