@@ -347,10 +347,11 @@ export function Machines({ ask }: { ask: Ask }) {
               <span className="name">{name}</span>
               <span className="dim path">{id.slice(0, 16)}</span>
               <span className="state">
-                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : (problem ?? "offline"), answers && problem]
+                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : "offline"]
                   .filter(Boolean)
                   .join(", ")}
               </span>
+              {problem && <span className="about">{problem}</span>}
             </span>
             {/* The daemon refuses it from a phone. */}
             {shell.isServed && !answers && (

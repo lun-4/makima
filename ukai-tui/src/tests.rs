@@ -2519,6 +2519,22 @@ fn an_enter_that_closes_a_box_does_not_reach_the_field(boxes: usize) {
     assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
 }
 
+/// What the user has to do about a machine is too long for its row.
+#[test_case(SMALL ; "small")]
+#[test_case(BIG ; "big")]
+fn the_problem_of_a_machine_is_shown_in_full(size: (u16, u16)) {
+    const PROBLEM: &str = "every machine that this one came in through was revoked elsewhere, so it \
+        trusts only itself and whom it let in. Enroll it again: run `makima ukai invite` on a \
+        machine that you trust, then `makima ukai enroll <TICKET>` here";
+    let mut world = world();
+    world.machines[0].problem = Some(PROBLEM.to_owned());
+    let mut screen = Screen::of(world);
+    screen.keys("3");
+    let shown = screen.draw(size).join(" ");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(&shown).contains(PROBLEM), "{shown}");
+}
+
 /// The copy to the laptop is gone, and made again.
 fn copying(world: World) -> Screen {
     let mut screen = Screen::of(world);
