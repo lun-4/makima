@@ -899,7 +899,6 @@ fn poll_until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// The letter that Linux has for what a process or a thread does. `None` when it is gone.
 fn signal(pid: u32, signal: i32) {
     // SAFETY: no memory is involved.
     let sent = unsafe { libc::kill(pid as i32, signal) };

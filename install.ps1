@@ -104,7 +104,7 @@ function Install-Makima([string]$Tag) {
             try {
                 Move-Item -LiteralPath $second -Destination $secondDest -Force
             } catch {
-                Write-Err "$Binary is installed, but $secondDest is in use and stays the old one (stop the ukai daemon and run this again): $_"
+                Write-Err "$Binary is installed, but $second could not be moved to ${secondDest}: $_ (a ukai daemon that runs keeps its file: stop it and run this again)"
             }
         }
     } finally {
