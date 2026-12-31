@@ -149,6 +149,9 @@ jobs:
     needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Tests that look into workers fail instead of leaving themselves out.
+    env:
+      MAKIMA_TEST_REQUIRE_WORKER_INSPECTION: 1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

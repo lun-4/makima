@@ -105,6 +105,12 @@ const CAP_SYS_PTRACE: u32 = 19;
 #[cfg(target_os = "linux")]
 const HIDDEN_WORKERS: &str = "left out: the workers are in a PID namespace of their own, as in a container, and hide from a \
      test without CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE)";
+/// Set where the tests that look into workers must run, as in CI: there, hidden workers fail them.
+#[cfg(target_os = "linux")]
+const REQUIRE_WORKER_INSPECTION_ENV: &str = "MAKIMA_TEST_REQUIRE_WORKER_INSPECTION";
+/// nextest keeps what a test that passes writes, so a test that leaves itself out says so here.
+#[cfg(target_os = "linux")]
+const TERMINAL: &str = "/dev/tty";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(10);
@@ -909,7 +915,15 @@ fn can_look_into_workers() -> bool {
     let effective = u64::from_str_radix(effective.unwrap().trim(), 16).unwrap();
     let can = !storage_setup::is_in_pid_namespace() || effective & 1 << CAP_SYS_PTRACE != 0;
     if !can {
-        eprintln!("{HIDDEN_WORKERS}");
+        assert!(
+            env::var_os(REQUIRE_WORKER_INSPECTION_ENV).is_none(),
+            "{REQUIRE_WORKER_INSPECTION_ENV} is set, and the tests that look into workers cannot: {HIDDEN_WORKERS}"
+        );
+        let test = thread::current().name().unwrap_or_default().to_owned();
+        eprintln!("{test} {HIDDEN_WORKERS}");
+        if let Ok(mut terminal) = OpenOptions::new().write(true).open(TERMINAL) {
+            let _ = writeln!(terminal, "{test} {HIDDEN_WORKERS}");
+        }
     }
     can
 }
