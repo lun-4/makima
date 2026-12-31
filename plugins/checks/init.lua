@@ -1,0 +1,200 @@
+-- Runs the user's check, like `cargo check -q`, after the agent changed a file,
+-- and shows the model what it says only when it fails.
+--
+-- The edit does not wait for the check: a build can take minutes, and the edit
+-- is done anyway. Every edit starts the check over, so what the model reads
+-- is about the files as they are now and not about a change it was halfway
+-- through. The failure joins the running turn. When there is none any more, it
+-- starts one.
+
+local FILE_TOOLS = { write = true, edit = true, multiedit = true, edit_lines = true, insert_lines = true }
+-- Edits of one step arrive together, and need one check.
+local SETTLE_MS = 500
+local POLL_MS = 100
+-- A callback may run for a minute. After that nobody holds a ctx to join the turn with.
+local MAX_WAIT_MS = 50000
+local MAX_LINES = 60
+local MAX_BYTES = 6000
+local MAX_LINE_BYTES = 1000
+local CANCELLED = "cancelled"
+
+local options = makima.api.register_options({
+  command = {
+    type = "string",
+    desc = "Shell command to run in the working directory after the agent changes a file there. A nonzero exit code is a failure. Unset: no checks.",
+  },
+  extensions = {
+    default = "",
+    desc = "Run it only after changes to files with one of these extensions, separated by commas, like `rs,toml`. Empty: any file.",
+  },
+  timeout_secs = {
+    default = 300,
+    min = 1,
+    desc = "Stop the command after this many seconds. A check that was stopped says nothing.",
+  },
+})
+
+if not options.command then
+  return
+end
+
+local extensions = {}
+for extension in options.extensions:gmatch("[^%s,.]+") do
+  extensions[extension] = true
+end
+
+-- The latest check of each working directory, by path.
+local checks = {}
+
+local function stop(check)
+  check.stale = true
+  if check.timer then
+    check.timer:stop()
+  end
+  if check.job then
+    makima.fn.jobstop(check.job)
+  end
+end
+
+local function keep_line(check, line)
+  check.line_count = check.line_count + 1
+  check.bytes = check.bytes + #line + 1
+  if check.line_count <= MAX_LINES and check.bytes <= MAX_BYTES then
+    check.lines[check.line_count] = line
+  end
+end
+
+local function report(check, code)
+  local text = "[check] `"
+    .. options.command
+    .. "`, which the user set up to run after file changes, failed with exit code "
+    .. code
+    .. ":\n"
+    .. table.concat(check.lines, "\n")
+  local left_out = check.line_count - #check.lines
+  if left_out > 0 then
+    text = text .. "\n[" .. left_out .. " more lines]"
+  end
+  return text
+end
+
+-- Reports to the session, for its next turn.
+local function notify(check)
+  local ok, err = makima.session.notify(check.failure, { session = check.session, wake = true })
+  if not ok then
+    makima.log.warn("could not report a failed check: " .. tostring(err))
+  end
+end
+
+local function start(check)
+  local function keep(_, line)
+    keep_line(check, line)
+  end
+  local job, err = makima.fn.jobstart(options.command, {
+    owner = "plugin",
+    cwd = check.cwd,
+    max_line_bytes = MAX_LINE_BYTES,
+    on_stdout = keep,
+    on_stderr = keep,
+    on_exit = function(_, code)
+      check.job = nil
+      check.done = true
+      check.timer:stop()
+      if not check.stale and code ~= 0 then
+        check.failure = report(check, code)
+        if not check.awaited then
+          notify(check)
+        end
+      end
+    end,
+  })
+  if not job then
+    check.done = true
+    makima.log.warn("could not start the check: " .. err)
+    return
+  end
+  check.job = job
+  check.timer = makima.defer_fn(function()
+    makima.log.warn("the check took longer than " .. options.timeout_secs .. "s: " .. options.command)
+    stop(check)
+  end, options.timeout_secs * 1000)
+end
+
+local function is_absolute(path)
+  return path:match("^[/\\~]") ~= nil or path:match("^%a:") ~= nil
+end
+
+local function is_checked(path, cwd)
+  if is_absolute(path) then
+    local relative = makima.fs.relpath(cwd, path)
+    -- Windows has no way from one drive to another, and the path stays as it is.
+    if relative:sub(1, 2) == ".." or is_absolute(relative) then
+      return false
+    end
+  end
+  return next(extensions) == nil or extensions[makima.fs.ext(path) or ""] ~= nil
+end
+
+local function session_cwd(session)
+  local view = makima.ui.session_view(session)
+  return view and view.cwd or makima.uv.cwd()
+end
+
+makima.api.create_autocmd("ToolDone", {
+  callback = function(ev, ctx)
+    local data = ev.data
+    if data.is_error or not FILE_TOOLS[data.tool] or not data.input then
+      return
+    end
+    local cwd = session_cwd(data.session_id)
+    if not cwd or not is_checked(data.input.path, cwd) then
+      return
+    end
+    if checks[cwd] then
+      stop(checks[cwd])
+    end
+    local check = {
+      cwd = cwd,
+      session = data.session_id,
+      agent_id = data.agent_id,
+      awaited = true,
+      lines = {},
+      line_count = 0,
+      bytes = 0,
+    }
+    checks[cwd] = check
+
+    makima.async.sleep(SETTLE_MS)
+    if check.stale then
+      return
+    end
+    start(check)
+    local waited = 0
+    while not check.done and not check.stale and waited < MAX_WAIT_MS do
+      makima.async.sleep(POLL_MS)
+      waited = waited + POLL_MS
+    end
+    check.awaited = false
+    if not check.failure or check.stale then
+      return
+    end
+    local joined = ev.agent and ev.agent:send(ctx, check.failure, { when = "join", existing_only = true })
+    if not joined then
+      notify(check)
+    end
+  end,
+})
+
+-- Whoever pressed Esc does not want to be told, and least of all a new turn.
+makima.api.create_autocmd("TurnEnd", {
+  callback = function(ev)
+    if ev.data.status ~= CANCELLED then
+      return
+    end
+    for _, check in pairs(checks) do
+      if check.agent_id == ev.data.agent_id then
+        stop(check)
+      end
+    end
+  end,
+})

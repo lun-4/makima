@@ -102,6 +102,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "btw",
+    "checks",
     "code_execution",
     "compaction",
     "edit",
