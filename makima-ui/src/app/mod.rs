@@ -157,6 +157,8 @@ use shared_toasts::SharedToasts;
 
 const IMAGE_NOT_READ: &str = "The image is still being read. Send the message once it is attached";
 const EXIT_COMMAND: &str = "exit";
+/// What leaves where no worker runs the command.
+const EXIT_SLASH_COMMAND: &str = "/exit";
 const WORKER_LOST_MSG: &str =
     "What runs the sessions of this makima stopped unexpectedly, and the log says why.";
 const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
@@ -2261,7 +2263,7 @@ impl App {
         // Also with nothing typed, which is never submitted.
         if matches!(self.phase, Phase::WorkerLost { .. })
             && key.code == KeyCode::Enter
-            && self.input_box.buffer.value().trim() != EXIT_COMMAND
+            && !self.leaves(&self.input_box.buffer.value())
         {
             return vec![Action::RestartWorker];
         }
@@ -2579,6 +2581,15 @@ impl App {
         self.sync_command_arguments(&value, self.input_box.buffer.cursor_byte_offset());
     }
 
+    /// Whether {typed} leaves without the worker. Its `/exit` cannot run once that is gone.
+    fn leaves(&self, typed: &str) -> bool {
+        match typed.trim() {
+            EXIT_COMMAND => true,
+            EXIT_SLASH_COMMAND => self.phase.is_over(),
+            _ => false,
+        }
+    }
+
     fn quit(&mut self) -> Vec<Action> {
         self.quit_with(ExitRequest::Success)
     }
@@ -2751,7 +2762,7 @@ impl App {
         if self.refuses_input() {
             return vec![];
         }
-        if sub.text.trim() == EXIT_COMMAND {
+        if self.leaves(&sub.text) {
             self.accept_submission(&sub);
             return self.quit();
         }

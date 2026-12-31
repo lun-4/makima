@@ -416,6 +416,18 @@ fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
     });
 }
 
+#[test_case("exit"; "the word")]
+#[test_case("/exit"; "the command")]
+fn a_tab_without_its_worker_leaves(typed: &str) {
+    with_lost_worker(false, |event_loop| {
+        let app = &mut event_loop.sessions[0].app;
+        app.input_box.set_input(typed.into());
+        let actions = app.update(Msg::Key(KeyEvent::from(KeyCode::Enter)));
+        assert!(matches!(actions[..], [Action::ManualExit]));
+        assert_eq!(app.exit_request, ExitRequest::Success);
+    });
+}
+
 /// The reason is in a transcript that nobody looks at.
 #[test]
 fn a_tab_that_stopped_is_told_on_screen() {
