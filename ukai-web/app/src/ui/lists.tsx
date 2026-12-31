@@ -232,9 +232,10 @@ function AddDevice(props: { invitation: Invitation; known: string[]; close: () =
       <div className="invitation">
         {invitation.qr.length > 0 && <QrCode rows={invitation.qr} label="QR code that adds a device" />}
         <p>
-          <b>A phone:</b> scan the code with the ukai app
-          {invitation.url ? " or the camera." : ", or paste the command below into the web client there."}
+          <b>A phone:</b> scan the code with the ukai app{invitation.url && " or the camera"}, or paste this into
+          the web client there:
         </p>
+        <code className="command">{invitation.url ?? invitation.phone_ticket}</code>
         <p>
           <b>A machine:</b> run this there, with a daemon running:
         </p>

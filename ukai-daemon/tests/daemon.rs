@@ -30,9 +30,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon,
-    OWNER_ONLY, Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner,
-    StartError, TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
+    MACHINE_TICKET, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network,
+    NoDaemon, OWNER_ONLY, Options, PATIENCE, PHONE_TICKET, PluginLimits, PluginOptions, REVOKED,
+    Relay, Spawner, StartError, TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -504,9 +504,13 @@ fn sees_online(client: &mut Client, other: &str, online: bool) -> bool {
         .any(|node| node.id == other && node.online == online)
 }
 
+fn invitation(client: &mut Client) -> Invitation {
+    client.request(&Request::Invite {}).unwrap()
+}
+
+/// For a machine.
 fn ticket(client: &mut Client) -> String {
-    let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
-    invitation.ticket
+    invitation(client).ticket
 }
 
 fn enroll(client: &mut Client, ticket: &str) -> Result<Value, ClientError> {
@@ -973,9 +977,9 @@ fn a_message_that_is_stuck_does_not_hold_up_the_news_of_other_machines() {
     }
 }
 
-/// Nothing in a ticket says for which of the two it is.
+/// An invitation has a code for a phone and one for a machine, and whichever is used spends both.
 #[test]
-fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
+fn a_phone_and_a_machine_come_in_with_one_invitation() {
     let (desk, laptop) = (Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
@@ -987,23 +991,28 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
         assert_eq!(hear(&link)["type"], "hello");
         hear(&link)
     };
-    let used = ticket(&mut at_desk);
+    let used = invitation(&mut at_desk);
     let phone = Actor::new(9);
-    assert_eq!(answer(&phone, &used)["type"], "welcome");
+    assert_eq!(answer(&phone, &used.phone_ticket)["type"], "welcome");
     let id = phone.node();
     let is_phone = |node: &NodeInfo| node.id == id && node.client_only;
     assert!(nodes(&mut at_desk).iter().any(is_phone));
-    let refused = enroll(&mut at_laptop, &used).unwrap_err().to_string();
+    let refused = enroll(&mut at_laptop, &used.ticket)
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains(BAD_SECRET), "{refused}");
 
-    let next = ticket(&mut at_desk);
-    enroll(&mut at_laptop, &format!("makima ukai enroll {next}\n")).unwrap();
-    let late = ticket(&mut at_desk);
+    let next = invitation(&mut at_desk);
+    enroll(&mut at_laptop, &format!("{}\n", next.command())).unwrap();
+    let late = invitation(&mut at_desk);
     let lifetime = TICKET_LIFETIME.as_millis() as u64;
     desk.clock.fetch_add(lifetime, Ordering::Relaxed);
     let other = Actor::new(8);
-    for ticket in [next, late] {
-        assert_eq!(answer(&other, &ticket)["reason"], BAD_SECRET);
+    for invitation in [next, late] {
+        assert_eq!(
+            answer(&other, &invitation.phone_ticket)["reason"],
+            BAD_SECRET
+        );
     }
     drop((phone, other, at_desk, at_laptop));
     desk_up.stop();
@@ -1015,7 +1024,7 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
 fn only_the_owner_hands_a_session_over() {
     let desk = Machine::new();
     let (desk_up, mut at_desk) = desk.up();
-    let ticket = ticket(&mut at_desk);
+    let ticket = invitation(&mut at_desk).phone_ticket;
     let phone = Actor::new(9);
     let link = phone.dial(&desk_up);
     let mut greeting = hello(&phone, Some(copies::secret_of(&ticket)));
@@ -1074,6 +1083,42 @@ fn a_newcomer_that_did_not_sign_what_it_is_is_refused(signer: Option<u8>) {
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["reason"], NO_KIND);
     assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((link, newcomer, at_desk));
+    desk_up.stop();
+}
+
+/// Whoever holds a code signs what it is, so the desk decides what the code is for when it makes it.
+/// The other code of the invitation still works.
+#[test_case(true ; "a_phone_with_the_code_of_a_machine")]
+#[test_case(false ; "a_machine_with_the_code_of_a_phone")]
+fn a_code_lets_in_only_what_it_was_made_for(is_phone: bool) {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(&mut at_desk);
+    let (wrong, right, refusal) = if is_phone {
+        (ticket, phone_ticket, MACHINE_TICKET)
+    } else {
+        (phone_ticket, ticket, PHONE_TICKET)
+    };
+    let newcomer = Actor::new(9);
+    let link = newcomer.dial(&desk_up);
+    let mut hello = hello(&newcomer, Some(copies::secret_of(&wrong)));
+    hello["kind"] = json!(newcomer.kind(is_phone));
+    say(&link, &hello);
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["reason"], refusal);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop(link);
+
+    let link = admit_with(&desk_up, &mut at_desk, &newcomer, is_phone, &right);
+    let id = newcomer.node();
+    let known = nodes(&mut at_desk);
+    let newcomer_info = known.iter().find(|node| node.id == id).unwrap();
+    assert_eq!(newcomer_info.client_only, is_phone);
     drop((link, newcomer, at_desk));
     desk_up.stop();
 }
@@ -1265,9 +1310,24 @@ fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> Link {
 }
 
 fn admit(desk_up: &Running, at_desk: &mut Client, actor: &Actor, is_phone: bool) -> Link {
-    let ticket = ticket(at_desk);
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(at_desk);
+    let ticket = if is_phone { phone_ticket } else { ticket };
+    admit_with(desk_up, at_desk, actor, is_phone, &ticket)
+}
+
+fn admit_with(
+    desk_up: &Running,
+    at_desk: &mut Client,
+    actor: &Actor,
+    is_phone: bool,
+    ticket: &str,
+) -> Link {
     let link = actor.dial(desk_up);
-    let mut hello = hello(actor, Some(copies::secret_of(&ticket)));
+    let mut hello = hello(actor, Some(copies::secret_of(ticket)));
     hello["kind"] = json!(actor.kind(is_phone));
     say(&link, &hello);
     say(&link, &json!({ "type": "welcome" }));

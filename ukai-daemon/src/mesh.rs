@@ -49,6 +49,9 @@ pub const NO_MACHINE: &str = "a phone cannot let anybody in";
 pub const NO_KIND: &str =
     "the device did not sign whether it is a phone; update makima or the app there";
 pub const BAD_SECRET: &str = "the enrollment ticket was used or has expired";
+pub const PHONE_TICKET: &str = "that code is for a phone; on a machine, run the command `makima ukai enroll` of the invitation";
+pub const MACHINE_TICKET: &str =
+    "that code is for a machine; on a phone, scan the QR code of the invitation";
 
 #[derive(Debug, Error)]
 pub enum MeshError {
@@ -163,8 +166,8 @@ fn other_version(theirs: u32, name: &str) -> Option<MeshError> {
 }
 
 /// Whether `node` signed that it is a phone, if `kind` is what it signed.
-fn said_kind(node: NodeId, kind: Option<&SignedEntry>) -> Option<bool> {
-    match kind?.verify().ok()? {
+fn said_kind(node: NodeId, kind: &SignedEntry) -> Option<bool> {
+    match kind.verify().ok()? {
         Entry {
             key: Key::Kind,
             body: Body::Kind { client_only },
@@ -223,6 +226,10 @@ struct Ticketed {
     expires_ms: u64,
     /// The node that had this one make it, if it was another. The ticket is void without its trust.
     asked_by: Option<NodeId>,
+    /// Whether it lets in a phone rather than a machine. Whoever uses it signs the same.
+    client_only: bool,
+    /// The secret of the other kind that was made with it, and is spent with it.
+    twin: String,
 }
 
 /// A stream that a node opened, and which node that was.
@@ -613,12 +620,12 @@ impl Mesh {
             refuse(link, TOO_OLD);
             return Err(MeshError::TheyAreTooOld(name));
         }
-        let is_phone = said_kind(node, kind.as_ref());
+        let kind = kind.and_then(|kind| Some((said_kind(node, &kind)?, kind)));
+        let is_phone = kind.as_ref().map(|(client_only, _)| *client_only);
         // It would be a machine for this one from then on. Others may know it as a phone, whatever it says.
         if enrolling && (is_phone != Some(false) || self.is_client_only(node)) {
             return Err(refuse(link, NO_MACHINE));
         }
-        let kind = kind.filter(|_| is_phone.is_some());
         if (newcomer || enrolling)
             && let Some(error) = other_version(version, &name)
         {
@@ -636,7 +643,7 @@ impl Mesh {
                 if enrolling {
                     let state = Arc::clone(&self.state);
                     smol::unblock(move || {
-                        kind.map_or(Ok(()), |kind| state.take_kind(kind))?;
+                        kind.map_or(Ok(()), |(_, kind)| state.take_kind(kind))?;
                         state.anchor(node, asked_by)
                     })
                     .await?;
@@ -650,12 +657,13 @@ impl Mesh {
         }
     }
 
-    /// Lets a node in, or says why not. The inner error is what the other node is told.
+    /// Lets a node in, or says why not. The inner error is what the other node is told. `kind` is
+    /// what it signed that it is, read and as signed.
     async fn admit(
         &self,
         node: NodeId,
         name: String,
-        kind: Option<SignedEntry>,
+        kind: Option<(bool, SignedEntry)>,
         secret: Option<String>,
         enrolling: bool,
     ) -> Result<Result<(), &'static str>, StateError> {
@@ -668,7 +676,7 @@ impl Mesh {
         }
         // One that was let in and never heard of it comes back with the ticket that it used up.
         if let Some(secret) = secret.filter(|_| !trusted) {
-            let Some(kind) = kind else {
+            let Some((client_only, kind)) = kind else {
                 return Ok(Err(NO_KIND));
             };
             let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
@@ -683,6 +691,16 @@ impl Mesh {
                 let Some(ticketed) = ticketed.filter(is_good) else {
                     return Ok(Err(BAD_SECRET));
                 };
+                // What the device signs is up to whoever holds the code. What the code is for is not.
+                if ticketed.client_only != client_only {
+                    let wrong = if ticketed.client_only {
+                        PHONE_TICKET
+                    } else {
+                        MACHINE_TICKET
+                    };
+                    tickets.lock_unpoisoned().insert(secret, ticketed);
+                    return Ok(Err(wrong));
+                }
                 let entry = Node {
                     name,
                     introduced_by: state.node,
@@ -691,8 +709,11 @@ impl Mesh {
                 let written = state
                     .take_kind(kind)
                     .and_then(|()| state.write(vec![(Key::Node { node }, Body::Node(entry))]));
+                let mut tickets = tickets.lock_unpoisoned();
                 if written.is_err() {
-                    tickets.lock_unpoisoned().insert(secret, ticketed);
+                    tickets.insert(secret, ticketed);
+                } else {
+                    tickets.remove(&ticketed.twin);
                 }
                 written.map(Ok)
             })
@@ -752,29 +773,43 @@ impl Mesh {
         self.clients.cut_distrusted(&directory);
     }
 
-    /// Makes a ticket, for another node if one asked. Blocks for a moment if no relay is known yet.
+    /// Makes a ticket for a machine and one for a phone, for another node if one asked. Whichever is
+    /// used spends both. Blocks for a moment if no relay is known yet.
     pub(crate) fn invite(&self, asked_by: Option<NodeId>) -> Invitation {
         let address = self.net.address_with_relay();
-        let mut secret = generate_token();
-        secret.truncate(TICKET_SECRET_CHARS);
+        let [machine, phone] = [(); 2].map(|()| {
+            let mut secret = generate_token();
+            secret.truncate(TICKET_SECRET_CHARS);
+            secret
+        });
         let now = (self.state.now)();
         let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
         {
             let mut tickets = self.tickets.lock_unpoisoned();
             tickets.retain(|_, ticketed| ticketed.expires_ms > now);
-            let ticketed = Ticketed {
-                expires_ms,
-                asked_by,
-            };
-            tickets.insert(secret.clone(), ticketed);
+            for (secret, twin, client_only) in [(&machine, &phone, false), (&phone, &machine, true)]
+            {
+                let ticketed = Ticketed {
+                    expires_ms,
+                    asked_by,
+                    client_only,
+                    twin: twin.clone(),
+                };
+                tickets.insert(secret.clone(), ticketed);
+            }
         }
-        let ticket = Ticket { address, secret }.to_string();
+        let ticket = |secret| {
+            let address = address.clone();
+            Ticket { address, secret }.to_string()
+        };
+        let phone_ticket = ticket(phone);
         // Nobody but the page itself sees what is behind the `#`.
         let page = self.phone_page.as_ref();
-        let url = page.map(|page| format!("{page}#{ticket}"));
+        let url = page.map(|page| format!("{page}#{phone_ticket}"));
         Invitation {
-            qr: qr(url.as_ref().unwrap_or(&ticket)),
-            ticket,
+            qr: qr(url.as_ref().unwrap_or(&phone_ticket)),
+            ticket: ticket(machine),
+            phone_ticket,
             url,
         }
     }

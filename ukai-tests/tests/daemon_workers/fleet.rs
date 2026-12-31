@@ -508,7 +508,7 @@ fn a_daemon_does_what_its_flags_say() {
 
     let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
     let url = invitation.url.unwrap();
-    assert_eq!(url, format!("{PAGE}#{}", invitation.ticket));
+    assert_eq!(url, format!("{PAGE}#{}", invitation.phone_ticket));
     assert!(url.contains(&relay.url()), "{url}");
 
     let Invitation { ticket, .. } = desk.ask(&Request::Invite {});

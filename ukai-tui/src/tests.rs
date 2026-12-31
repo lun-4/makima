@@ -2029,6 +2029,7 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
     const TICKET: &str = "ukai1abc";
     let invitation = Invitation {
         ticket: TICKET.to_owned(),
+        phone_ticket: String::new(),
         url: None,
         qr: vec!["#.".repeat(28) + "#"; 57],
     };

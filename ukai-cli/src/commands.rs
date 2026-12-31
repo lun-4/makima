@@ -90,7 +90,7 @@ pub fn run(
         Command::Invite => {
             let invitation = client.request(ask::Invite {})?;
             print_lines(&mut out, qr_lines(&invitation.qr))?;
-            let text = invitation.url.as_ref().unwrap_or(&invitation.ticket);
+            let text = invitation.url.as_ref().unwrap_or(&invitation.phone_ticket);
             writeln!(out, "{text}")?;
             print_lines(&mut out, invitation_help(&invitation))?;
         }

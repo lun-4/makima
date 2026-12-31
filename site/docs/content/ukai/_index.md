@@ -52,7 +52,7 @@ systemctl --user enable --now ukai-daemon
 loginctl enable-linger    # it goes on after you log out
 ```
 
-**3. On the laptop**, ask for a code. It lets in one device, a machine or a [phone](#on-your-phone), and works for 10 minutes:
+**3. On the laptop**, ask for a code. It lets in one device and works for 10 minutes: the command lets in a machine, and the QR code a [phone](#on-your-phone). A machine with the code of a phone is refused, and the other way round:
 
 ```bash
 makima ukai invite

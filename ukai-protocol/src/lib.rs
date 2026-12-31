@@ -272,13 +272,16 @@ pub struct NodeInfo {
 /// What a machine or a phone needs to become one of the user's devices.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Invitation {
+    /// Lets in a machine only. Using either ticket spends both.
     pub ticket: String,
-    /// Opens the web client on a phone with the ticket. Without one, the user has not said where
+    /// Lets in a phone only.
+    pub phone_ticket: String,
+    /// Opens the web client on a phone with `phone_ticket`. Without one, the user has not said where
     /// phones find the page.
     pub url: Option<String>,
-    /// The QR code of `url`, or else of `ticket`: a string for each row, and in it a character for
-    /// each module, [`DARK_MODULE`] or another one. Whoever draws it puts light around it. Empty if
-    /// the text is too long for one.
+    /// The QR code of `url`, or else of `phone_ticket`: a string for each row, and in it a character
+    /// for each module, [`DARK_MODULE`] or another one. Whoever draws it puts light around it. Empty
+    /// if the text is too long for one.
     pub qr: Vec<String>,
 }
 
