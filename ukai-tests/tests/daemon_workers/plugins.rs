@@ -12,6 +12,8 @@ use super::rc::DaemonProcess;
 use super::*;
 
 const MARK: &str = "SPAWNED_BY";
+/// Long enough for a spawner that answers, and one that never does is waited for four times.
+const SPAWNER_PATIENCE: Duration = Duration::from_secs(3);
 pub(super) const SANDBOX: &str = "sandbox";
 /// Starts workers through `env`, which leaves a mark on them. It needs `rules`, and with `stuck` it
 /// cannot clean up.
@@ -400,7 +402,19 @@ fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
     let home = home();
     write(&home, "plugins/greedy.luau", &greedy());
     write(&home, "plugins/torn.luau", "return {");
-    let host = Host::start(&home.place);
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let pace = Pace {
+        call: SPAWNER_PATIENCE,
+        ..Pace::default()
+    };
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        pace,
+    );
     let (resting, turn) = host.asking(&home);
     turn.finish(ANSWER);
     host.wait_idle(&resting);

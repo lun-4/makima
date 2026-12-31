@@ -56,8 +56,8 @@ use test_case::test_case;
 use ukai_daemon::{
     Access, Attachment, Daemon, IDLE_LIMIT, IsThere, LaunchRequest, LaunchSpec, MODELS_LIFETIME,
     Mount, NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
-    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
-    WorkerOptions, is_there,
+    PluginLimits, PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState,
+    Threads, Web, WorkerOptions, is_there,
 };
 use ukai_store::UkaiStore;
 
@@ -537,6 +537,8 @@ struct Pace {
     idle_poll: Duration,
     /// How it looks for folders.
     is_there: IsThere,
+    /// How long it waits for a plugin to answer what a thread waits for.
+    call: Duration,
 }
 
 impl Default for Pace {
@@ -545,6 +547,7 @@ impl Default for Pace {
             patience: PATIENCE,
             idle_poll: OFTEN,
             is_there: Arc::new(is_there),
+            call: PluginLimits::default().call,
         }
     }
 }
@@ -643,7 +646,13 @@ impl Host {
                 idle_poll: pace.idle_poll,
                 patience: pace.patience,
             },
-            plugins: place.plugins(),
+            plugins: PluginOptions {
+                limits: PluginLimits {
+                    call: pace.call,
+                    ..PluginLimits::default()
+                },
+                ..place.plugins()
+            },
             web: Web {
                 listen: Some((Ipv4Addr::LOCALHOST, place.2).into()),
                 phone_page,
