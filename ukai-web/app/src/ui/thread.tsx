@@ -622,7 +622,7 @@ function Above({ here, own, close }: { here: Here; own: BuiltinAction | undefine
 
 function useTitle(title: string): void {
   useEffect(() => {
-    document.title = title ? `${title} · ukai` : "ukai";
+    document.title = title ? `ukai - ${title}` : "ukai";
     return () => {
       document.title = "ukai";
     };
