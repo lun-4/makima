@@ -1228,6 +1228,26 @@ fn a_node_that_said_both_is_a_phone_everywhere() {
     }
 }
 
+/// Two places of project `p` that `seed` signed with one stamp, and the one that counts.
+fn twins(seed: u8) -> ([SignedEntry; 2], Body) {
+    let stamp = Stamp {
+        wall_ms: NOW,
+        counter: 0,
+    };
+    let signed = ["/one", "/two"].map(|path| {
+        let entry = Entry {
+            key: project("p"),
+            body: at(seed, path),
+            stamp,
+            author: id(seed),
+        };
+        SignedEntry::sign(&entry, &key(seed)).unwrap()
+    });
+    let larger = signed.iter().max_by_key(|entry| entry.hash()).unwrap();
+    let counts = larger.verify().unwrap().body;
+    (signed, counts)
+}
+
 /// The machine signed two of them, and gave one to each of the others.
 #[test_case(0 ; "one way")]
 #[test_case(1 ; "the other way")]
@@ -1236,19 +1256,7 @@ fn two_entries_with_one_stamp_become_one_after_a_sync(first: usize) {
     let mut laptop = desk.enroll(2);
     let thief = desk.enroll(3);
     pull(&mut laptop, &thief);
-    let stamp = Stamp {
-        wall_ms: NOW,
-        counter: 0,
-    };
-    let signed = ["/one", "/two"].map(|path| {
-        let entry = Entry {
-            key: project("p"),
-            body: at(3, path),
-            stamp,
-            author: id(3),
-        };
-        SignedEntry::sign(&entry, &key(3)).unwrap()
-    });
+    let (signed, counts) = twins(3);
     desk.directory.accept(signed[first].clone()).unwrap();
     laptop.directory.accept(signed[1 - first].clone()).unwrap();
     assert_ne!(
@@ -1256,10 +1264,9 @@ fn two_entries_with_one_stamp_become_one_after_a_sync(first: usize) {
         laptop.directory.get(&project("p"))
     );
     sync(&mut desk, &mut laptop);
-    assert_eq!(
-        desk.directory.get(&project("p")),
-        laptop.directory.get(&project("p"))
-    );
+    for device in [&desk, &laptop] {
+        assert_eq!(device.directory.get(&project("p")), Some(&counts));
+    }
     assert_eq!(desk.directory.digest(), laptop.directory.digest());
 }
 
@@ -1309,22 +1316,7 @@ fn the_date_of_a_phone_blocks_no_project() {
 /// Somebody who has its key signs two of them, and gives each to another machine.
 #[test]
 fn of_two_entries_with_one_stamp_the_same_one_counts_everywhere() {
-    let stamp = Stamp {
-        wall_ms: NOW,
-        counter: 0,
-    };
-    let signed: Vec<SignedEntry> = ["/one", "/two"]
-        .into_iter()
-        .map(|path| {
-            let entry = Entry {
-                key: project("p"),
-                body: at(1, path),
-                stamp,
-                author: id(1),
-            };
-            SignedEntry::sign(&entry, &key(1)).unwrap()
-        })
-        .collect();
+    let (signed, counts) = twins(1);
     let read = |order: &[usize]| {
         let mut desk = Device::founder(1);
         for index in order {
@@ -1332,7 +1324,9 @@ fn of_two_entries_with_one_stamp_the_same_one_counts_everywhere() {
         }
         desk.directory.get(&project("p")).cloned()
     };
-    assert_eq!(read(&[0, 1]), read(&[1, 0]));
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(read(&order), Some(counts.clone()));
+    }
 }
 
 /// The key of a node also signs for its connections.

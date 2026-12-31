@@ -52,7 +52,9 @@ use std::env;
 use std::ops::Range;
 
 use ed25519_dalek::SigningKey;
-use ukai_directory::{Body, Choices, Directory, Entry, EntryError, Key, Node, NodeId, SignedEntry};
+use ukai_directory::{
+    Body, Choices, Directory, Entry, EntryError, EntryHash, Key, Node, NodeId, SignedEntry,
+};
 
 const SEEDS_ENV: &str = "UKAI_MODEL_SEEDS";
 const SEEDS: Range<u64> = 0..2500;
@@ -105,6 +107,14 @@ struct Said {
     time: u64,
     /// Whose words are declined, or for a step who asked for it, if anybody did.
     with: Nodes,
+    /// Of a word that has a twin with the same time, as in rule 12.
+    hash: Option<EntryHash>,
+}
+
+impl Said {
+    fn rank(&self) -> (u64, Option<EntryHash>) {
+        (self.time, self.hash)
+    }
 }
 
 impl Said {
@@ -159,6 +169,14 @@ fn decide<T: Copy + Ord>(
 }
 
 impl Facts {
+    /// Rule 12.
+    fn hear(&mut self, saying: Saying, said: Said) {
+        let known = self.0.get(&saying);
+        if known.is_none_or(|known| known.rank() < said.rank()) {
+            self.0.insert(saying, said);
+        }
+    }
+
     fn said(&self, verb: Verb) -> impl Iterator<Item = (usize, usize)> + '_ {
         let sayings = self.0.keys().filter(move |(_, said, _)| *said == verb);
         sayings.map(|(by, _, about)| (*by, *about))
@@ -544,7 +562,7 @@ impl Group {
     }
 
     /// Has a node say one thing, by itself or because another one asked.
-    fn say(&mut self, by: usize, verb: Verb, about: usize, asker: Option<usize>) {
+    fn say(&mut self, by: usize, verb: Verb, about: usize, asker: Option<usize>) -> SignedEntry {
         let node = self.ids[about];
         let asked_by = asker.map(|asker| self.ids[asker]);
         let (key, body) = match verb {
@@ -566,8 +584,43 @@ impl Group {
             directory,
             ..
         } = &mut self.members[by];
-        directory.write(key, body, author, NOW).unwrap();
+        let signed = directory.write(key, body, author, NOW).unwrap();
         self.note(by, verb, about, Said::with(asker.into_iter().collect()));
+        signed
+    }
+
+    /// A changed program lets `about` in twice with one stamp, and gives the second word to `to`
+    /// alone.
+    fn say_twice(&mut self, by: usize, about: usize, to: usize, random: &mut Random) {
+        let size = self.ids.len();
+        let [first, second] = [(); 2].map(|()| random.percent(50).then(|| random.below(size)));
+        let mine = self.say(by, Verb::LetIn, about, first);
+        let Entry {
+            key, stamp, author, ..
+        } = mine.verify().unwrap();
+        let body = Body::Node(Node {
+            name: format!("node {about}"),
+            introduced_by: author,
+            asked_by: second.map(|asker| self.ids[asker]),
+        });
+        let entry = Entry {
+            key,
+            body,
+            stamp,
+            author,
+        };
+        let theirs = SignedEntry::sign(&entry, &self.members[by].key).unwrap();
+        let saying = (by, Verb::LetIn, about);
+        let own = self.members[by].facts.0.get_mut(&saying).unwrap();
+        own.hash = Some(mine.hash());
+        let said = Said {
+            time: own.time,
+            with: second.into_iter().collect(),
+            hash: Some(theirs.hash()),
+        };
+        let member = &mut self.members[to];
+        member.directory.accept(theirs).unwrap();
+        member.facts.hear(saying, said);
     }
 
     fn saying(&self, entry: &SignedEntry) -> Saying {
@@ -609,7 +662,9 @@ impl Group {
         let (before, theirs) = (self.members[to].facts.clone(), &self.members[from].facts);
         let news = theirs.0.iter().filter(|(saying, said)| {
             let known = before.0.get(saying);
-            known.is_none_or(|known| known.time < said.time)
+            known.is_none_or(|known| {
+                known.time < said.time || known.time == said.time && known.hash != said.hash
+            })
         });
         let news: Vec<(Saying, Said)> =
             news.map(|(saying, said)| (*saying, said.clone())).collect();
@@ -626,7 +681,7 @@ impl Group {
         for ((_, entry), (saying, said)) in heard {
             if !random.percent(lost) {
                 member.directory.accept(entry).unwrap();
-                member.facts.0.insert(saying, said);
+                member.facts.hear(saying, said);
             }
         }
     }
@@ -813,6 +868,13 @@ fn a_directory_follows_the_rules_in_any_group_and_order() {
                     group.pull(one, other, 0, &mut random);
                 }
                 4..6 => group.revoke(one, other, &mut random),
+                6 => {
+                    let about = random.below(size);
+                    group.log.push(format!(
+                        "{one} lets {about} in twice at once, and tells {other} the second time"
+                    ));
+                    group.say_twice(one, about, other, &mut random);
+                }
                 _ => {
                     group.log.push(format!("{one} hears from {other}"));
                     let lost = 40 * random.below(2);
