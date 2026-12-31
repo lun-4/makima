@@ -26,10 +26,10 @@ mod terminal;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
@@ -97,8 +97,6 @@ const HOMES_PER_TEST: u16 = 8;
 /// Homes are not below `TMPDIR`, whose path can be long: theirs is on screen, and wraps where a list expects
 /// none.
 const HOMES_IN: &str = "/tmp";
-/// Where the tests of all runs on this machine lock the ports that they took.
-const PORT_RESERVATIONS: &str = "makima-test-ports";
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
 /// The capability of the kernel to look into any process.
@@ -315,18 +313,18 @@ fn serve(
     thread::park();
 }
 
-/// Keeps `port` from the other tests until this process ends. It is free while a daemon restarts, and
-/// even another test that only tries it would then be in the way.
+/// Keeps the TCP `port` from the tests of every user and run on this machine until this process ends, by
+/// holding the UDP port of the same number, which they try first. The TCP port is free while a daemon
+/// restarts, and even another test that only tries it would then be in the way.
 fn reserve(port: u16) -> bool {
-    let reservations = Path::new(HOMES_IN).join(PORT_RESERVATIONS);
-    fs::create_dir_all(&reservations).unwrap();
-    let reservation = File::create(reservations.join(port.to_string())).unwrap();
-    // SAFETY: the descriptor is open. The lock goes with it when this process ends.
-    if unsafe { libc::flock(reservation.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let Ok(reservation) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
+        return false;
+    };
+    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
         return false;
     }
     mem::forget(reservation);
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    true
 }
 
 /// Where one makima keeps everything, and the ports of its store and its web client. A daemon that
