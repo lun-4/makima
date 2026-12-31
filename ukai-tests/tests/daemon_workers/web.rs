@@ -633,6 +633,42 @@ fn an_answer_right_after_a_menu_closes_does_not_count() {
     desk.stop();
 }
 
+/// A plugin's panel, such as the one with the todos, stands above the field and takes nothing from the
+/// conversation.
+#[test]
+fn a_panel_stands_above_the_field() {
+    const PANEL: &str = r#"
+local panel
+makima.api.register_command({
+  name = "panel", tui_only = true, description = "Opens a panel",
+  handler = function()
+    local buf = makima.ui.buf()
+    buf:line({ { "a row of the panel" } })
+    panel = makima.ui.open_win(buf, { split = "panel", height = 3, title = " Panel ", focus = false })
+  end,
+})
+"#;
+    let mut desk = Machine::new();
+    desk.home.set_init(PANEL);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/panel");
+    page.wait_for_text("a row of the panel");
+    let is_above_the_field = "document.querySelector('.panel + .composer') !== null \
+        && document.querySelector('[role=dialog]') === null";
+    assert_eq!(page.eval(is_above_the_field), true);
+    send(&page, "go on");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_eq!(page.eval(is_above_the_field), true);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// Nobody should allow what they did not see.
 #[test]
 fn a_long_command_is_read_on_the_way_to_allow() {

@@ -12,7 +12,7 @@ import { TextField } from "./field.tsx";
 import { Decide, Dialog, Passed, Pick, type Question } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
 import { useNames, usePicture, useShell, useView } from "./use.ts";
-import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
+import { Bar, Panels, Toasts, Windows, floats, keyOf, nameOf } from "./windows.tsx";
 
 /** With Ctrl: the browser's own ways to copy, paste, undo and reload. */
 const OF_THE_BROWSER = "acrvxz";
@@ -643,8 +643,9 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
     shell.act({ open: { thread: id } });
     return () => shell.leave(id);
   }, [shell, id]);
-  const covers = (["window", "picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
-  const isCovered = own !== undefined || covers.length > 0;
+  const windows = surfaces(thread, "window").filter(([, window]) => floats(window));
+  const covers = (["picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
+  const isCovered = own !== undefined || windows.length + covers.length > 0;
   useEffect(() => tell({ cover: { is_covered: isCovered } }), [tell, isCovered]);
   useKeymaps(here, isCovered || thread.dialog !== null);
   const title = thread.title || info?.title || "Thread";
@@ -701,6 +702,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
       )}
       {thread.dialog && !waits && <CoreDialog key={thread.dialog.id} here={here} dialog={thread.dialog} />}
       <Hints thread={thread} />
+      <Panels here={here} />
       {!isReadOnly && <Composer here={here} />}
       <Bar here={here} row="bottom" />
       <Above here={here} own={own} close={() => setOwn(undefined)} />

@@ -246,11 +246,44 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
   );
 }
 
+/** It lies above the thread, as all but a panel do. */
+export function floats({ config }: WindowState): boolean {
+  return config.visible && config.split !== "panel";
+}
+
 export function Windows({ here }: { here: Here }) {
-  const shown = surfaces(here.thread, "window").filter(([, { config }]) => config.visible);
+  const shown = surfaces(here.thread, "window").filter(([, window]) => floats(window));
   const sorted = shown.toSorted(([, one], [, other]) => one.config.zindex - other.config.zindex);
   return sorted.map(([win, window], index) => (
     <PluginWindow key={win} here={here} win={win} window={window} top={index === sorted.length - 1} />
+  ));
+}
+
+/** Above the field, where they take neither the keys nor the conversation. */
+export function Panels({ here }: { here: Here }) {
+  const shown = surfaces(here.thread, "window").filter(([, { config }]) => config.visible && config.split === "panel");
+  const sorted = shown.toSorted(([, one], [, other]) => one.config.order - other.config.order);
+  return sorted.map(([win, { config, buffer }]) => (
+    <section key={win} className="panel" aria-label={config.title.trim() || "Plugin panel"}>
+      {config.title.trim() && <h2>{config.title.trim()}</h2>}
+      <div className="grid" style={{ maxHeight: "abs" in config.height ? `${config.height.abs}lh` : `${config.height.percent}dvh` }}>
+        {buffer?.lines.map((line, index) => (
+          <div key={index} className="row">
+            <Styled line={line} />
+            {"\u200b"}
+          </div>
+        ))}
+      </div>
+      {config.footer.length > 0 && (
+        <p className="dim">
+          {config.footer.map(([key, label]) => (
+            <span key={key + label}>
+              <kbd>{key}</kbd> {label}{" "}
+            </span>
+          ))}
+        </p>
+      )}
+    </section>
   ));
 }
 

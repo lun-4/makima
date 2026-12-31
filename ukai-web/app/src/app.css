@@ -556,6 +556,23 @@ td {
   font-size: 0.85rem;
 }
 
+.panel {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: 0.2rem;
+  margin: 0 0.75rem 0.5rem;
+  padding: 0.35rem 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 0.85rem;
+}
+
+.panel h2,
+.panel p {
+  padding: 0 0.75rem;
+}
+
 .hints {
   margin: 0;
   padding: 0.25rem 0.75rem;
