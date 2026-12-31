@@ -114,6 +114,13 @@ const LOCAL_COMMITS: [&str; 7] = [
     "--not",
     "--remotes",
 ];
+const STASHES: [&str; 5] = [
+    "rev-list",
+    "--walk-reflogs",
+    "--count",
+    "--ignore-missing",
+    "refs/stash",
+];
 const INDEX_ENTRIES: [&str; 3] = ["ls-files", "--stage", "-z"];
 /// How an entry of [`INDEX_ENTRIES`] for a submodule begins.
 const SUBMODULE_ENTRY: &[u8] = b"160000 ";
@@ -156,12 +163,12 @@ fn counted(folder: &Path, deadline: Instant) -> Result<String, String> {
             Ok(())
         },
     )?;
-    let commits = text(folder, &LOCAL_COMMITS.map(OsString::from), deadline)?;
-    let commits = commits
-        .trim()
-        .parse()
-        .map_err(|_| format!("git counted {commits:?}"))?;
-    let words = in_words(files, commits);
+    let commits = count(folder, &LOCAL_COMMITS, deadline)?;
+    let mut words = in_words(files, commits);
+    let stashes = count(folder, &STASHES, deadline)?;
+    if stashes > 0 {
+        words = format!("{words} {}", stashed(stashes));
+    }
     Ok(match has_submodules(folder, deadline)? {
         true => format!("{words} {SUBMODULES_NOT_COUNTED}"),
         false => words,
@@ -312,6 +319,25 @@ async fn error_output(mut err: impl AsyncRead + Unpin) -> String {
     said.trim().trim_start_matches("fatal: ").to_owned()
 }
 
+fn count(folder: &Path, args: &[&str], deadline: Instant) -> Result<usize, String> {
+    let counted = text(
+        folder,
+        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        deadline,
+    )?;
+    counted
+        .trim()
+        .parse()
+        .map_err(|_| format!("git counted {counted:?}"))
+}
+
+fn stashed(stashes: usize) -> String {
+    format!(
+        "It also has {} that removing deletes.",
+        counts(stashes, "stashed change")
+    )
+}
+
 fn counts(count: usize, thing: &str) -> String {
     match count {
         1 => format!("1 {thing}"),
@@ -390,6 +416,20 @@ mod tests {
         assert_eq!(unsaved_work(path, LIMIT), in_words(0, 2));
         run(path, &["switch", "--quiet", "main"]);
         assert_eq!(unsaved_work(path, LIMIT), in_words(0, 1));
+    }
+
+    #[test]
+    fn stashed_changes_are_counted() {
+        let folder = repository();
+        let path = folder.path();
+        for text in ["second", "third"] {
+            fs::write(path.join("a"), text).unwrap();
+            run(path, &["stash", "--quiet"]);
+        }
+        assert_eq!(
+            unsaved_work(path, LIMIT),
+            format!("{} {}", in_words(0, 1), stashed(2))
+        );
     }
 
     #[test]
