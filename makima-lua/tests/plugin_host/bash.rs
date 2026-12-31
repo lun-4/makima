@@ -356,8 +356,10 @@ fn bash_auto_mode_skips_outer_permission_gate_for_its_session() {
     smol::block_on(session.close()).unwrap();
 }
 
+#[cfg(unix)]
 const SAME_BODY_CALL_ID: &str = "bash-same-body-1";
 
+#[cfg(unix)]
 fn final_body(events: &flume::Receiver<makima_agent::Envelope>) -> String {
     events
         .drain()
