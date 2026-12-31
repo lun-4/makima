@@ -1,12 +1,15 @@
 # To release:
 #   git tag vX.Y.Z
 #   git push origin vX.Y.Z
+# To rehearse a release, start it by hand on the commit to be released: it builds and tests all of it,
+# keeps the archives as artifacts of the run and publishes nothing.
 name: Release
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,6 +20,8 @@ env:
   SECOND_NAME: ukai
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
+  PUBLISH: ${{ github.event_name == 'push' }}
+  RELEASE_NAME: ${{ github.event_name == 'push' && github.ref_name || format('rehearsal-{0}', github.sha) }}
 
 permissions:
   contents: write
@@ -29,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Create draft release
+        if: env.PUBLISH == 'true'
         run: |
           .github/scripts/retry.sh bash -c \
             'gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes'
@@ -36,6 +42,8 @@ jobs:
   web:
     name: Web client
     uses: ./.github/workflows/web.yml
+    with:
+      fresh: true
 
   build-linux:
     name: Build (${{ matrix.target }})
@@ -77,7 +85,7 @@ jobs:
 
       - name: Package
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
           ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
@@ -85,13 +93,22 @@ jobs:
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
+        if: env.PUBLISH == 'true'
         run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+
+      - name: Keep artifact of the rehearsal
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
 
   build-other:
     name: Build (${{ matrix.target }})
     needs: [create-release, web]
-    # Tag pushes only; the macOS targets build on the self-hosted ci-luna Mac
-    # (x86_64 is cross-compiled from arm64).
+    # The macOS targets build on the self-hosted ci-luna Mac (x86_64 is cross-compiled from arm64).
     if: github.repository == 'lun-4/makima'
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -127,7 +144,7 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
           ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
@@ -138,7 +155,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.zip"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}.exe" "${BINARY_NAME}.exe"
           cp "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
@@ -146,8 +163,18 @@ jobs:
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifact
+        if: env.PUBLISH == 'true'
         shell: bash
         run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+
+      - name: Keep artifact of the rehearsal
+        if: env.PUBLISH != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
 
   test-macos:
     name: Test (macOS)
@@ -185,6 +212,7 @@ jobs:
   publish:
     name: Publish Release
     needs: [build-linux, build-other, test-macos]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
