@@ -2,8 +2,12 @@
 //! client shows the same words.
 //!
 //! The copy came from another machine with its `.git`, so its config is not the user's. Git looks with
-//! the repository named outright, no hook and no fsmonitor, and not at all when that config names a
-//! program that git would run while it looks. Each git ends by the deadline, killed if need be.
+//! the repository named outright, no system or global config, no hook and no fsmonitor. First git
+//! lists the config as it resolves it for that repository (a common directory and includes too), and
+//! looks only when every key is one that runs no program. The look reads that config again, which is
+//! safe as long as nothing writes the copy, and removal waits for every thread in it to end. Each git
+//! ends by the deadline, killed if need be. What is inside submodules is not looked at, as each has a
+//! config of its own.
 
 use std::{
     env,
@@ -23,18 +27,23 @@ use ukai_client::work_not_known;
 
 const GIT: &str = "git";
 const GIT_DIR: &str = ".git";
-const CONFIG: &str = "config";
 /// Every variable of git, which could name another repository or more config.
 const GIT_ENV_PREFIX: &[u8] = b"GIT_";
-const QUIET_ENV: [(&str, &str); 3] = [
-    ("GIT_OPTIONAL_LOCKS", "0"),
-    ("GIT_NO_LAZY_FETCH", "1"),
-    ("GIT_TERMINAL_PROMPT", "0"),
-];
+#[cfg(not(windows))]
+const NOTHING: &str = "/dev/null";
 #[cfg(not(windows))]
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 #[cfg(windows)]
+const NOTHING: &str = "NUL";
+#[cfg(windows)]
 const NO_HOOKS: &str = "core.hooksPath=NUL";
+const QUIET_ENV: [(&str, &str); 5] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", NOTHING),
+];
 const NO_PROGRAMS: [&str; 5] = [
     "--no-optional-locks",
     "-c",
@@ -42,23 +51,50 @@ const NO_PROGRAMS: [&str; 5] = [
     "-c",
     NO_HOOKS,
 ];
-/// Of the keys in the repository's config, as git writes them. Git would run what they name while it
-/// looks, or read config that is not in that file.
-const RUNS_PROGRAMS: [&str; 6] = [
-    "filter.",
-    "include.",
-    "includeif.",
-    "core.fsmonitor",
-    "extensions.worktreeconfig",
-    "extensions.partialclone",
-];
-const KEYS: [&str; 6] = [
-    CONFIG,
-    "--no-includes",
-    "--name-only",
-    "--list",
-    "-z",
-    "--file",
+const KEYS: [&str; 5] = ["config", "--list", "--show-scope", "--name-only", "-z"];
+/// Of the keys that [`KEYS`] lists, those that the command line set.
+const COMMAND_SCOPE: &str = "command";
+/// Sections of the config whose every key git reads without running a program.
+const HARMLESS_SECTIONS: [&str; 4] = ["advice", "color", "status", "user"];
+/// Keys as section and name, without a subsection, that git reads without running a program.
+const HARMLESS_KEYS: [(&str, &str); 37] = [
+    ("core", "repositoryformatversion"),
+    ("core", "filemode"),
+    ("core", "bare"),
+    ("core", "logallrefupdates"),
+    ("core", "ignorecase"),
+    ("core", "precomposeunicode"),
+    ("core", "symlinks"),
+    ("core", "autocrlf"),
+    ("core", "eol"),
+    ("core", "safecrlf"),
+    ("core", "quotepath"),
+    ("core", "sharedrepository"),
+    ("core", "checkstat"),
+    ("core", "trustctime"),
+    ("core", "untrackedcache"),
+    ("core", "longpaths"),
+    ("extensions", "objectformat"),
+    ("extensions", "refstorage"),
+    ("index", "version"),
+    ("init", "defaultbranch"),
+    ("remote", "url"),
+    ("remote", "pushurl"),
+    ("remote", "fetch"),
+    ("remote", "push"),
+    ("remote", "prune"),
+    ("remote", "tagopt"),
+    ("branch", "remote"),
+    ("branch", "merge"),
+    ("branch", "rebase"),
+    ("branch", "pushremote"),
+    ("branch", "description"),
+    ("submodule", "url"),
+    ("submodule", "active"),
+    ("pull", "rebase"),
+    ("push", "default"),
+    ("push", "autosetupremote"),
+    ("fetch", "prune"),
 ];
 const CHANGED_FILES: [&str; 6] = [
     "status",
@@ -78,6 +114,10 @@ const LOCAL_COMMITS: [&str; 7] = [
     "--not",
     "--remotes",
 ];
+const INDEX_ENTRIES: [&str; 3] = ["ls-files", "--stage", "-z"];
+/// How an entry of [`INDEX_ENTRIES`] for a submodule begins.
+const SUBMODULE_ENTRY: &[u8] = b"160000 ";
+const SUBMODULES_NOT_COUNTED: &str = "Changes and commits inside its submodules are not counted.";
 const ENTRY_END: u8 = 0;
 const CHUNK_BYTES: usize = 8 * 1024;
 /// Of a short answer of git, and of what it says when it fails.
@@ -87,10 +127,7 @@ const TOO_LONG: &str = "git did not finish in time";
 
 /// In words, before the copy in {folder} is removed. Git may take until {limit}.
 pub(crate) fn unsaved_work(folder: &Path, limit: Duration) -> String {
-    match counted(folder, Instant::now() + limit) {
-        Ok((files, commits)) => in_words(files, commits),
-        Err(why) => work_not_known(why),
-    }
+    counted(folder, Instant::now() + limit).unwrap_or_else(work_not_known)
 }
 
 /// Of {files} with uncommitted changes and {commits} that no remote has.
@@ -102,19 +139,11 @@ pub fn in_words(files: usize, commits: usize) -> String {
     )
 }
 
-/// Files with changes that are not committed, and commits that no remote has.
-fn counted(folder: &Path, deadline: Instant) -> Result<(usize, usize), String> {
-    let config = folder.join(GIT_DIR).join(CONFIG);
-    let mut keys = KEYS.map(OsString::from).to_vec();
-    keys.push(config.into_os_string());
-    let keys = text(folder, &keys, deadline)?;
-    let named = keys.split(char::from(ENTRY_END)).find(|key| {
-        let key = key.to_lowercase();
-        RUNS_PROGRAMS.iter().any(|prefix| key.starts_with(prefix))
-    });
-    if let Some(key) = named {
+/// Files with changes that are not committed, and commits that no remote has, in words.
+fn counted(folder: &Path, deadline: Instant) -> Result<String, String> {
+    if let Some(key) = untrusted_key(folder, deadline)? {
         return Err(format!(
-            "its git config has {key}, which could run a program"
+            "its git config has {key}, which ukai does not know to run no program"
         ));
     }
     let mut files = 0;
@@ -132,7 +161,53 @@ fn counted(folder: &Path, deadline: Instant) -> Result<(usize, usize), String> {
         .trim()
         .parse()
         .map_err(|_| format!("git counted {commits:?}"))?;
-    Ok((files, commits))
+    let words = in_words(files, commits);
+    Ok(match has_submodules(folder, deadline)? {
+        true => format!("{words} {SUBMODULES_NOT_COUNTED}"),
+        false => words,
+    })
+}
+
+/// The first key of the repository's config, as git resolves it, that is not known to be harmless.
+fn untrusted_key(folder: &Path, deadline: Instant) -> Result<Option<String>, String> {
+    let listed = text(folder, &KEYS.map(OsString::from), deadline)?;
+    let mut entries = listed.split(char::from(ENTRY_END));
+    while let (Some(scope), Some(key)) = (entries.next(), entries.next()) {
+        if scope != COMMAND_SCOPE && !is_harmless(key) {
+            return Ok(Some(key.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn is_harmless(key: &str) -> bool {
+    let key = key.to_lowercase();
+    let (Some((section, _)), Some((_, name))) = (key.split_once('.'), key.rsplit_once('.')) else {
+        return false;
+    };
+    HARMLESS_SECTIONS.contains(&section) || HARMLESS_KEYS.contains(&(section, name))
+}
+
+fn has_submodules(folder: &Path, deadline: Instant) -> Result<bool, String> {
+    let mut entry = Vec::with_capacity(SUBMODULE_ENTRY.len());
+    let mut found = false;
+    git(
+        folder,
+        &INDEX_ENTRIES.map(OsString::from),
+        deadline,
+        |chunk| {
+            for &byte in chunk {
+                if byte == ENTRY_END {
+                    entry.clear();
+                } else if entry.len() < SUBMODULE_ENTRY.len() {
+                    entry.push(byte);
+                    found |= entry == SUBMODULE_ENTRY;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(found)
 }
 
 fn text(folder: &Path, args: &[OsString], deadline: Instant) -> Result<String, String> {
@@ -264,6 +339,7 @@ mod tests {
     use super::*;
     use crate::folders::Looks;
 
+    const CONFIG: &str = "config";
     const LIMIT: Duration = Duration::from_secs(60);
     const HOUR: Duration = Duration::from_secs(3600);
     /// What a program that git must not run leaves behind.
@@ -358,12 +434,32 @@ mod tests {
     #[test_case("filter", false ; "a clean filter")]
     #[test_case("fsmonitor", false ; "an fsmonitor")]
     #[test_case("include", false ; "a filter in an included file")]
+    #[test_case("common", false ; "a filter in the config of a common directory")]
     #[test_case("hook", true ; "a hook")]
     fn a_program_that_the_repository_names_never_runs(names: &str, is_counted: bool) {
         let folder = repository();
-        let path = folder.path();
         let programs = tempfile::tempdir().unwrap();
         let spy = spy(programs.path());
+        let linked = programs.path().join("linked");
+        let path = match names {
+            "common" => {
+                let common = folder.path().join(GIT_DIR);
+                run(
+                    folder.path(),
+                    &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+                );
+                let own = common.join("worktrees").join("linked");
+                let git_dir = linked.join(GIT_DIR);
+                fs::remove_file(&git_dir).unwrap();
+                fs::rename(&own, &git_dir).unwrap();
+                fs::write(git_dir.join("commondir"), common.to_str().unwrap()).unwrap();
+                fs::copy(common.join(CONFIG), git_dir.join(CONFIG)).unwrap();
+                assert_eq!(unsaved_work(&linked, LIMIT), in_words(0, 1));
+                run(folder.path(), &["config", "filter.spy.clean", &spy]);
+                linked.as_path()
+            }
+            _ => folder.path(),
+        };
         match names {
             "filter" => run(path, &["config", "filter.spy.clean", &spy]),
             "fsmonitor" => run(path, &["config", "core.fsmonitor", &spy]),
@@ -375,12 +471,12 @@ mod tests {
                     &["config", "include.path", included.to_str().unwrap()],
                 );
             }
-            _ => {
-                let hooks = programs.path().join("hooks");
-                fs::create_dir(&hooks).unwrap();
+            "hook" => {
+                let hooks = path.join(GIT_DIR).join("hooks");
+                fs::create_dir_all(&hooks).unwrap();
                 fs::copy(&spy, hooks.join("post-index-change")).unwrap();
-                run(path, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
             }
+            _ => {}
         }
         fs::write(path.join(".gitattributes"), "* filter=spy\n").unwrap();
         // Git looks again at a file whose time changed, and would write the index.
@@ -393,6 +489,32 @@ mod tests {
         assert!(!programs.path().join(RAN).exists(), "{said}");
         assert_eq!(said == in_words(1, 1), is_counted, "{said}");
         assert!(is_counted || said.starts_with(WORK_NOT_KNOWN), "{said}");
+    }
+
+    /// The change inside the submodule is not counted, and the words say so.
+    #[test]
+    fn a_copy_with_a_submodule_says_that_it_is_not_counted() {
+        let inner = repository();
+        let folder = repository();
+        let path = folder.path();
+        run(
+            path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                inner.path().to_str().unwrap(),
+                "inner",
+            ],
+        );
+        run(path, &["commit", "--quiet", "--message", "inner"]);
+        fs::write(path.join("inner").join("a"), "changed").unwrap();
+        assert_eq!(
+            unsaved_work(path, LIMIT),
+            format!("{} {SUBMODULES_NOT_COUNTED}", in_words(0, 2))
+        );
     }
 
     /// A config that is a pipe nobody writes to holds git up, as a drive that is away would.
