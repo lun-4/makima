@@ -1131,10 +1131,10 @@ fn an_address_lets_in_the_page_that_is_open_and_all_tabs_forget_together() {
     let browser = Browser::start();
     let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
     page.wait_for_text("not logged in");
-    page.eval("void (location.hash = '#%')");
+    page.eval_and_load("void (location.hash = '#%')");
     page.wait_until("location.hash === ''");
     page.wait_for_text("not logged in");
-    page.eval(&format!("void (location.href = {})", json!(address)));
+    page.eval_and_load(&format!("void (location.href = {})", json!(address)));
     page.wait_for_text("No threads yet");
     assert_eq!(page.eval("location.hash"), "");
 
