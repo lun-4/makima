@@ -221,15 +221,56 @@ pub(crate) struct Arrival {
     report: Option<flume::Sender<Result<(), MeshError>>>,
 }
 
-/// What is known of an unused ticket.
-struct Ticketed {
+/// An unused invitation: one secret that lets in a phone, and one that lets in a machine.
+#[derive(Clone)]
+struct Invited {
     expires_ms: u64,
-    /// The node that had this one make it, if it was another. The ticket is void without its trust.
+    /// The node that had this one make it, if it was another. It is void without its trust.
     asked_by: Option<NodeId>,
-    /// Whether it lets in a phone rather than a machine. Whoever uses it signs the same.
-    client_only: bool,
-    /// The secret of the other kind that was made with it, and is spent with it.
-    twin: String,
+    phone: String,
+    machine: String,
+}
+
+/// Unused invitations, each under both of its secrets. Whichever is used spends both.
+#[derive(Default)]
+struct Tickets(BTreeMap<String, Invited>);
+
+impl Tickets {
+    fn add(&mut self, invited: Invited, now: u64) {
+        self.0.retain(|_, invited| invited.expires_ms > now);
+        self.give_back(invited);
+    }
+
+    /// Takes the whole invitation of `secret`, if it is `good` and lets in what the newcomer signed
+    /// that it is. One that lets in the other kind stays as it was.
+    fn take(
+        &mut self,
+        secret: &str,
+        client_only: bool,
+        good: impl FnOnce(&Invited) -> bool,
+    ) -> Result<Invited, &'static str> {
+        let invited = self.0.get(secret).ok_or(BAD_SECRET)?;
+        let is_good = good(invited);
+        let lets_in_a_phone = invited.phone == secret;
+        // What the device signs is up to whoever holds the code. What the code is for is not.
+        if is_good && lets_in_a_phone != client_only {
+            return Err(if lets_in_a_phone {
+                PHONE_TICKET
+            } else {
+                MACHINE_TICKET
+            });
+        }
+        let invited = self.0.remove(secret).ok_or(BAD_SECRET)?;
+        self.0.remove(&invited.phone);
+        self.0.remove(&invited.machine);
+        is_good.then_some(invited).ok_or(BAD_SECRET)
+    }
+
+    fn give_back(&mut self, invited: Invited) {
+        for secret in [&invited.phone, &invited.machine] {
+            self.0.insert(secret.clone(), invited.clone());
+        }
+    }
 }
 
 /// A stream that a node opened, and which node that was.
@@ -240,8 +281,7 @@ pub(crate) struct Mesh {
     clients: Arc<Clients>,
     net: Net,
     connected: Mutex<Vec<Connected>>,
-    /// Unused tickets by their secrets.
-    tickets: Arc<Mutex<BTreeMap<String, Ticketed>>>,
+    tickets: Arc<Mutex<Tickets>>,
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
     /// Streams that welcomed nodes opened.
     asks: (flume::Sender<AskOf>, flume::Receiver<AskOf>),
@@ -678,59 +718,51 @@ impl Mesh {
             return Ok(Err(REVOKED));
         }
         // One that was let in and never heard of it comes back with the ticket that it used up.
-        if let Some(secret) = secret.filter(|_| !trusted) {
-            let Some((client_only, kind)) = kind else {
-                return Ok(Err(NO_KIND));
+        let Some(secret) = secret.filter(|_| !trusted) else {
+            // The ticket named this node. The newcomer trusts it for good once it was welcomed.
+            return Ok(if trusted || enrolling {
+                Ok(())
+            } else {
+                Err(NOT_ENROLLED)
+            });
+        };
+        let Some((client_only, kind)) = kind else {
+            return Ok(Err(NO_KIND));
+        };
+        let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
+        // In one step, however the link ends: the ticket is spent only once the node is let in.
+        let admitted = smol::unblock(move || {
+            let now = (state.now)();
+            let is_good = |invited: &Invited| {
+                invited.expires_ms > now
+                    && invited
+                        .asked_by
+                        .is_none_or(|asker| state.directory().trusts(asker))
             };
-            let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
-            // In one step, however the link ends: the ticket is spent only once the node is let in.
-            let admitted = smol::unblock(move || {
-                let ticketed = tickets.lock_unpoisoned().remove(&secret);
-                let is_good = |ticketed: &Ticketed| {
-                    let asker = ticketed.asked_by;
-                    ticketed.expires_ms > (state.now)()
-                        && asker.is_none_or(|asker| state.directory().trusts(asker))
-                };
-                let Some(ticketed) = ticketed.filter(is_good) else {
-                    return Ok(Err(BAD_SECRET));
-                };
-                // What the device signs is up to whoever holds the code. What the code is for is not.
-                if ticketed.client_only != client_only {
-                    let wrong = if ticketed.client_only {
-                        PHONE_TICKET
-                    } else {
-                        MACHINE_TICKET
-                    };
-                    tickets.lock_unpoisoned().insert(secret, ticketed);
-                    return Ok(Err(wrong));
-                }
-                let entry = Node {
-                    name,
-                    introduced_by: state.node,
-                    asked_by: ticketed.asked_by,
-                };
-                let written = state
-                    .take_kind(kind)
-                    .and_then(|()| state.write(vec![(Key::Node { node }, Body::Node(entry))]));
-                let mut tickets = tickets.lock_unpoisoned();
-                if written.is_err() {
-                    tickets.insert(secret, ticketed);
-                } else {
-                    tickets.remove(&ticketed.twin);
-                }
-                written.map(Ok)
-            })
-            .await;
-            // It is a machine of the user now, also if it goes away before it has greeted us.
-            self.clients.broadcast(&Event::DirectoryChanged);
-            return admitted;
-        }
-        // The ticket named this node. The newcomer trusts it for good once it was welcomed.
-        Ok(if trusted || enrolling {
-            Ok(())
-        } else {
-            Err(NOT_ENROLLED)
+            let taken = tickets
+                .lock_unpoisoned()
+                .take(&secret, client_only, is_good);
+            let invited = match taken {
+                Ok(invited) => invited,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let entry = Node {
+                name,
+                introduced_by: state.node,
+                asked_by: invited.asked_by,
+            };
+            let written = state
+                .take_kind(kind)
+                .and_then(|()| state.write(vec![(Key::Node { node }, Body::Node(entry))]));
+            if written.is_err() {
+                tickets.lock_unpoisoned().give_back(invited);
+            }
+            written.map(Ok)
         })
+        .await;
+        // It is a machine of the user now, also if it goes away before it has greeted us.
+        self.clients.broadcast(&Event::DirectoryChanged);
+        admitted
     }
 
     async fn hear(&self, message: Peer, from: &Outgoing) -> bool {
@@ -786,21 +818,13 @@ impl Mesh {
             secret
         });
         let now = (self.state.now)();
-        let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
-        {
-            let mut tickets = self.tickets.lock_unpoisoned();
-            tickets.retain(|_, ticketed| ticketed.expires_ms > now);
-            for (secret, twin, client_only) in [(&machine, &phone, false), (&phone, &machine, true)]
-            {
-                let ticketed = Ticketed {
-                    expires_ms,
-                    asked_by,
-                    client_only,
-                    twin: twin.clone(),
-                };
-                tickets.insert(secret.clone(), ticketed);
-            }
-        }
+        let invited = Invited {
+            expires_ms: now + TICKET_LIFETIME.as_millis() as u64,
+            asked_by,
+            phone: phone.clone(),
+            machine: machine.clone(),
+        };
+        self.tickets.lock_unpoisoned().add(invited, now);
         let ticket = |secret| {
             let address = address.clone();
             Ticket { address, secret }.to_string()
@@ -875,5 +899,63 @@ impl Mesh {
 
     pub(crate) fn revoke(&self, id: &str, choices: &Choices) -> Result<(), MeshError> {
         Ok(self.state.revoke(self.node(id)?, choices)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const PHONE: &str = "phone";
+    const MACHINE: &str = "machine";
+    const NOW: u64 = 0;
+
+    fn tickets() -> Tickets {
+        let mut tickets = Tickets::default();
+        let invited = Invited {
+            expires_ms: NOW + 1,
+            asked_by: None,
+            phone: PHONE.to_owned(),
+            machine: MACHINE.to_owned(),
+        };
+        tickets.add(invited, NOW);
+        tickets
+    }
+
+    fn good(_: &Invited) -> bool {
+        true
+    }
+
+    #[test_case((PHONE, true), (MACHINE, false) ; "a_phone_first")]
+    #[test_case((MACHINE, false), (PHONE, true) ; "a_machine_first")]
+    fn whoever_comes_first_takes_the_whole_invitation(
+        (first, first_is_phone): (&str, bool),
+        (second, second_is_phone): (&str, bool),
+    ) {
+        let mut tickets = tickets();
+        assert!(tickets.take(first, first_is_phone, good).is_ok());
+        let refused = tickets.take(second, second_is_phone, good).err();
+        assert_eq!(refused, Some(BAD_SECRET));
+    }
+
+    #[test]
+    fn a_code_for_the_other_kind_spends_nothing() {
+        let mut tickets = tickets();
+        assert_eq!(tickets.take(PHONE, false, good).err(), Some(PHONE_TICKET));
+        assert_eq!(
+            tickets.take(MACHINE, true, good).err(),
+            Some(MACHINE_TICKET)
+        );
+        assert!(tickets.take(MACHINE, false, good).is_ok());
+    }
+
+    #[test]
+    fn an_invitation_that_is_given_back_lets_in_either_kind() {
+        let mut tickets = tickets();
+        let invited = tickets.take(PHONE, true, good).ok().unwrap();
+        tickets.give_back(invited);
+        assert!(tickets.take(MACHINE, false, good).is_ok());
     }
 }

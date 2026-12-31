@@ -1020,6 +1020,40 @@ fn a_phone_and_a_machine_come_in_with_one_invitation() {
     laptop_up.stop();
 }
 
+/// Whichever of the two the desk takes first gets in, and the other is refused.
+#[test]
+fn a_phone_and_a_machine_that_use_one_invitation_at_once_are_not_both_let_in() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(&mut at_desk);
+    let (phone, machine) = (Actor::new(9), Actor::new(8));
+    let links = [(&phone, &phone_ticket, true), (&machine, &ticket, false)].map(
+        |(actor, ticket, is_phone)| {
+            let mut hello = hello(actor, Some(copies::secret_of(ticket)));
+            hello["kind"] = json!(actor.kind(is_phone));
+            (actor.dial(&desk_up), hello)
+        },
+    );
+    for (link, hello) in &links {
+        say(link, hello);
+    }
+    let answers = links.each_ref().map(|(link, _)| {
+        assert_eq!(hear(link)["type"], "hello");
+        hear(link)
+    });
+    let welcomed = answers.iter().filter(|answer| answer["type"] == "welcome");
+    assert_eq!(welcomed.count(), 1, "{answers:?}");
+    let refused = answers.iter().find(|answer| answer["type"] == "refused");
+    assert_eq!(refused.unwrap()["reason"], BAD_SECRET, "{answers:?}");
+    assert_eq!(nodes(&mut at_desk).len(), 2);
+    drop((links, phone, machine, at_desk));
+    desk_up.stop();
+}
+
 /// A session comes with the environment of a shell, which a phone must not choose.
 #[test]
 fn only_the_owner_hands_a_session_over() {
