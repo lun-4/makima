@@ -84,6 +84,7 @@ const WHEEL_ROWS: isize = 3;
 /// Of the height of the screen, for what there is to say.
 const SAID_SHARE: u16 = 3;
 pub(super) const LOOKING: &str = "Looking for this machine's daemon...";
+const LOOKING_AT_COPY: &str = "Looking at what the copy has...";
 pub(super) const NO_DAEMON: &str = "No daemon to talk to";
 pub(super) const DAEMON_LOST: &str = "The daemon of this machine is gone";
 const SECOND_MS: u64 = 1_000;
@@ -119,6 +120,8 @@ pub(super) enum Answer {
         text: Vec<String>,
     },
     Invitation(Invitation),
+    /// A question that waited for something to know.
+    Ask(Above),
     /// One of the pictures of an item of {thread}, if it is there.
     Picture {
         thread: String,
@@ -909,6 +912,7 @@ impl Home {
             Answer::Done(text) => self.say(text),
             Answer::Failed(text) => self.complain(text),
             Answer::Note { title, text } => self.show(Above::note(title, text, None)),
+            Answer::Ask(above) => self.show(above),
             Answer::Invitation(invitation) => {
                 self.said.clear();
                 self.show(Above::Invite(invitation));
@@ -1150,17 +1154,29 @@ impl Home {
                 } else {
                     "ukai did not make this folder, so it stays."
                 };
-                self.above = Some(Above::Confirm {
-                    title: " Remove the copy? ",
-                    text: vec![format!("{machine}:{}", copy.path), fate.to_owned()],
-                    deed: Deed::Send {
-                        request: Request::RemoveCopy {
-                            project: id,
-                            machine: copy.machine.clone(),
-                            path: copy.path.clone(),
-                        },
-                        done: format!("Removed the copy on {machine}"),
+                let place = format!("{machine}:{}", copy.path);
+                let deed = Deed::Send {
+                    request: Request::RemoveCopy {
+                        project: id.clone(),
+                        machine: copy.machine.clone(),
+                        path: copy.path.clone(),
                     },
+                    done: format!("Removed the copy on {machine}"),
+                };
+                let look = ask::LookAtCopy {
+                    project: id,
+                    machine: copy.machine.clone(),
+                    path: copy.path.clone(),
+                };
+                self.say(LOOKING_AT_COPY);
+                // The machine with the copy says what it has that may be nowhere else.
+                self.ask(look, move |looked| {
+                    let work = looked.unwrap_or_else(|error| error);
+                    Answer::Ask(Above::Confirm {
+                        title: " Remove the copy? ",
+                        text: vec![place, work, fate.to_owned()],
+                        deed,
+                    })
                 });
             }
             ('x', Spot::Primary(_)) => self.say(REMOVE_PRIMARY),

@@ -58,6 +58,7 @@ const MESSAGE: &str = "hello there";
 const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
 const PLAN_COPY: &str = "_ukai/transfer/plan";
+const LOOK_AT_COPY: &str = "_ukai/projects/look_at_copy";
 const DIALOG: u32 = 4;
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
@@ -2088,16 +2089,22 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
     assert!(shown.contains("copy the command"), "{shown}");
 }
 
+/// The machine with the copy says what would be lost with it.
 #[test]
-fn removing_a_copy_names_the_folder_that_goes() {
+fn removing_a_copy_names_the_folder_that_goes_and_what_is_only_there() {
+    const ONLY_THERE: &str = "It has 1 file with uncommitted changes, and 1 commit on no remote.";
     let mut screen = Screen::of(world());
     screen.key(KeyCode::Char('2'));
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Down);
     screen.keys("x");
-    let asked = screen.text();
-    assert!(asked.contains("laptop:/copies/shop"), "{asked}");
-    assert!(asked.contains("is deleted"), "{asked}");
+    let (question, asked) = screen.asked(LOOK_AT_COPY);
+    assert_eq!(asked["machine"], LAPTOP);
+    screen.answer(question, Ok(json!(ONLY_THERE)));
+    let shown = screen.draw(BIG).join("\n");
+    assert!(shown.contains("laptop:/copies/shop"), "{shown}");
+    assert!(shown.contains("is deleted"), "{shown}");
+    assert!(shown.contains(ONLY_THERE), "{shown}");
 }
 
 #[test_case("/work/other", true ; "of nobody")]

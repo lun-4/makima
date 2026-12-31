@@ -37,6 +37,7 @@ use crate::{
     starting::{NOT_STARTED, Starter},
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
+    work::NOT_KNOWN,
 };
 
 /// Before a node that is there and does not tell of its threads is asked again.
@@ -48,6 +49,9 @@ const KNOWN_LIMIT: Duration = Duration::from_secs(5);
 const QUEUED_HAPPENINGS: usize = 256;
 /// Of a journal, per answer.
 const PAGE_BYTES: usize = 1 << 20;
+/// How long git may look at a copy, whose folder may be on a drive that is away.
+const LOOK_LIMIT: Duration = Duration::from_secs(10);
+const NO_ANSWER: &str = "its folder did not answer";
 
 type Answer<T> = Result<T, RpcError>;
 
@@ -494,6 +498,14 @@ impl Fleet {
                     self.check_unused(&path)?;
                 }
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)
+            }
+            Errand::Look { project, path } => {
+                let look = smol::unblock(move || copies.look(&project, &path));
+                let hangs = async {
+                    Timer::after(LOOK_LIMIT).await;
+                    Ok(format!("{NOT_KNOWN}: {NO_ANSWER}."))
+                };
+                written(look.or(hangs).await?)
             }
             Errand::Measure { project } => {
                 written(smol::unblock(move || copies.measure(&project)).await?)

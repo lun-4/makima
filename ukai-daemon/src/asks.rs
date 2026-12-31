@@ -66,6 +66,11 @@ pub(crate) enum Errand {
         project: String,
         path: String,
     },
+    /// The same, before it is removed.
+    Look {
+        project: String,
+        path: String,
+    },
     /// To the source: what would you send?
     Measure {
         project: String,
@@ -110,6 +115,7 @@ impl Ask {
             | Self::Once(
                 Errand::Plan { .. }
                 | Errand::Remove { .. }
+                | Errand::Look { .. }
                 | Errand::Measure { .. }
                 | Errand::Relocate { .. },
             ) => contracts::Transfer::NAME,

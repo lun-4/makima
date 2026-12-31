@@ -18,6 +18,7 @@ mod starting;
 mod state;
 mod threads;
 mod web;
+mod work;
 mod worker;
 
 pub use self::{
@@ -43,3 +44,4 @@ pub use self::{
 pub use starting::{BROKEN_OFF, INTERRUPTED, NOT_STARTED, STILL_COPYING, TOO_MANY_PROMPTS};
 pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};
 pub use ukai_net::{Address, Relay};
+pub use work::{NOT_KNOWN, in_words};

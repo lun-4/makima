@@ -168,6 +168,9 @@ requests! {
         -> ProjectInfo, ChangesDirectory;
     "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String }
         -> ProjectInfo, Slow, ChangesDirectory;
+    // What the copy has that may be nowhere else, in words, as its machine looks before it is removed.
+    "_ukai/projects/look_at_copy" => LookAtCopy { project: String, machine: String, path: String }
+        -> String, Slow;
     "_ukai/projects/remove_copy" => RemoveCopy {
         project: String,
         machine: String,

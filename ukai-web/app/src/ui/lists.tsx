@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Project, ProjectCopy, Thread } from "../generated/core.ts";
 import type { CommandInfo, Invitation } from "../generated/ukai.ts";
+import { textOf } from "../shell.ts";
 import { Decide, Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
 import { relocation } from "./thread.tsx";
 import { useNames, useShell, useView } from "./use.ts";
@@ -114,11 +115,15 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
       then: () => void shell.do("_ukai/projects/make_primary", { project: project.id, machine }),
     });
   };
-  const remove = (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) =>
+  const remove = async (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) => {
+    // The machine with the copy says what it has that may be nowhere else.
+    const looked = shell.ask("_ukai/projects/look_at_copy", { project: project.id, machine, path });
+    const work = await looked.catch(textOf);
     ask({
       title: "Remove the copy?",
       text: [
         `${nameOf(machine)}:${path}`,
+        work,
         is_made_by_ukai
           ? "This folder and everything in it is deleted."
           : "ukai did not make this folder, so it stays.",
@@ -127,6 +132,7 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
       bad: true,
       then: () => void shell.do("_ukai/projects/remove_copy", { project: project.id, machine, path }),
     });
+  };
   const forget = (project: Project) =>
     ask({
       title: "Forget the project?",
@@ -189,7 +195,7 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
                     <button type="button" className="quiet" onClick={() => promote(project, copy)}>
                       Make primary
                     </button>
-                    <button type="button" className="quiet" onClick={() => remove(project, copy)}>
+                    <button type="button" className="quiet" onClick={() => void remove(project, copy)}>
                       Remove
                     </button>
                   </span>

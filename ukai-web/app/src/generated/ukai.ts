@@ -19,6 +19,8 @@ export const CONFIRM_CODE = -32004;
 
 export const NOT_TAKEN_CODE = -32003;
 
+export const WENT_AWAY = "the other machine went away";
+
 export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean };
 
 export type Welcome = { protocol_version: number; makima_version: string; node: string; device_token?: string };
@@ -34,6 +36,7 @@ export type Requests = {
   "_ukai/projects/remove": { project: string };
   "_ukai/projects/make_primary": { project: string; machine: string };
   "_ukai/projects/relocate": { project: string; path: string };
+  "_ukai/projects/look_at_copy": { project: string; machine: string; path: string };
   "_ukai/projects/remove_copy": { project: string; machine: string; path: string };
   "_ukai/transfer/plan": { project: string; to: string; from: string | null };
   "_ukai/transfer/start": { project: string; to: string; from: string | null };
@@ -70,6 +73,7 @@ export type Answers = {
   "_ukai/projects/remove": null;
   "_ukai/projects/make_primary": ProjectInfo;
   "_ukai/projects/relocate": ProjectInfo;
+  "_ukai/projects/look_at_copy": string;
   "_ukai/projects/remove_copy": null;
   "_ukai/transfer/plan": CopyPlan;
   "_ukai/transfer/start": string;

@@ -5,7 +5,7 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
-use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
+use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN, in_words};
 use ukai_protocol::REVOKED_THREADS_GO_ON;
 
 use super::super::browser::{Browser, Page, Screen};
@@ -138,6 +138,47 @@ fn web_client() {
     turn.finish("the end");
     page.wait_for_text("the end");
     assert!(!page.text().contains("said after the end"));
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+    laptop.stop();
+}
+
+/// An agent worked in the copy, and what it did is nowhere else yet.
+#[test]
+fn removing_a_copy_names_what_is_only_there() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let copy = Request::StartCopy {
+        project: project.id,
+        to: laptop.node.clone(),
+        from: None,
+    };
+    laptop.ask::<Value>(&copy);
+    let copy = laptop.wait_for("the copy", |laptop| {
+        let copies = laptop.projects().remove(0).copies;
+        copies.first().map(|copy| PathBuf::from(&copy.place.path))
+    });
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&copy).args(who).args(args);
+        assert!(git.output().unwrap().status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "--message", "work"]);
+    fs::write(copy.join("file"), "changed in the copy").unwrap();
+
+    let browser = Browser::start();
+    let page = laptop.browse(&browser, Screen::Desktop);
+    page.click("Projects");
+    page.click("Remove");
+    page.wait_for_text("Remove the copy?");
+    page.wait_for_text(&in_words(1, 1));
     assert_quiet(&page);
     drop(browser);
     desk.stop();

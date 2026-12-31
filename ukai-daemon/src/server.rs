@@ -1011,6 +1011,14 @@ async fn perform(
             let remove = Errand::Remove { project, path };
             ask::RemoveCopy::written(fleet.ask(&machine, remove).await?)
         }
+        Request::LookAtCopy {
+            project,
+            machine,
+            path,
+        } => {
+            let look = Errand::Look { project, path };
+            ask::LookAtCopy::written(fleet.ask(&machine, look).await?)
+        }
         Request::PlanCopy { project, to, from } => {
             let plan = Errand::Plan { project, from };
             ask::PlanCopy::written(fleet.ask(&to, plan).await?)

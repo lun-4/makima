@@ -33,6 +33,7 @@ use crate::{
     projects::{self, ProjectError},
     server::Clients,
     state::{State, StateError},
+    work,
 };
 
 const GIT: &str = "git";
@@ -546,6 +547,18 @@ impl Copies {
             path: folder.display().to_string(),
             error,
         })
+    }
+
+    /// What the copy at {expected} has that may be nowhere else, in words.
+    pub(crate) fn look(&self, project: &str, expected: &str) -> Result<String, CopyError> {
+        let entry = projects::find(&self.state, project)?;
+        let here = self.state.node;
+        let copy = projects::copy_on(&self.state, project, here)
+            .ok_or_else(|| self.no_copy(&entry.name, here))?;
+        if copy.path != expected {
+            return Err(CopyError::Moved(copy.path));
+        }
+        Ok(work::unsaved_work(Path::new(&copy.path)))
     }
 
     /// Deletes a copy's folder, but only one that ukai made itself, then its record.
