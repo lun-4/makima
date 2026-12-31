@@ -298,6 +298,12 @@ makima.setup({
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
 
+### `plugins.keep_awake`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `display` | boolean | `false` | - | Keep the screen on too while agents work. |
+
 ### `plugins.read`
 
 | Field | Type | Default | Min | Description |
