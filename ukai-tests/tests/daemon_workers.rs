@@ -1706,8 +1706,11 @@ fn a_thread_that_cannot_start_says_why() {
     host.pass(IDLE_LIMIT);
     host.wait_resting(&session);
     fs::remove_dir(home.place.project()).unwrap();
-    let missing = smol::block_on(host.threads.prompt(&session, PROMPT.to_owned())).unwrap_err();
-    assert!(matches!(missing, ThreadError::MissingFolder(path) if path == home.place.project()));
+    let refused = smol::block_on(host.threads.prompt(&session, PROMPT.to_owned())).unwrap_err();
+    let ThreadError::NotSent(missing) = refused else {
+        panic!("{refused}");
+    };
+    assert!(matches!(*missing, ThreadError::MissingFolder(path) if path == home.place.project()));
     assert!(matches!(
         host.info(&session).state,
         ThreadState::Failed { .. }
