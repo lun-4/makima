@@ -87,9 +87,16 @@ fn notifications_deserialize(value: &str, expected: NotificationMethod) {
 #[test_case("auto", Shell::Auto ; "auto")]
 #[test_case("cmd", Shell::Cmd ; "cmd")]
 #[test_case("powershell", Shell::Powershell ; "powershell")]
+#[test_case(r"C:\msys64\usr\bin\bash.exe", Shell::Path(r"C:\msys64\usr\bin\bash.exe".into()) ; "path")]
 fn shell_deserialize(value: &str, expected: Shell) {
-    let raw: RawConfig = toml::from_str(&format!("[agent]\nshell = \"{value}\"\n")).unwrap();
+    let raw: RawConfig = toml::from_str(&format!("[agent]\nshell = '{value}'\n")).unwrap();
     assert_eq!(raw.into_config().unwrap().agent.shell, expected);
+}
+
+#[test]
+fn shell_rejects_a_bare_program_name() {
+    let error = toml::from_str::<RawConfig>("[agent]\nshell = \"pwsh\"\n").unwrap_err();
+    assert!(error.to_string().contains(SHELL_ERR), "{error}");
 }
 
 #[test]

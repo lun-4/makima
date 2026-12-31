@@ -3731,7 +3731,9 @@ makima.env.shell()
 ```
 
 Which shell `makima.fn.jobstart` and the `bash` tool run on Windows:
-`"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere.
+`"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere. When
+`agent.shell` is a path, this is the one of them that reads the same
+commands.
 
 A plugin that builds command text should match this: quoting, syntax
 highlighting and command parsing all follow the shell that will run it.

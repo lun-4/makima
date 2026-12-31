@@ -98,7 +98,9 @@ fn no_project(lua: &Lua) -> mlua::Result<bool> {
 }
 
 /// Which shell `makima.fn.jobstart` and the `bash` tool run on Windows:
-/// `"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere.
+/// `"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere. When
+/// `agent.shell` is a path, this is the one of them that reads the same
+/// commands.
 ///
 /// A plugin that builds command text should match this: quoting, syntax
 /// highlighting and command parsing all follow the shell that will run it.
@@ -122,7 +124,7 @@ pub(crate) fn resolved_shell(lua: &Lua) -> ResolvedShell {
         .map(|shell| shell.clone())
         .unwrap_or_else(|| {
             lua.app_data_ref::<Shell>()
-                .map(|shell| *shell)
+                .map(|shell| shell.clone())
                 .unwrap_or_default()
                 .into()
         })
