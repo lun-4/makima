@@ -5,6 +5,11 @@ name: Web client
 
 on:
   workflow_call:
+    inputs:
+      # A release builds everything anew, as the caches know neither rustc nor Binaryen.
+      fresh:
+        type: boolean
+        default: false
 
 env:
   BINARYEN_VERSION: version_134.a
@@ -18,6 +23,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -26,11 +33,13 @@ jobs:
           tool: just
       # `just web-all` compares the checksums, and builds no part again that is what the sources give.
       - uses: actions/cache@v4
+        if: ${{ !inputs.fresh }}
         id: net
         with:
           path: ukai-web/dist/net.*
           key: ukai-web-net-${{ hashFiles('ukai-web/net/**', 'ukai-web/app/pack.mjs') }}
       - uses: actions/cache@v4
+        if: ${{ !inputs.fresh }}
         id: core
         with:
           path: |

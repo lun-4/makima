@@ -24,107 +24,150 @@ const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
-const CMD_SCRIPT_FLAG: &str = "/C";
-#[cfg(windows)]
 const GIT_INSTALL_ROOT: &str = "GIT_INSTALL_ROOT";
-/// Relative to `GIT_INSTALL_ROOT`. `bin/bash.exe` is the shim Git for Windows
-/// ships so a plain spawn gets the same MSYS environment as its own terminal.
 #[cfg(windows)]
+const PROGRAM_FILES: &str = "ProgramFiles";
+#[cfg(any(windows, test))]
+const GIT_EXE: &str = "git.exe";
+/// Relative to the Git installation. `bin/bash.exe` is the shim Git for
+/// Windows ships so a plain spawn gets the same MSYS environment as its own
+/// terminal.
+#[cfg(any(windows, test))]
 const GIT_BASH: &str = "bin/bash.exe";
+/// The Git installation as seen from the parent of the directory on `PATH`:
+/// the Git installer adds its own `cmd` or `bin`, Scoop adds its `shims`.
+#[cfg(any(windows, test))]
+const GIT_ROOTS: [&str; 2] = ["", "apps/git/current"];
 
 /// Builds the command that runs `script` under the configured shell. Unix
 /// always gets `bash -c`.
 pub fn command(shell: impl Into<ResolvedShell>, script: &str) -> Command {
-    let shell = shell.into();
-    let (program, flag) = program_and_flag(shell.shell, shell.git_bash.as_deref());
+    let ResolvedShell { syntax, program } = shell.into();
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    if flag == CMD_SCRIPT_FLAG {
-        command
-            .args(["/D", "/S", flag])
-            .raw_arg(format!(r#""{script}""#));
-        return command;
+    match syntax {
+        #[cfg(windows)]
+        Syntax::Cmd => {
+            command
+                .args(["/D", "/S", "/C"])
+                .raw_arg(format!(r#""{script}""#));
+        }
+        #[cfg(windows)]
+        Syntax::Powershell => {
+            command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        }
+        Syntax::Bash => {
+            command.args(["-c", script]);
+        }
     }
-    #[cfg(windows)]
-    if shell.shell == Shell::Powershell {
-        command.args(["-NoProfile", "-NonInteractive"]);
-    }
-    command.arg(flag).arg(script);
     command
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Syntax {
+    Bash,
+    #[cfg(windows)]
+    Cmd,
+    #[cfg(windows)]
+    Powershell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedShell {
-    shell: Shell,
-    git_bash: Option<PathBuf>,
+    syntax: Syntax,
+    program: PathBuf,
 }
 
 impl From<Shell> for ResolvedShell {
+    #[cfg(not(windows))]
+    fn from(_: Shell) -> Self {
+        Self::new(Syntax::Bash, "bash")
+    }
+
+    /// `auto` is Git Bash when there is one, and cmd.exe otherwise, so a
+    /// machine without Git for Windows keeps working instead of spawning a
+    /// bash that is not there.
+    #[cfg(windows)]
     fn from(shell: Shell) -> Self {
-        let git_bash = if shell == Shell::Auto {
-            git_bash()
-        } else {
-            None
-        };
-        Self {
-            shell: resolved(shell, git_bash.as_deref()),
-            git_bash,
+        match shell {
+            Shell::Auto => git_bash().map_or_else(
+                || Self::new(Syntax::Cmd, "cmd.exe"),
+                |bash| Self::new(Syntax::Bash, bash),
+            ),
+            Shell::Cmd => Self::new(Syntax::Cmd, "cmd.exe"),
+            Shell::Powershell => Self::new(Syntax::Powershell, "powershell.exe"),
+            Shell::Path(program) => Self::new(syntax_of(&program), program),
         }
     }
 }
 
 impl ResolvedShell {
+    fn new(syntax: Syntax, program: impl Into<PathBuf>) -> Self {
+        Self {
+            syntax,
+            program: program.into(),
+        }
+    }
+
     pub fn name(&self) -> &'static str {
-        name_of(self.shell)
+        match self.syntax {
+            Syntax::Bash => "bash",
+            #[cfg(windows)]
+            Syntax::Cmd => "cmd",
+            #[cfg(windows)]
+            Syntax::Powershell => "powershell",
+        }
     }
 }
 
-fn name_of(shell: Shell) -> &'static str {
-    match shell {
-        #[cfg(windows)]
-        Shell::Powershell => "powershell",
-        #[cfg(windows)]
-        Shell::Cmd => "cmd",
-        _ => "bash",
+#[cfg(windows)]
+fn syntax_of(program: &Path) -> Syntax {
+    let is = |name: &str| {
+        program
+            .file_stem()
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+    };
+    if is("cmd") {
+        Syntax::Cmd
+    } else if is("powershell") || is("pwsh") {
+        Syntax::Powershell
+    } else {
+        Syntax::Bash
     }
 }
 
-/// `auto` is Git Bash when `GIT_INSTALL_ROOT` points at one, and cmd.exe
-/// otherwise, so a machine without Git for Windows keeps working instead of
-/// spawning a bash that is not there.
-fn resolved(shell: Shell, git_bash: Option<&Path>) -> Shell {
-    match (shell, git_bash) {
-        #[cfg(windows)]
-        (Shell::Auto, None) => Shell::Cmd,
-        (shell, _) => shell,
-    }
-}
-
-fn program_and_flag(shell: Shell, git_bash: Option<&Path>) -> (PathBuf, &'static str) {
-    match resolved(shell, git_bash) {
-        #[cfg(windows)]
-        Shell::Powershell => ("powershell.exe".into(), "-Command"),
-        #[cfg(windows)]
-        Shell::Cmd => ("cmd.exe".into(), CMD_SCRIPT_FLAG),
-        _ => (
-            git_bash.map_or_else(|| PathBuf::from("bash"), Path::to_path_buf),
-            "-c",
-        ),
-    }
-}
-
-/// Git for Windows exports `GIT_INSTALL_ROOT` to its children; a session
-/// started from Explorer does not inherit it.
+#[cfg(windows)]
 fn git_bash() -> Option<PathBuf> {
-    #[cfg(not(windows))]
-    {
-        None
-    }
-    #[cfg(windows)]
-    {
-        let path = PathBuf::from(env::var_os(GIT_INSTALL_ROOT)?).join(GIT_BASH);
-        path.is_file().then_some(path)
-    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    find_git_bash(
+        env::var_os(GIT_INSTALL_ROOT).map(PathBuf::from),
+        env::split_paths(&path),
+        env::var_os(PROGRAM_FILES).map(PathBuf::from),
+        Path::is_file,
+    )
+}
+
+/// Git for Windows exports `GIT_INSTALL_ROOT` only to its children, so a
+/// session started from Explorer has to look for the installation. A
+/// `bash.exe` on `PATH` is no answer: often it is the launcher of WSL, which
+/// runs the command inside Linux.
+#[cfg(any(windows, test))]
+fn find_git_bash(
+    install_root: Option<PathBuf>,
+    path: impl Iterator<Item = PathBuf>,
+    program_files: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let bash_in = |root: PathBuf| Some(root.join(GIT_BASH)).filter(|bash| is_file(bash));
+    install_root
+        .and_then(bash_in)
+        .or_else(|| {
+            path.filter(|dir| is_file(&dir.join(GIT_EXE)))
+                .find_map(|dir| {
+                    let parent = dir.parent()?;
+                    GIT_ROOTS.iter().find_map(|root| bash_in(parent.join(root)))
+                })
+        })
+        .or_else(|| bash_in(program_files?.join("Git")))
 }
 
 #[derive(Debug, Error)]
@@ -192,7 +235,7 @@ async fn run_command(
     config: &AgentConfig,
     cwd: &Path,
 ) -> Result<String, String> {
-    let mut std_cmd = self::command(config.shell, command);
+    let mut std_cmd = self::command(config.shell.clone(), command);
     std_cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
 
     #[cfg(unix)]
@@ -319,58 +362,67 @@ mod tests {
     #[cfg(windows)]
     use std::{fs, io};
 
-    #[cfg(windows)]
     use test_case::test_case;
 
     #[cfg(windows)]
-    use super::{Path, PathBuf, name_of, program_and_flag, resolved};
-    use super::{Shell, command};
+    use super::ResolvedShell;
+    use super::{Path, PathBuf, Shell, command, find_git_bash};
 
-    #[cfg(windows)]
-    const FAKE_GIT: &str = "/Program Files/Git/bin/bash.exe";
+    const INSTALL_ROOT: &str = "/env/Git";
+    const PROGRAM_FILES_DIR: &str = "/Program Files";
+    const ENV_BASH: &str = "/env/Git/bin/bash.exe";
+    const PROGRAM_FILES_BASH: &str = "/Program Files/Git/bin/bash.exe";
     #[cfg(windows)]
     const BATCH_SOURCE: &[u8] = b"@type \"%~1\"\r\n";
     #[cfg(windows)]
     const INPUT_CONTENT: &[u8] = b"hello from cmd\r\n";
 
+    #[test_case(&[ENV_BASH, "/git/cmd/git.exe", "/git/bin/bash.exe"], Some(ENV_BASH) ; "install_root_comes_first")]
+    #[test_case(&["/git/cmd/git.exe", "/git/bin/bash.exe", PROGRAM_FILES_BASH], Some("/git/bin/bash.exe") ; "installer_cmd_dir_before_program_files")]
+    #[test_case(&["/git/bin/git.exe", "/git/bin/bash.exe"], Some("/git/bin/bash.exe") ; "installer_bin_dir")]
+    #[test_case(&["/scoop/shims/git.exe", "/scoop/apps/git/current/bin/bash.exe"], Some("/scoop/apps/git/current/bin/bash.exe") ; "scoop_shims")]
+    #[test_case(&["/scoop/shims/git.exe", "/git/cmd/git.exe", "/git/bin/bash.exe"], Some("/git/bin/bash.exe") ; "a_git_without_bash_does_not_end_the_search")]
+    #[test_case(&[PROGRAM_FILES_BASH], Some(PROGRAM_FILES_BASH) ; "program_files_without_git_on_path")]
+    #[test_case(&["/system32/bash.exe"], None ; "wsl_launcher_on_path_is_not_used")]
+    fn git_bash_search(files: &[&str], expected: Option<&str>) {
+        let path = ["/system32", "/scoop/shims", "/git/bin", "/git/cmd"];
+        let found = find_git_bash(
+            Some(INSTALL_ROOT.into()),
+            path.iter().map(PathBuf::from),
+            Some(PROGRAM_FILES_DIR.into()),
+            |file| files.iter().any(|known| Path::new(known) == file),
+        );
+        assert_eq!(found.as_deref(), expected.map(Path::new));
+    }
+
     #[cfg(not(windows))]
-    #[test]
-    fn unix_always_uses_bash_dash_c() {
-        let command = command(Shell::Cmd, "echo hi");
+    #[test_case(Shell::Cmd ; "cmd")]
+    #[test_case(Shell::Path("/opt/pwsh".into()) ; "path")]
+    fn unix_always_uses_bash_dash_c(shell: Shell) {
+        let command = command(shell, "echo hi");
         assert_eq!(command.get_program(), "bash");
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["-c", "echo hi"]);
     }
 
     #[cfg(windows)]
-    #[test]
-    fn each_shell_has_its_program_and_flag() {
-        let git = Path::new(FAKE_GIT);
-        assert_eq!(
-            program_and_flag(Shell::Cmd, Some(git)),
-            ("cmd.exe".into(), "/C")
-        );
-        assert_eq!(
-            program_and_flag(Shell::Powershell, Some(git)),
-            ("powershell.exe".into(), "-Command")
-        );
-        assert_eq!(
-            program_and_flag(Shell::Auto, Some(git)),
-            (PathBuf::from(git), "-c")
-        );
-        assert_eq!(name_of(Shell::Cmd), "cmd");
-        assert_eq!(name_of(Shell::Powershell), "powershell");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn powershell_disables_profile_and_interactive_prompts() {
-        let script = "Write-Output 42";
-        let command = command(Shell::Powershell, script);
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["-NoProfile", "-NonInteractive", "-Command", script]
-        );
+    #[test_case(Shell::Cmd, "cmd.exe", "cmd" ; "cmd")]
+    #[test_case(Shell::Powershell, "powershell.exe", "powershell" ; "powershell")]
+    #[test_case(Shell::Path(r"D:\tools\CMD.EXE".into()), r"D:\tools\CMD.EXE", "cmd" ; "cmd_path")]
+    #[test_case(Shell::Path(r"D:\ps\7\pwsh.exe".into()), r"D:\ps\7\pwsh.exe", "powershell" ; "pwsh_path")]
+    #[test_case(Shell::Path(r"D:\msys\zsh.exe".into()), r"D:\msys\zsh.exe", "bash" ; "any_other_path")]
+    fn each_shell_has_its_program_and_arguments(shell: Shell, program: &str, name: &str) {
+        let script = "echo 42";
+        let resolved = ResolvedShell::from(shell);
+        assert_eq!(resolved.name(), name);
+        let command = command(resolved, script);
+        assert_eq!(command.get_program(), program);
+        let expected: &[&str] = match name {
+            "cmd" => &["/D", "/S", "/C", r#""echo 42""#],
+            "powershell" => &["-NoProfile", "-NonInteractive", "-Command", script],
+            _ => &["-c", script],
+        };
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
     }
 
     #[cfg(windows)]
@@ -397,15 +449,5 @@ mod tests {
         );
         assert_eq!(fs::read(dir.path().join(output_file))?, INPUT_CONTENT);
         Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn auto_falls_back_to_cmd_without_git_bash() {
-        assert_eq!(
-            program_and_flag(Shell::Auto, None),
-            ("cmd.exe".into(), "/C")
-        );
-        assert_eq!(name_of(resolved(Shell::Auto, None)), "cmd");
     }
 }

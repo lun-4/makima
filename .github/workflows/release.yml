@@ -1,12 +1,17 @@
 # To release:
 #   git tag vX.Y.Z
 #   git push origin vX.Y.Z
+# To rehearse a release, start it by hand on the commit to be released: it builds and tests all of it,
+# keeps the archives as artifacts of the run and publishes nothing. Only users with write access can start
+# one, and the self-hosted Mac has to allow workflow_dispatch (allowed_events of macos-ci-supervisor).
+# The jobs that build and test read the repository only; the jobs that write the release run on a tag push.
 name: Release
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,18 +20,25 @@ env:
   BINARY_NAME: makima
   # The same program: as `ukai` it is `makima ukai`.
   SECOND_NAME: ukai
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
+  RELEASE_NAME: ${{ github.event_name == 'push' && github.ref_name || format('rehearsal-{0}', github.sha) }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   create-release:
     name: Create Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Create draft release
         run: |
@@ -36,10 +48,12 @@ jobs:
   web:
     name: Web client
     uses: ./.github/workflows/web.yml
+    with:
+      fresh: true
 
   build-linux:
     name: Build (${{ matrix.target }})
-    needs: [create-release, web]
+    needs: web
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -52,6 +66,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -77,21 +93,24 @@ jobs:
 
       - name: Package
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
           ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
           tar czf "${archive}" "${BINARY_NAME}" "${SECOND_NAME}"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
-      - name: Upload artifact
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
 
   build-other:
     name: Build (${{ matrix.target }})
-    needs: [create-release, web]
-    # Tag pushes only; the macOS targets build on the self-hosted ci-luna Mac
-    # (x86_64 is cross-compiled from arm64).
+    needs: web
+    # The macOS targets build on the self-hosted ci-luna Mac (x86_64 is cross-compiled from arm64).
     if: github.repository == 'lun-4/makima'
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -109,6 +128,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -117,9 +138,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup target add ${{ matrix.target }}
 
+      # A rehearsal would save an LTO build under a key that no release uses.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}-${{ github.ref_name }}
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Build
         run: cargo build --profile release-lto --target ${{ matrix.target }}
@@ -127,7 +150,7 @@ jobs:
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.tar.gz"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}" "${BINARY_NAME}"
           ln -sf "${BINARY_NAME}" "${SECOND_NAME}"
@@ -138,16 +161,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_NAME"
           archive="${BINARY_NAME}-${tag}-${{ matrix.target }}.zip"
           cp "target/${{ matrix.target }}/release-lto/${BINARY_NAME}.exe" "${BINARY_NAME}.exe"
           cp "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
           7z a "${archive}" "${BINARY_NAME}.exe" "${SECOND_NAME}.exe"
           echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
-      - name: Upload artifact
-        shell: bash
-        run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
 
   test-macos:
     name: Test (macOS)
@@ -160,6 +186,8 @@ jobs:
       UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ukai-web
@@ -174,20 +202,52 @@ jobs:
           node-version: 24
       # ripgrep and the Rust toolchain are preinstalled on the runner.
       - run: rg --version && rustc --version && node --version
-      # What `just test` does with a page that is there. macOS allows 256 open files, which some tests need more
-      # than, and its folder for temporary files lies behind a link.
+      # What `just test` does with a page that is there, but for the tests of the web client in a browser,
+      # which need a Chrome. macOS allows 256 open files, which some tests need more than, and its folder
+      # for temporary files lies behind a link. 64 tests at once starve each other until their hang guards fire.
       - run: |
           ulimit -n 65536
           TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
           export TMPDIR
-          cargo nextest run --workspace
+          cargo nextest run --workspace -E 'not (package(ukai-tests) & test(/::web::/))'
+        env:
+          NEXTEST_TEST_THREADS: 16
+
+  upload:
+    name: Upload archives
+    needs: [create-release, build-linux, build-other]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: archives
+      - run: .github/scripts/retry.sh gh release upload "$GITHUB_REF_NAME" archives/* --clobber
 
   publish:
     name: Publish Release
-    needs: [build-linux, build-other, test-macos]
+    needs: [upload, test-macos]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         run: .github/scripts/retry.sh gh release download "$GITHUB_REF_NAME" --dir artifacts

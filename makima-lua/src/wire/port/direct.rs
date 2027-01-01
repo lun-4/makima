@@ -19,7 +19,7 @@ use crate::wire::UNKNOWN_SESSION;
 use crate::wire::call::{ClickedChats, HostBridge, HostRequest, answer_request};
 use crate::wire::files::FileWalks;
 use crate::wire::host::{OpenSaves, answer_host, value};
-use crate::wire::session::SessionClient;
+use crate::wire::session::{Following, Replayed, SessionClient};
 use crate::wire::splash::SplashFeed;
 use crate::wire::surface::mode_list;
 
@@ -128,12 +128,15 @@ impl Route for DirectRoute {
         Arc::new(mode_list(&self.host))
     }
 
-    fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>> {
+    fn follow(&self, session_id: String) -> BoxFuture<'_, Result<Following, String>> {
         self.bridge.lock_unpoisoned().meet_sessions();
         let source = self.sessions.source(&session_id);
         let host = LuaPort::direct_on(self.host.clone(), self.sessions.clone());
         Box::pin(async move {
-            SessionClient::direct_on(session_id, source.ok_or(UNKNOWN_SESSION)?, host).await
+            let source = source.ok_or(UNKNOWN_SESSION)?;
+            let client = SessionClient::direct_on(session_id, source, host).await?;
+            let replayed = Replayed::already();
+            Ok(Following { client, replayed })
         })
     }
 
