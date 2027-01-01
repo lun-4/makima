@@ -895,15 +895,54 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
             .unwrap();
 
         runtime.activate_deferred();
-        let notice = continuation_notice(0, 1);
-        assert_eq!(
-            runtime.app.notices().last(),
-            notice.map(Notice::warn).as_ref()
-        );
+        let notice = Notice::warn(continuation_notice(0, 1).unwrap());
+        // The first frame does not wait for the count.
+        assert!(!runtime.app.notices().contains(&notice));
+        let _ = runtime.handles.events.sync().recv();
+        runtime.app.hear_lines();
+        assert_eq!(runtime.app.notices().last(), Some(&notice));
         let (manager, root) = runtime.handles.manager_and_root();
         smol::block_on(manager.wait_settled());
         let actor = manager.reference(root).actor().unwrap();
         assert!(actor.latest_ticket().is_none());
+    });
+}
+
+/// The worker would draw each saved call twice.
+#[test]
+fn a_reopened_session_asks_for_the_body_of_each_call_once() {
+    const CALL: &str = "call";
+    with_event_loop(|event_loop| {
+        let ctx = event_loop.ctx.clone();
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &ctx.workspace_cwd);
+        stored.bind_root_id(AgentId::generate()).unwrap();
+        stored.push_message(Message::user(STARTUP_PROMPT.into()));
+        stored.push_message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(CALL, CALL, json!({}))],
+            ..Default::default()
+        });
+        stored.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: CALL.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        });
+        stored.save(&ctx.storage).unwrap();
+        let mut runtime = ctx
+            .spawn_runtime(AppSession::load(stored.id, &ctx.storage).unwrap(), None)
+            .unwrap();
+        let _ = runtime.handles.events.sync().recv();
+        runtime.app.hear_lines();
+
+        runtime.activate_deferred();
+        let _ = runtime.handles.events.sync().recv();
+        runtime.app.hear_lines();
+
+        assert_eq!(runtime.app.chats[0].asked_bodies(), [CALL]);
     });
 }
 

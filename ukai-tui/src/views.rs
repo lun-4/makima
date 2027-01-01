@@ -357,13 +357,9 @@ fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
                 &node.id
             };
             let id_width = if width < WIDE { SHORT_ID as u16 } else { 64 };
-            let name = match &node.problem {
-                Some(problem) => format!("{} · {problem}", node.name),
-                None => node.name.clone(),
-            };
             row(
                 vec![
-                    Cell::rest(name, t.item),
+                    Cell::rest(node.name.clone(), t.item),
                     Cell::fixed(state, style, 14),
                     Cell::fixed(id, t.tool_dim, id_width),
                 ],

@@ -34,7 +34,7 @@ use super::world::World;
 /// Until the daemon told what this machine is called.
 pub(super) const NAMELESS: &str = "ukai";
 /// Of the state directory of ukai.
-pub const SLOTS_DIR: &str = "tui";
+const SLOTS_DIR: &str = "tui";
 /// Beside the slots, all of which are read.
 const SLOTS_LOCK: &str = "tui.lock";
 /// A save takes no longer than the disk.

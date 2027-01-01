@@ -745,6 +745,10 @@ fn plan(scenario: &'static str) -> Talk {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has homes below /private/tmp, and the row of a plan with a long name is then longer than the lists, which were written with homes in /tmp"
+)]
 fn a_plan() {
     let mut talk = plan("plan");
     for _ in 0..2 {
@@ -755,6 +759,10 @@ fn a_plan() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has homes below /private/tmp, and the row of a plan with a long name is then longer than the lists, which were written with homes in /tmp"
+)]
 fn a_plan_in_a_new_session() {
     let mut talk = plan("plan-anew");
     talk.tui.type_keys(DOWN);

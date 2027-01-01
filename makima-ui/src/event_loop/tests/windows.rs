@@ -21,7 +21,7 @@ use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
 use crate::model_facts::ModelFacts;
 
-const PLUGINS: [&str; 5] = ["btw", "history", "sessions", "thinking", "usage"];
+const PLUGINS: [&str; 6] = ["btw", "context", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -302,8 +302,9 @@ fn dialogs_fit_their_content() {
     const QUESTION: &str = "why";
     const LEAST_HEIGHT: u16 = 20;
     type Open = fn(&mut EventLoop<'_>);
-    let dialogs: [(&str, Open, Option<u16>); 4] = [
+    let dialogs: [(&str, Open, Option<u16>); 5] = [
         ("Usage", |event_loop| slash(event_loop, "/usage"), None),
+        ("Context", |event_loop| slash(event_loop, "/context"), None),
         (
             QUESTION,
             |event_loop| {

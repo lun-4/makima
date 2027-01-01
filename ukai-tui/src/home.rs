@@ -1871,6 +1871,15 @@ impl Home {
         if let Some(warning) = &world.warning {
             notes.push(Line::styled(format!("! {warning}"), t.todo_in_progress));
         }
+        if self.tab == Tab::Machines {
+            let problems = world
+                .machines
+                .iter()
+                .filter_map(|node| node.problem.as_ref());
+            notes.extend(
+                problems.map(|problem| Line::styled(format!("! {problem}"), t.todo_in_progress)),
+            );
+        }
         if self.tab == Tab::Plugins
             && let Some(problem) = &self.plugins_problem
         {

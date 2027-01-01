@@ -287,6 +287,13 @@ pre {
   max-width: 11rem;
 }
 
+.row-main .about {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  color: var(--wait);
+  white-space: normal;
+}
+
 li.works .state {
   color: var(--accent);
 }

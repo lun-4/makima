@@ -106,7 +106,7 @@ export type Place =
 
 export type Machine = { id: string; name: string; is_online: boolean; is_client: boolean; answers: boolean; is_this_device: boolean; problem: string | null };
 
-export type Revocation = { machine: string; name: string; fates: Array<Fate>; goes_on: string; is_asking: boolean };
+export type Revocation = { machine: string; name: string; fates: Array<Fate>; goes_on: string; after_keeping: string | null; is_asking: boolean };
 
 export type Fate = { key: string; label: string; is_kept: boolean };
 

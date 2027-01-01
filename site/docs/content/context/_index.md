@@ -79,11 +79,27 @@ Rule of thumb: when `AGENTS.md` grows past a screen, the new material probably w
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Makima reserves a slice of the window (`agent.compaction_buffer`, default 20%). When a response shows the context has grown into that slice, Makima compacts: it swaps the older turns for a short checkpoint and the work goes on from there. `/compact` does it early, `/usage` shows where the tokens went.
+Long sessions eventually approach the model's context limit. Makima reserves a slice of the window (`agent.compaction_buffer`, default 20%). When a response shows the context has grown into that slice, Makima compacts: it swaps the older turns for a short checkpoint and the work goes on from there. `/compact` does it early, `/usage` shows what the session has used, and [`/context`](#what-fills-it) what is in the window now.
 
 Compaction replaces older turns in the model's context only. The original messages stay in [session storage](/docs/agent-work/#session-storage).
 
 In the TUI, every compaction gets a row in the agent's chat: `Compacting context (summary)…` with a spinner, and the status bar spins too, so Esc cancels it like a turn. When it ends, the row reads `Context compacted (summary, 120.0k → 8.0k tokens)` with the new checkpoint below it (click to expand a long one), or `Compaction cancelled`, or `Compaction failed: <why>`. The messages above stay on screen. A resumed session (`-c`) shows the conversation from the last checkpoint on.
+
+### What fills it
+
+`/context` opens a window with the parts of the context of the agent on screen: what every request begins with, your messages, replies, thinking, and the results of each tool. The largest single results come below, since one big `read` is often what to blame.
+
+```
+  ~61k of 200k tokens, 31%
+
+  ████████████░░░░░░░░░░░░░░░░░░░░░░░░░░
+
+  ■ Results of read                          ~34k   56%
+  ■ System prompt, tools, estimate error     ~14k   23%
+  ■ Results of bash                         ~8.0k   13%
+```
+
+The total is the size the status bar shows. It is the count of the provider for the last request where there is one, with an estimate of what came after it, and an estimate alone after `/compact`. The parts are estimates from their length, and what is left over is the first part of every request (the system prompt, your instruction files and the tools) together with the error of the estimates. When that one is large, look at your instruction files and MCP servers. When it is the results, `/compact` helps.
 
 ### Who decides what
 
