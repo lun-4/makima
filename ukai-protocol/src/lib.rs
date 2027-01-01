@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -20,6 +21,8 @@ pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
+/// How many bytes of the SHA-256 of its token name a login.
+pub const LOGIN_BYTES: usize = 8;
 /// The primary is offline, but another copy may serve as the source. For a thread, the error's data
 /// is the list of [`CopyInfo`]s to choose from.
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
@@ -281,6 +284,19 @@ pub struct BrowserLogin {
     pub since_ms: Option<u64>,
     /// It is connected now.
     pub online: bool,
+}
+
+/// The id of the login that {token} is, as [`BrowserLogin::id`] has it.
+#[must_use]
+pub fn login_of(token: &str) -> String {
+    login_named(&Sha256::digest(token.as_bytes()))
+}
+
+/// The id of a login, by the SHA-256 of its token.
+#[must_use]
+pub fn login_named(token_hash: &[u8]) -> String {
+    let named = token_hash.iter().take(LOGIN_BYTES);
+    named.map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a machine or a phone needs to become one of the user's devices.

@@ -10,7 +10,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use ukai_protocol::{EVENT, REFUSED_CODE};
+use ukai_protocol::{EVENT, REFUSED_CODE, login_of};
 
 use makima_client::{Call, Failure, Raw, Time};
 
@@ -93,6 +93,8 @@ impl List {
 struct LoggingOut {
     connection: Connection<Asked>,
     by: Time,
+    /// Its id, as the daemon lists it.
+    login: String,
 }
 
 pub(crate) struct Daemon {
@@ -171,26 +173,41 @@ impl Daemon {
     /// For a browser that the daemon served and that forgets its token now. Its connection stays
     /// until the daemon answers, and then the daemon hangs up.
     pub(crate) fn log_out(&mut self, turn: &mut Turn<'_>) {
-        if !turn.known.is_served || turn.known.stored.token.is_none() {
+        let Some(token) = turn
+            .known
+            .stored
+            .token
+            .as_deref()
+            .filter(|_| turn.known.is_served)
+        else {
             return;
-        }
+        };
+        let login = login_of(token);
         let welcomed = self.connection.take_if(|it| it.is_welcomed());
         let Some(mut connection) = welcomed else {
-            return still_let_in(turn, NOT_REACHED);
+            return still_let_in(turn, NOT_REACHED, &login);
         };
         let call = Call::new(END_LOGIN, &EndLoginOf { login: None });
         connection.ask(turn, &call, Asked::LogOut);
         let by = turn.now.after(LOG_OUT_LIMIT);
-        self.logging_out = Some(LoggingOut { connection, by });
+        self.logging_out = Some(LoggingOut {
+            connection,
+            by,
+            login,
+        });
     }
 
     /// The login of a browser that forgot its token ended, or not.
     fn logged_out(&mut self, turn: &mut Turn<'_>, answer: Result<(), String>) {
-        if let Some(LoggingOut { connection, .. }) = self.logging_out.take() {
-            turn.out.close(connection.stream);
-        }
+        let Some(LoggingOut {
+            connection, login, ..
+        }) = self.logging_out.take()
+        else {
+            return;
+        };
+        turn.out.close(connection.stream);
         if let Err(why) = answer {
-            still_let_in(turn, &why);
+            still_let_in(turn, &why, &login);
         }
     }
 
@@ -431,11 +448,11 @@ impl Daemon {
     }
 }
 
-/// A notice that the login of this browser still counts on the daemon, and {why}.
-fn still_let_in(turn: &mut Turn<'_>, why: &str) {
+/// A notice that {login} of this browser still counts on the daemon, and {why}.
+fn still_let_in(turn: &mut Turn<'_>, why: &str, login: &str) {
     let text = format!(
-        "{why}, so it still lets this browser in. End the login there with makima ukai web \
-         --logins and --log-out, or the logins of all browsers with makima ukai web --log-out."
+        "{why}, so it still lets this browser in. End its login there with makima ukai web \
+         --log-out {login}, or the logins of all browsers with makima ukai web --log-out."
     );
     turn.out.notice(text, true);
 }
@@ -498,10 +515,11 @@ impl Part for Daemon {
     }
 
     fn closed(&mut self, turn: &mut Turn<'_>, stream: StreamId, reason: Option<&str>) -> bool {
-        let logging_out = self.logging_out.as_ref();
-        if logging_out.is_some_and(|it| it.connection.stream == stream) {
-            self.logging_out = None;
-            still_let_in(turn, NOT_CONFIRMED);
+        if let Some(logging_out) = self
+            .logging_out
+            .take_if(|it| it.connection.stream == stream)
+        {
+            still_let_in(turn, NOT_CONFIRMED, &logging_out.login);
             return true;
         }
         let is_mine = self.is_mine(stream);

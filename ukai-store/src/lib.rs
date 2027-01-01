@@ -13,6 +13,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use ukai_protocol::{LOGIN_BYTES, login_named};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
 const MIGRATIONS: &[Migration] = &[
@@ -31,8 +32,6 @@ const GUARDED: &str = "guarded";
 /// The last daemon stopped its workers itself.
 const ENDED_IN_ORDER: &str = "ended in order";
 const NODE_KEY_BYTES: usize = 32;
-/// How many bytes of the hash of a token name its login.
-const LOGIN_BYTES: usize = 8;
 
 const INITIAL_SCHEMA: &str = "
 CREATE TABLE secrets (
@@ -308,7 +307,7 @@ impl UkaiStore {
         )?;
         let rows = statement.query_map([node], |row| {
             Ok(Login {
-                id: id_of(&row.get::<_, Vec<u8>>(0)?),
+                id: login_named(&row.get::<_, Vec<u8>>(0)?),
                 since_ms: row.get(1)?,
             })
         })?;
@@ -588,18 +587,7 @@ fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// The id of the login that {token} is.
-#[must_use]
-pub fn login_of(token: &str) -> String {
-    id_of(&token_hash(token))
-}
-
-fn id_of(hash: &[u8]) -> String {
-    let named = hash.iter().take(LOGIN_BYTES);
-    named.map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// `None` for anything but what [`id_of`] writes, so that one login has one name.
+/// `None` for anything but what [`login_named`] writes, so that one login has one name.
 fn bytes_of(login: &str) -> Option<Vec<u8>> {
     let is_hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
     if login.len() != 2 * LOGIN_BYTES || !login.as_bytes().iter().all(is_hex) {
@@ -616,6 +604,7 @@ mod tests {
 
     use makima_storage::store::sqlite::migrate;
     use tempfile::TempDir;
+    use ukai_protocol::login_of;
 
     use super::*;
 
