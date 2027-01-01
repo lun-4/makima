@@ -3,9 +3,11 @@ local case, eq, has = th.case, th.eq, th.has
 
 local CWD = "/work"
 local AGENT, SESSION = "a1", "s1"
+local TURN, LATER_TURN = "t1", "t2"
 local FAILED = "error[E0308]"
+local CANCELLED = "cancelled"
 
-local options, handlers, jobs, stopped, joined, notified, sleeps, busy
+local options, handlers, jobs, stopped, joined, notified, sleeps, waits, timers, busy, turn, timed_out
 
 makima.api.register_options = function()
   return options
@@ -24,9 +26,27 @@ makima.async.sleep = function(ms)
   end
   return ms
 end
+-- What the {nth} wait does runs in handlers["wait" .. nth]. A wait that nothing resumes ends by its timer.
+makima.async.await = function(_, fn)
+  waits = waits + 1
+  local resumed = false
+  fn(function()
+    resumed = true
+  end)
+  local during = handlers["wait" .. waits]
+  if during then
+    during()
+  end
+  if not resumed then
+    timed_out = true
+    timers[#timers].fire()
+  end
+  eq(resumed, true)
+end
 makima.defer_fn = function(callback)
   local timer = { fire = callback }
   function timer:stop() end
+  timers[#timers + 1] = timer
   return timer
 end
 makima.fn.jobstart = function(command, opts)
@@ -42,6 +62,9 @@ makima.session.notify = function(text, opts)
 end
 
 local agent = {
+  status = function()
+    return { active_turn = turn }
+  end,
   send = function(_, _, text, opts)
     eq(opts.when, "join")
     eq(opts.existing_only, true)
@@ -55,7 +78,8 @@ local agent = {
 
 local function setup(extensions)
   options = { command = "cargo check -q", extensions = extensions or "", timeout_secs = 300 }
-  handlers, jobs, stopped, joined, notified, sleeps, busy = {}, {}, {}, {}, {}, 0, true
+  handlers, jobs, stopped, joined, notified, timers = {}, {}, {}, {}, {}, {}
+  sleeps, waits, busy, turn, timed_out = 0, 0, true, TURN, false
   load_plugin()
 end
 
@@ -67,9 +91,13 @@ local function done(path, overrides)
   handlers.ToolDone({ data = data, agent = agent }, {})
 end
 
--- Ends job {id} with {code} at the {nth} sleep of the callback.
+local function turn_end(turn_id, status)
+  handlers.TurnEnd({ data = { agent_id = AGENT, turn_id = turn_id, status = status } })
+end
+
+-- Ends job {id} with {code} during the {nth} wait for a check.
 local function exit_at(nth, id, code, line)
-  handlers["sleep" .. nth] = function()
+  handlers["wait" .. nth] = function()
     if line then
       jobs[id].opts.on_stderr(id, line)
     end
@@ -79,7 +107,7 @@ end
 
 case("a_check_that_passes_says_nothing", function()
   setup()
-  exit_at(2, 1, 0, "warning: unused")
+  exit_at(1, 1, 0, "warning: unused")
   done()
   eq(jobs[1].opts.cwd, CWD)
   eq(#joined + #notified, 0)
@@ -87,7 +115,7 @@ end)
 
 case("a_failure_joins_the_running_turn", function()
   setup()
-  exit_at(2, 1, 101, FAILED)
+  exit_at(1, 1, 101, FAILED)
   done()
   eq(#joined, 1)
   eq(#notified, 0)
@@ -99,7 +127,7 @@ end)
 case("a_failure_after_the_turn_wakes_the_session", function()
   setup()
   busy = false
-  exit_at(2, 1, 1, FAILED)
+  exit_at(1, 1, 1, FAILED)
   done()
   eq(#notified, 1)
   eq(notified[1].opts.session, SESSION)
@@ -117,7 +145,7 @@ end)
 case("edits_that_arrive_together_share_one_check", function()
   setup()
   handlers.sleep1 = function()
-    exit_at(3, 1, 1, FAILED)
+    exit_at(1, 1, 1, FAILED)
     done("/work/src/lib.rs")
   end
   done()
@@ -127,8 +155,8 @@ end)
 
 case("a_newer_edit_starts_the_check_over", function()
   setup()
-  handlers.sleep2 = function()
-    exit_at(4, 2, 0)
+  handlers.wait1 = function()
+    exit_at(2, 2, 0)
     done("/work/src/lib.rs")
     jobs[1].opts.on_exit(1, 137)
   end
@@ -140,15 +168,35 @@ end)
 
 case("a_cancelled_turn_stops_its_check", function()
   setup()
-  handlers.sleep2 = function()
-    handlers.TurnEnd({ data = { agent_id = "other", status = "cancelled" } })
+  handlers.wait1 = function()
+    turn_end(TURN, "completed")
+    turn_end("t0", CANCELLED)
     eq(#stopped, 0)
-    handlers.TurnEnd({ data = { agent_id = AGENT, status = "cancelled" } })
+    turn_end(TURN, CANCELLED)
     jobs[1].opts.on_exit(1, 137)
   end
   done()
   eq(stopped[1], 1)
   eq(#joined + #notified, 0)
+end)
+
+case("cancelling_the_next_turn_leaves_the_check_of_the_one_before", function()
+  setup()
+  done()
+  turn_end(TURN, "completed")
+  turn = LATER_TURN
+  turn_end(LATER_TURN, CANCELLED)
+  eq(#stopped, 0)
+  jobs[1].opts.on_exit(1, 1)
+  eq(#notified, 1)
+end)
+
+case("the_exit_resumes_the_wait_at_once", function()
+  setup()
+  exit_at(1, 1, 1, FAILED)
+  done()
+  eq(timed_out, false)
+  eq(#joined, 1)
 end)
 
 case("only_files_that_the_check_is_about_start_it", function()
@@ -163,14 +211,29 @@ case("only_files_that_the_check_is_about_start_it", function()
   done(nil, { tool = "read" })
   eq(#jobs, 0)
   handlers.sleep1, sleeps = nil, 0
-  exit_at(2, 1, 0)
+  exit_at(1, 1, 0)
   done("src/main.rs")
+  eq(#jobs, 1)
+end)
+
+case("relative_paths_count_from_the_working_directory", function()
+  setup("rs")
+  handlers.sleep1 = function()
+    error("no check")
+  end
+  done("../sibling/lib.rs")
+  done("src/../../sibling/lib.rs")
+  done("/work/src/../../sibling/lib.rs")
+  eq(#jobs, 0)
+  handlers.sleep1, sleeps = nil, 0
+  exit_at(1, 1, 0)
+  done("src/../lib.rs")
   eq(#jobs, 1)
 end)
 
 case("a_long_output_is_cut", function()
   setup()
-  handlers.sleep2 = function()
+  handlers.wait1 = function()
     for i = 1, 100 do
       jobs[1].opts.on_stdout(1, "line " .. i)
     end

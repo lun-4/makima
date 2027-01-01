@@ -10,13 +10,13 @@
 local FILE_TOOLS = { write = true, edit = true, multiedit = true, edit_lines = true, insert_lines = true }
 -- Edits of one step arrive together, and need one check.
 local SETTLE_MS = 500
-local POLL_MS = 100
 -- A callback may run for a minute. After that nobody holds a ctx to join the turn with.
 local MAX_WAIT_MS = 50000
 local MAX_LINES = 60
 local MAX_BYTES = 6000
 local MAX_LINE_BYTES = 1000
 local CANCELLED = "cancelled"
+local CHECK_DONE = "CheckDone"
 
 local options = makima.api.register_options({
   command = {
@@ -46,8 +46,19 @@ end
 -- The latest check of each working directory, by path.
 local checks = {}
 
+-- Resumes the callback that waits for the check, if one still does.
+local function wake(check)
+  local resume = check.resume
+  check.resume = nil
+  if resume then
+    resume()
+  end
+  return resume ~= nil
+end
+
 local function stop(check)
   check.stale = true
+  wake(check)
   if check.timer then
     check.timer:stop()
   end
@@ -100,12 +111,16 @@ local function start(check)
       check.job = nil
       check.done = true
       check.timer:stop()
-      if not check.stale and code ~= 0 then
-        check.failure = report(check, code)
-        if not check.awaited then
-          notify(check)
-        end
+      if check.stale then
+        return
       end
+      if code ~= 0 then
+        check.failure = report(check, code)
+      end
+      if not wake(check) and check.failure then
+        notify(check)
+      end
+      makima.api.exec_autocmds(CHECK_DONE, { data = { session_id = check.session, cwd = check.cwd, code = code } })
     end,
   })
   if not job then
@@ -125,12 +140,11 @@ local function is_absolute(path)
 end
 
 local function is_checked(path, cwd)
-  if is_absolute(path) then
-    local relative = makima.fs.relpath(cwd, path)
-    -- Windows has no way from one drive to another, and the path stays as it is.
-    if relative:sub(1, 2) == ".." or is_absolute(relative) then
-      return false
-    end
+  local full = makima.fs.normalize(is_absolute(path) and path or makima.fs.joinpath(cwd, path))
+  local relative = makima.fs.relpath(cwd, full)
+  -- Windows has no way from one drive to another, and the path stays as it is.
+  if relative == ".." or relative:match("^%.%.[/\\]") or is_absolute(relative) then
+    return false
   end
   return next(extensions) == nil or extensions[makima.fs.ext(path) or ""] ~= nil
 end
@@ -153,11 +167,11 @@ makima.api.create_autocmd("ToolDone", {
     if checks[cwd] then
       stop(checks[cwd])
     end
+    local status = ev.agent and ev.agent:status(ctx)
     local check = {
       cwd = cwd,
       session = data.session_id,
-      agent_id = data.agent_id,
-      awaited = true,
+      turn = status and status.active_turn,
       lines = {},
       line_count = 0,
       bytes = 0,
@@ -169,12 +183,17 @@ makima.api.create_autocmd("ToolDone", {
       return
     end
     start(check)
-    local waited = 0
-    while not check.done and not check.stale and waited < MAX_WAIT_MS do
-      makima.async.sleep(POLL_MS)
-      waited = waited + POLL_MS
-    end
-    check.awaited = false
+    -- The exit resumes it at once, so the failure reaches the turn before its next request.
+    local timer = makima.defer_fn(function()
+      wake(check)
+    end, MAX_WAIT_MS)
+    makima.async.await(1, function(resume)
+      check.resume = resume
+      if check.done or check.stale then
+        wake(check)
+      end
+    end)
+    timer:stop()
     if not check.failure or check.stale then
       return
     end
@@ -186,13 +205,14 @@ makima.api.create_autocmd("ToolDone", {
 })
 
 -- Whoever pressed Esc does not want to be told, and least of all a new turn.
+-- A check that an earlier turn started is not about what the Esc stopped.
 makima.api.create_autocmd("TurnEnd", {
   callback = function(ev)
     if ev.data.status ~= CANCELLED then
       return
     end
     for _, check in pairs(checks) do
-      if check.agent_id == ev.data.agent_id then
+      if check.turn == ev.data.turn_id then
         stop(check)
       end
     end

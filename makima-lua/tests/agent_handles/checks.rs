@@ -5,19 +5,31 @@ use crate::support::BUNDLE;
 
 const PROMPT: &str = "change the file";
 const WRITE_TOOL: &str = "write";
-const PASS_TIME_TOOL: &str = "pass_time";
+const AWAIT_EXIT_TOOL: &str = "await_exit";
 const CHECK_COMMAND: &str = "echo 'broken in main.rs' >&2; exit 3";
 const CHECK_OUTPUT: &str = "failed with exit code 3:\\nbroken in main.rs";
-const PASS_TIME_LUA: &str = r#"
+const AWAIT_EXIT_LUA: &str = r#"
+    local exited, resume = false, nil
+    makima.api.create_autocmd("CheckDone", {
+        callback = function()
+            exited = true
+            if resume then resume() end
+        end,
+    })
     makima.api.register_tool({
-        name = "pass_time", description = "Passes time",
-        schema = { type = "object", properties = { step = { type = "integer" } } },
-        handler = function() makima.async.sleep(50) return "ok" end,
+        name = "await_exit", description = "Returns once the check exited",
+        schema = { type = "object", properties = {} },
+        handler = function()
+            if not exited then
+                makima.async.await(1, function(done) resume = done end)
+            end
+            return "ok"
+        end,
     })
 "#;
 
 /// The edit is answered without its check, and the check's failure reaches the
-/// turn while it goes on.
+/// turn with the first request after the check exited.
 #[test]
 fn a_failed_check_joins_the_turn_that_made_the_edit() {
     smol::block_on(async {
@@ -34,7 +46,7 @@ fn a_failed_check_joins_the_turn_that_made_the_edit() {
             .opts
             .insert("checks".into(), options.as_object().unwrap().clone());
         host.load_builtins(&plugins).unwrap();
-        host.load_source(PASS_TIME_TOOL, PASS_TIME_LUA).unwrap();
+        host.load_source(AWAIT_EXIT_TOOL, AWAIT_EXIT_LUA).unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, events, _cancel) =
             support::ctx_with_provider(Arc::new(ScriptedProvider {
@@ -77,23 +89,17 @@ fn a_failed_check_joins_the_turn_that_made_the_edit() {
             .reply
             .send(support::canned_tool_use(WRITE_TOOL, edit))
             .unwrap();
-        bounded_at("failed check", async {
-            // The same call again and again would count as a loop.
-            for step in 0.. {
-                let request = next().await;
-                let told = request.mentions(CHECK_OUTPUT);
-                let reply = if told {
-                    support::canned_reply(FINAL_REPLY)
-                } else {
-                    support::canned_tool_use(PASS_TIME_TOOL, json!({ "step": step }))
-                };
-                request.reply.send(reply).unwrap();
-                if told {
-                    return;
-                }
-            }
-        })
-        .await;
+        next()
+            .await
+            .reply
+            .send(support::canned_tool_use(AWAIT_EXIT_TOOL, json!({})))
+            .unwrap();
+        let after_exit = next().await;
+        assert!(after_exit.mentions(CHECK_OUTPUT));
+        after_exit
+            .reply
+            .send(support::canned_reply(FINAL_REPLY))
+            .unwrap();
         let outcome = bounded_at("turn", turn.wait()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
     });

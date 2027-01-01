@@ -34,11 +34,21 @@ edit src/b.rs   -> done, the agent goes on      check starts over
 - **An edit never waits for the check.** The agent goes on, and a failure joins its turn before its next request. If the turn is already over, the failure starts a new one in the TUI. In other frontends it waits for the next turn.
 - **Each edit starts the check over,** so a failure is about the files as they are, and edits made together cost one check.
 - **Esc stops the check** of the turn that you cancelled.
-- The changes that count are those of `write`, `edit` and the other edit tools, to files in the working directory. What a `bash` command changes starts no check.
+- The changes that count are those of `write`, `edit` and the other edit tools, to files in the working directory, with relative paths taken from there. What a `bash` command changes starts no check.
 
 The model reads the first 60 lines, or 6000 bytes. Pick a quiet command, because every line that is not an error takes the place of one that is: `cargo check -q`, `tsc --noEmit --pretty false`, `ruff check -q`.
 
 `timeout_secs` stops a check that takes too long, by default after 5 minutes. That is only written to the log.
+
+Other plugins hear of each check that ran to its end through the `CheckDone` event, with `session_id`, `cwd` and the exit `code` in `ev.data`:
+
+```lua
+makima.api.create_autocmd("CheckDone", {
+  callback = function(ev)
+    makima.log.info("check in " .. ev.data.cwd .. " ended with " .. ev.data.code)
+  end,
+})
+```
 
 ## When not to use it
 
