@@ -26,6 +26,7 @@ const TOO_LONG: usize = 300 << 10;
 const RANDOM: &str = "/dev/urandom";
 const VOID: &str = "into the void";
 const NOT_CONNECTED: &str = "not connected";
+const FEEDBACK: &str = "the right one, as always";
 
 fn behind(relay: &TestRelay) -> Machine {
     with_relay(Home::new(), relay)
@@ -565,9 +566,14 @@ fn a_phone_works_with_a_thread() {
     let labels: Vec<&str> = options.map(|it| it.label.as_str()).collect();
     assert_eq!(labels, ["left", "right"]);
     let answers = Some(vec![vec!["right".to_owned()]]);
-    app.act(ThreadAction::Answer { ask, answers });
+    let feedback = Some(format!("  {FEEDBACK}\n"));
+    app.act(ThreadAction::Answer {
+        ask,
+        answers,
+        feedback,
+    });
     let turn = laptop.home.provider.next_turn();
-    assert!(turn.request.contains("right"));
+    assert!(turn.request.contains("right") && turn.request.contains(FEEDBACK));
     app.wait_no_ask();
 
     // Somebody else is faster.
