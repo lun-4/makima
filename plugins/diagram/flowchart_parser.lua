@@ -27,6 +27,11 @@ local IGNORED = { classDef = true, class = true, style = true, linkStyle = true,
 local ENTITIES = { quot = '"', amp = "&", lt = "<", gt = ">", nbsp = " " }
 local MAX_NODES = 100
 local MAX_EDGES = 150
+local TOO_LARGE = "it is too large to draw"
+-- Where a `;` is part of a text and ends no statement.
+local OPENINGS = { [string.byte("[")] = 1, [string.byte("(")] = 1, [string.byte("{")] = 1 }
+local CLOSINGS = { [string.byte("]")] = 1, [string.byte(")")] = 1, [string.byte("}")] = 1 }
+local QUOTE, PIPE, SEMICOLON = string.byte('"'), string.byte("|"), string.byte(";")
 
 local function plain(label)
   label = trim(label)
@@ -89,12 +94,18 @@ local function read_link(text, at)
   end
   local label
   if head == "" and (body == "--" or body == "==" or body == "-.") then
-    local words, rest, end_head, after = text:match("^(.-)%s*([%-=%.][%-=%.]+)([>xo]?)()", stop)
-    if not words or words == "" then
+    -- Found apart from the text, since `(.-)%s*` tries each space of a run again.
+    local rest_at, rest_stop = text:find("[%-=%.][%-=%.]+", stop)
+    if not rest_at then
       return
     end
-    label, head, stop = plain(words), end_head, after
-    body = body .. rest
+    local words = trim(text:sub(stop, rest_at - 1))
+    if words == "" then
+      return
+    end
+    head = text:match("^[>xo]?", rest_stop + 1)
+    label, stop = plain(words), rest_stop + 1 + #head
+    body = body .. text:sub(rest_at, rest_stop)
   end
   local piped, after = text:match("^%s*|(.-)|()", stop)
   if piped then
@@ -119,6 +130,9 @@ Reader.__index = Reader
 function Reader:node(id)
   local node = self.by_id[id]
   if not node then
+    if #self.nodes == MAX_NODES then
+      return nil
+    end
     node = { id = id, label = self.titles[id] or id, shape = "box" }
     self.by_id[id] = node
     self.nodes[#self.nodes + 1] = node
@@ -136,6 +150,11 @@ function Reader:group(text, at)
       return #group > 0 and group or nil, at
     end
     local node = self:node(id)
+    -- More of them than edges can be drawn can only lead to too many edges.
+    if not node or #group == MAX_EDGES then
+      self.full = true
+      return nil, at
+    end
     local shape, label, after = read_shape(text, stop)
     if shape then
       node.shape, stop = shape, after
@@ -160,6 +179,10 @@ function Reader:statement(text)
     end
     local to
     to, at = self:group(text, stop)
+    if self.full or #self.edges + #from * #(to or {}) > MAX_EDGES then
+      self.full = true
+      return
+    end
     for _, source in ipairs(from) do
       for _, target in ipairs(to or {}) do
         local edge = table.clone(link)
@@ -169,6 +192,30 @@ function Reader:statement(text)
     end
     from = to
   end
+end
+
+-- The statements of {line}, which a `;` ends outside of texts and shapes.
+local function statements(line)
+  local found, start, depth, quoted, piped = {}, 1, 0, false, false
+  for at = 1, #line do
+    local byte = string.byte(line, at)
+    if byte == QUOTE then
+      quoted = not quoted
+    elseif not quoted and byte == PIPE and depth == 0 then
+      piped = not piped
+    elseif not quoted and not piped then
+      if OPENINGS[byte] then
+        depth = depth + 1
+      elseif CLOSINGS[byte] then
+        depth = math.max(depth - 1, 0)
+      elseif byte == SEMICOLON and depth == 0 then
+        found[#found + 1] = line:sub(start, at - 1)
+        start = at + 1
+      end
+    end
+  end
+  found[#found + 1] = line:sub(start)
+  return found
 end
 
 -- {lines} without the one that says it is a flowchart. Returns
@@ -188,12 +235,12 @@ function M.parse(lines)
     if not IGNORED[keyword] and keyword ~= "subgraph" and line ~= "end" then
       -- An entity like `&amp;` ends in a semicolon too.
       line = line:gsub("([&#]%w+);", "%1\0")
-      for statement in (line .. ";"):gmatch("(.-);%s*") do
+      for _, statement in ipairs(statements(line)) do
         reader:statement((statement:gsub("%z", ";")))
+        if reader.full then
+          return nil, TOO_LARGE
+        end
       end
-    end
-    if #reader.nodes > MAX_NODES or #reader.edges > MAX_EDGES then
-      return nil, "it is too large to draw"
     end
   end
   if #reader.nodes == 0 then

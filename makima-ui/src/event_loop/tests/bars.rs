@@ -305,7 +305,7 @@ pub(super) fn draw_sized(app: &mut App, width: u16, height: u16) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
-fn covered(buffer: &Buffer, rect: Rect) -> String {
+pub(super) fn covered(buffer: &Buffer, rect: Rect) -> String {
     (rect.x..rect.right())
         .map(|x| buffer[(x, rect.y)].symbol())
         .collect()

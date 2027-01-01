@@ -261,3 +261,146 @@ case("a_chart_that_is_too_large_is_not_drawn", function()
   local _, err = picture(table.concat(lines, "\n"))
   has(err, "too large")
 end)
+
+-- Far more than any of the charts above takes, and far less than a pattern that
+-- backtracks or a table for each cell of a huge canvas would.
+local QUICK_SECS = 1
+local TOO_LARGE = "too large"
+
+local function quickly(name, fn)
+  case(name, function()
+    local started = os.clock()
+    fn()
+    local took = os.clock() - started
+    assert(took < QUICK_SECS, "took " .. took .. "s")
+  end)
+end
+
+local function too_large(source)
+  local drawn, err = picture(source)
+  eq(drawn, nil)
+  has(err, TOO_LARGE)
+end
+
+quickly("spaces_around_a_participant_without_alias_are_read_at_once", function()
+  local spaces = string.rep(" ", 20000)
+  local drawn = picture("sequenceDiagram\nparticipant" .. spaces .. "Alice" .. spaces .. "\nAlice->>Bob: hi")
+  has(drawn, "│ Alice │")
+  has(drawn, "│ Bob │")
+  has(picture("sequenceDiagram\nparticipant A" .. spaces .. "as" .. spaces .. "Alias"), "│ Alias │")
+  has(picture("sequenceDiagram\nparticipant A as\nA->>B: x"), "│ A as │")
+end)
+
+quickly("spaces_in_a_note_without_text_are_read_at_once", function()
+  local spaces = string.rep(" ", 20000)
+  local drawn =
+    picture("sequenceDiagram\nA->>B: x\nNote over" .. spaces .. "A" .. spaces .. "B\nNote right of A:  here")
+  has(drawn, "│ here │")
+  eq(drawn:find("over", 1, true), nil)
+end)
+
+quickly("spaces_after_the_text_of_an_arrow_are_read_at_once", function()
+  local spaces = string.rep(" ", 20000)
+  has(picture("flowchart TD\nA -- " .. spaces .. "B\nA --> C"), " C ")
+end)
+
+quickly("one_grouped_statement_with_too_many_edges_is_not_drawn", function()
+  too_large("flowchart TD\n" .. string.rep("A & ", 999) .. "A --> " .. string.rep("B & ", 999) .. "B")
+  too_large("flowchart TD\n" .. string.rep("A & ", 20000) .. "A")
+end)
+
+quickly("one_statement_with_too_many_nodes_is_not_drawn", function()
+  local ids = {}
+  for i = 1, 5000 do
+    ids[i] = "n" .. i
+  end
+  too_large("flowchart TD\n" .. table.concat(ids, " --> "))
+end)
+
+quickly("one_wide_and_tall_label_is_not_drawn", function()
+  local label = string.rep("x", 4000) .. string.rep("<br/>y", 2000)
+  too_large("sequenceDiagram\nA->>B: hi\nNote over A: " .. label)
+  too_large("sequenceDiagram\nparticipant A as " .. label)
+  too_large('flowchart TD\nA["' .. label .. '"] --> B')
+end)
+
+quickly("a_diagram_of_only_declarations_is_bounded_too", function()
+  local lines = { "sequenceDiagram" }
+  for i = 1, 5000 do
+    lines[#lines + 1] = "participant P" .. i
+  end
+  too_large(table.concat(lines, "\n"))
+  has(picture("sequenceDiagram\nparticipant A\nactor B"), "│ B │")
+end)
+
+quickly("a_huge_source_is_not_read", function()
+  too_large("flowchart TD\n" .. string.rep("A --> B\n", 20000))
+end)
+
+case("statements_can_follow_the_first_line", function()
+  eq(picture("graph LR; A --> B;"), picture("graph LR\nA --> B"))
+  local drawn = picture("graph TD; A --> B;\nB --> C")
+  has(drawn, " A ")
+  has(drawn, " B ")
+  has(drawn, " C ")
+  eq(picture("graph TD\nA --> B\nB --> C"), drawn)
+  local _, err = picture("flowchart TD A --> B")
+  has(err, "first line")
+  _, err = picture("sequenceDiagram LR\nA->>B: x")
+  has(err, "first line")
+end)
+
+case("a_semicolon_in_a_text_ends_no_statement", function()
+  local drawn = picture('flowchart TD\nA["Check; retry"] --> B(x; y) -->|a; b| C; C --> D')
+  has(drawn, "│ Check; retry │")
+  has(drawn, "│ x; y │")
+  has(drawn, "a; b")
+  eq(select(2, drawn:gsub("┌", "")) + select(2, drawn:gsub("╭", "")), 4, drawn)
+  eq(select(2, drawn:gsub("▼", "")), 3, drawn)
+end)
+
+local PAN_WIDTH = 40
+local WIDER = 400
+local HEIGHT = 20
+
+case("a_wider_window_shows_the_left_of_a_diagram_again", function()
+  local diagram_window = require("diagram_window")
+  local source = "sequenceDiagram\nparticipant A as First participant\nparticipant B as Second participant\n"
+    .. "participant C as Third participant\nparticipant D as Fourth participant\nA->>D: hi"
+  local events = {
+    { type = "key", key = "right" },
+    { type = "key", key = "right" },
+    { type = "resize", width = WIDER, height = HEIGHT },
+  }
+  local shown
+  local originals = { buf = makima.ui.buf, open_win = makima.ui.open_win }
+  makima.ui.buf = function()
+    return {
+      set_lines = function(_, rows)
+        shown = rows
+      end,
+      len = function()
+        return #shown
+      end,
+    }
+  end
+  makima.ui.open_win = function()
+    return {
+      width = PAN_WIDTH,
+      height = HEIGHT,
+      set_cursor = function() end,
+      recv = function()
+        return table.remove(events, 1)
+      end,
+      close = function() end,
+    }
+  end
+  local ok, err = pcall(diagram_window.show, { source })
+  makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
+  assert(ok, tostring(err))
+  local first = ""
+  for _, span in ipairs(shown[2]) do
+    first = first .. span[1]
+  end
+  eq(first:find("^  ┌"), 1)
+end)

@@ -29,12 +29,22 @@ local DOTTED = { ["│"] = "┊", ["─"] = "┈" }
 local LINE_STYLE = "dim"
 -- What the second cell of a wide character holds.
 local COVERED = ""
+-- Past these a chart is of no use in a terminal, and the tables of its cells
+-- would fill the memory of the plugins.
+local MAX_WIDTH = 1000
+local MAX_HEIGHT = 2000
+local MAX_CELLS = 400000
 
 local Canvas = {}
 Canvas.__index = Canvas
 
 function M.new()
   return setmetatable({ rows = {}, height = 0 }, Canvas)
+end
+
+-- Whether a canvas of {width} by {height} cells may be drawn.
+function M.fits(width, height)
+  return width <= MAX_WIDTH and height <= MAX_HEIGHT and width * height <= MAX_CELLS
 end
 
 function Canvas:cell(x, y)

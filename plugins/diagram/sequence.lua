@@ -9,6 +9,8 @@ local M = {}
 
 local MIN_GAP = 4
 local MAX_STEPS = 300
+local MAX_ACTORS = 30
+local TOO_LARGE = "it is too large to draw"
 local LABEL_STYLE = "foreground"
 local TEXT_STYLE = "italic"
 local FRAME_STYLE = "dim"
@@ -53,6 +55,39 @@ local function find_arrow(line)
   return best, at
 end
 
+-- `A as Label` as the id and the label, word by word: a pattern with spaces
+-- around `as` tries each way to share a run of spaces between them.
+local function read_alias(rest)
+  local id_stop, label_start
+  for start, word, stop in rest:gmatch("()(%S+)()") do
+    if id_stop and not label_start then
+      label_start = start
+    elseif word == "as" and start > 1 and not id_stop then
+      id_stop = start
+    end
+  end
+  if label_start then
+    return rest:sub(1, id_stop - 1), rest:sub(label_start)
+  end
+  return rest
+end
+
+-- `over A,B: text` and `right of A: text` as the side, the ids and the text.
+local function read_note(rest)
+  local colon = rest:find(":", 1, true)
+  local side, after = rest:match("^%s+(%a+)()")
+  if not colon or not side or after > colon then
+    return
+  end
+  if side ~= "over" then
+    after = rest:match("^%s+of()", after) or after
+  end
+  local ids = text_lines.trim(rest:sub(after, colon - 1))
+  if ids ~= "" then
+    return side, ids, rest:sub(colon + 1)
+  end
+end
+
 -- Returns the participants and the steps in order, or nil and an error.
 local function parse(lines)
   local actors, by_id, steps = {}, {}, {}
@@ -69,17 +104,17 @@ local function parse(lines)
     local rest = line:sub(#keyword + 1)
     local arrow, at = find_arrow(line)
     if (keyword == "participant" or keyword == "actor") and rest:match("^%s") then
-      local id, label = rest:match("^%s*(.-)%s+as%s+(.+)$")
-      local found = actor(id or rest)
+      local id, label = read_alias(text_lines.trim(rest))
+      local found = actor(id)
       found.label = plain(label or found.label)
     elseif (keyword == "Note" or keyword == "note") and rest:match("^%s") then
-      local side, ids, text = rest:match("^%s+(%a+%s*%a*)%s+([^:]+):%s*(.*)$")
+      local side, ids, text = read_note(rest)
       if ids then
         local first, last = ids:match("^(.-),(.*)$")
         local from = actor(first or ids)
         steps[#steps + 1] = {
           note = plain(text),
-          side = side:match("^%a+"),
+          side = side,
           from = from,
           to = last and actor(last) or from,
         }
@@ -93,8 +128,8 @@ local function parse(lines)
       local to, text = target:match("^(.-):(.*)$")
       steps[#steps + 1] = { arrow = arrow, from = actor(from), to = actor(to or target), text = plain(text or "") }
     end
-    if #steps > MAX_STEPS then
-      return nil, "it is too large to draw"
+    if #steps > MAX_STEPS or #actors > MAX_ACTORS then
+      return nil, TOO_LARGE
     end
   end
   if #actors == 0 then
@@ -233,6 +268,11 @@ function M.draw(_, lines)
   end
   for _, actor in ipairs(actors) do
     right = math.max(right, actor.x + actor.width // 2)
+  end
+  if not canvas.fits(right, y) then
+    return nil, TOO_LARGE
+  end
+  for _, actor in ipairs(actors) do
     out:line(actor.x, head + 2, actor.x, y, true)
   end
 

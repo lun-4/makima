@@ -22,6 +22,7 @@ local PLACE_SWEEPS = 6
 local LABEL_WIDTH = 28
 local LABEL_STYLE = "foreground"
 local EDGE_LABEL_STYLE = "italic"
+local TOO_LARGE = "it is too large to draw"
 
 local DIRECTIONS = {
   TB = { head = "▼", tail = "▲", box_gap = 3, line_gap = 2, space = 0 },
@@ -534,7 +535,19 @@ local function render(name, lines)
   local layers, links = make_items(chart, cut_loops(chart), direction)
   sort_layers(layers)
   place_across(layers, direction)
-  return draw(layers, links, place_along(layers, links, direction), direction)
+  local spans = place_along(layers, links, direction)
+  local across = 0
+  for _, layer in ipairs(layers) do
+    for _, item in ipairs(layer) do
+      across = math.max(across, item.first + item.across - 1)
+    end
+  end
+  local along = spans[#spans].last
+  local fits = direction.sideways and canvas.fits(along, across) or canvas.fits(across, along)
+  if not fits then
+    return nil, TOO_LARGE
+  end
+  return draw(layers, links, spans, direction)
 end
 
 -- Draws the chart that {header}, its first line, begins and {lines} go on with.

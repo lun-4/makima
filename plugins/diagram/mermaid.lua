@@ -6,6 +6,9 @@ local text_lines = require("makima.lines")
 
 local M = {}
 
+-- What Mermaid itself draws at most.
+local MAX_SOURCE = 50000
+
 local KINDS = {
   flowchart = flowchart.draw,
   graph = flowchart.draw,
@@ -37,6 +40,9 @@ end
 -- The canvas with the diagram of {source}, which should fit in {width} cells, or
 -- nil and why there is none.
 function M.draw(source, width)
+  if #source > MAX_SOURCE then
+    return nil, "it is too large to draw"
+  end
   local lines, in_front_matter = {}, false
   for _, line in ipairs(text_lines.of(source)) do
     line = text_lines.trim(line)
@@ -46,13 +52,19 @@ function M.draw(source, width)
       lines[#lines + 1] = line
     end
   end
-  local header = table.remove(lines, 1) or ""
-  local kind = header:match("^[%w%-]+") or ""
+  -- The first line can go on with statements after a `;`: `graph LR; A --> B`.
+  local kind, direction, rest = (table.remove(lines, 1) or ""):match("^([%w%-]*)%s*(%a*)%s*(.*)$")
   local draw = KINDS[kind]
   if not draw then
     return nil, "only flowcharts and sequence diagrams can be drawn"
+  elseif rest ~= "" and rest:sub(1, 1) ~= ";" or draw == sequence.draw and direction ~= "" then
+    return nil, "its first line says more than what it is"
   end
-  return draw(header, lines, width)
+  local statements = text_lines.trim(rest:sub(2))
+  if statements ~= "" then
+    table.insert(lines, 1, statements)
+  end
+  return draw(kind .. " " .. direction, lines, width)
 end
 
 return M
