@@ -1320,6 +1320,14 @@ impl Replayed {
         let answer = self.0.recv_async().await;
         answer.unwrap_or_else(|_| Err(WORKER_GONE.into()))
     }
+
+    /// Of what a selector {heard}. It may tell that the worker let go of the channel while the
+    /// answer that it sent before is still in there.
+    fn answer(&self, heard: Result<Result<(), String>, flume::RecvError>) -> Result<(), String> {
+        heard
+            .or_else(|_| self.0.recv())
+            .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+    }
 }
 
 /// What comes while a journal is read out.
@@ -1427,10 +1435,10 @@ impl SessionClient {
             .recv(lines, |line| match line {
                 Ok(line) => Replaying::Line(line),
                 // Refused: the answer says why.
-                Err(_) => Replaying::Answered(replayed.0.recv().unwrap_or_else(|_| gone())),
+                Err(_) => Replaying::Answered(replayed.answer(replayed.0.recv())),
             })
             .recv(&replayed.0, |answer| {
-                Replaying::Answered(answer.unwrap_or_else(|_| gone()))
+                Replaying::Answered(replayed.answer(answer))
             })
             .wait()
     }
@@ -1589,4 +1597,30 @@ pub fn event_line(session_id: &str, envelope: &Envelope) -> Option<String> {
         subagent: subagent.map(|it| SubagentEntry::New(Box::new(wire_subagent(it)))),
     };
     notice::<SESSION_EVENT>(&params).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const REFUSED: &str = "refused";
+
+    /// A selector may hear that the worker let go of the channel after it sent the answer.
+    #[test_case(Some(Ok(())), Ok(()) ; "a_success")]
+    #[test_case(Some(Err(REFUSED.into())), Err(REFUSED.into()) ; "a_refusal")]
+    #[test_case(None, Err(WORKER_GONE.into()) ; "nothing")]
+    fn an_answer_that_waits_is_not_lost_to_the_end_of_its_channel(
+        sent: Option<Result<(), String>>,
+        expected: Result<(), String>,
+    ) {
+        let (reply, answer) = flume::bounded(1);
+        if let Some(sent) = sent {
+            reply.send(sent).unwrap();
+        }
+        drop(reply);
+        let heard = Err(flume::RecvError::Disconnected);
+        assert_eq!(Replayed(answer).answer(heard), expected);
+    }
 }
