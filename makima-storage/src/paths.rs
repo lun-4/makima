@@ -237,12 +237,7 @@ pub fn init_at(root: PathBuf) -> Result<(), PathsInitError> {
 #[cfg(debug_assertions)]
 pub fn init_shared_for_test() -> &'static Path {
     static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let root = ROOT.get_or_init(|| {
-        let root = tempfile::tempdir().expect("test state dir");
-        // Or a test would start the MCP servers of the developer's other agents.
-        fs::write(root.path().join("mcp.toml"), "inherit = false\n").expect("test mcp config");
-        root
-    });
+    let root = ROOT.get_or_init(|| tempfile::tempdir().expect("test state dir"));
     init_at(root.path().to_path_buf())
         .expect("a test in this process initialized storage paths elsewhere");
     root.path()

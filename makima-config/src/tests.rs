@@ -797,6 +797,18 @@ fn into_config_wires_plugin_names_and_opts() {
 }
 
 #[cfg(unix)]
+#[test_case(None, serde_json::json!({}), false ; "off_by_default")]
+#[test_case(None, serde_json::json!({ "mcp": true }), true ; "turned_on")]
+#[test_case(Some(false), serde_json::json!({ "mcp": true }), false ; "plugin_disabled")]
+fn inherits_mcp_only_when_turned_on(enabled: Option<bool>, opts: JsonValue, expected: bool) {
+    let inherit = PluginFileConfig {
+        enabled,
+        opts: opts.as_object().unwrap().clone(),
+    };
+    let plugins = PluginsConfig::from_plugins([(INHERIT_PLUGIN.to_owned(), inherit)].into());
+    assert_eq!(plugins.inherits_mcp(), expected);
+}
+
 #[test]
 fn from_plugins_enable_disable_and_sort() {
     let mut entries = HashMap::new();

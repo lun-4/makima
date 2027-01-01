@@ -20,7 +20,7 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
-use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
+use makima_config::{Config, PermissionsConfig, is_valid_wire_name, load_permissions};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -169,13 +169,14 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 /// known only once it connects, so they are checked in the session. A broken
 /// `mcp.toml` may be why a server is missing, so its errors come along.
 fn check_disallowed_servers(
-    agent: &AgentConfig,
+    config: &Config,
     registry: &ToolRegistry,
     cwd: &Path,
     project_config: &ProjectConfig,
 ) -> Result<()> {
-    let (config, config_errors) = load_mcp_config(cwd, project_config.clone());
-    check_configured_servers(&agent.disabled_tools, registry, &config, &config_errors)
+    let (mcp, config_errors) =
+        load_mcp_config(cwd, project_config.clone(), config.plugins.inherits_mcp());
+    check_configured_servers(&config.agent.disabled_tools, registry, &mcp, &config_errors)
         .map_err(|error| eyre!(error))
 }
 
@@ -236,9 +237,14 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Mcp { action }) => {
             let storage = select_store(&cli)?;
             match action {
-                McpAction::Auth { server } => {
-                    subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
-                }
+                McpAction::Auth { server } => subcmd::mcp_auth(
+                    &startup_cwd()?,
+                    &server,
+                    &storage,
+                    trust_mode,
+                    cli.no_plugins,
+                    cli.no_jit,
+                )?,
                 McpAction::Logout { server } => subcmd::mcp_logout(&server, &storage)?,
             }
         }
@@ -615,7 +621,7 @@ mod tests {
         let mcp_file = project.gated_path(GatedFile::Mcp).expect("trusted project");
         fs::write(&mcp_file, mcp_source).expect("mcp.toml");
         let config = overridden(&[], &[], &["--disallowed-tools", names]);
-        check_disallowed_servers(&config.agent, &separator_registry(), dir.path(), &project)
+        check_disallowed_servers(&config, &separator_registry(), dir.path(), &project)
     }
 
     /// A registry with a plugin's {SEPARATOR_TOOL}, which also reads as the

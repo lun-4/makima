@@ -395,6 +395,7 @@ impl FrontendServices for SdkServices<'_> {
             params.mcp_handle = start_mcp(
                 &params.initial_wd,
                 params.project_config.clone(),
+                self.params.inherit_mcp,
                 self.params.command_registry.clone(),
                 &params.config.disabled_tools,
             )

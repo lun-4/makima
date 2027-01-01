@@ -90,6 +90,7 @@ pub fn run(
         command_registry,
         trust_mode,
         trust_policy: Arc::new(config.trust),
+        inherit_mcp: config.plugins.inherits_mcp(),
         elsewhere,
     });
     drop(standard_commands);

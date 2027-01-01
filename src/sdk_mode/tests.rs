@@ -184,6 +184,7 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
         providers: makima_lua::test_support::offline_registry(RESET_PROVIDER, Arc::default()),
         plugin_rules: Arc::default(),
         project_config: ProjectConfig::for_project(&cwd),
+        inherit_mcp: false,
         commands: Vec::new(),
         command_registry: CommandRegistry::new(),
         session_options: Default::default(),

@@ -591,7 +591,7 @@ mod tests {
             stack.config.ui.theme.as_deref(),
             trusted.then_some("saved-theme")
         );
-        let (mcp, errors) = mcp::config::load_config(&cwd, trust.project_config.clone());
+        let (mcp, errors) = mcp::config::load_config(&cwd, trust.project_config.clone(), false);
         assert!(errors.is_empty());
         assert!(!mcp.mcp.contains_key(LAUNCH_MCP));
         assert_eq!(mcp.mcp.contains_key(SAVED_MCP), trusted);

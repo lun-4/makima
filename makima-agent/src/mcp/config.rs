@@ -139,10 +139,6 @@ pub struct McpConfig {
     /// 0 always defers, a large value disables deferral.
     #[serde(default)]
     pub defer_tools: Option<usize>,
-    /// Connect the servers the user's other coding agents have. `None` means
-    /// yes.
-    #[serde(default)]
-    pub inherit: Option<bool>,
     #[serde(default)]
     pub mcp: HashMap<String, RawServerConfig>,
     /// `/mcp` choices about inherited servers, kept here because the files
@@ -384,7 +380,6 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
                 merged.origins.insert(name.clone(), path.to_path_buf());
             }
             merged.defer_tools = cfg.defer_tools.or(merged.defer_tools);
-            merged.inherit = cfg.inherit.or(merged.inherit);
             merged.inherited_toggles.extend(cfg.inherited_toggles);
             merged.mcp.extend(cfg.mcp);
         }
@@ -392,18 +387,31 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
     }
 }
 
-pub fn load_config(cwd: &Path, project_config: ProjectConfig) -> (McpConfig, McpConfigErrors) {
-    let (mut config, errors) = load_config_inner(
+/// {inherit} is `plugins.inherit.mcp`: also take the servers of the user's
+/// other coding agents.
+pub fn load_config(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    inherit: bool,
+) -> (McpConfig, McpConfigErrors) {
+    let home = inherit.then(makima_storage::paths::home).flatten();
+    load_config_with(
         cwd,
         existing_global_file(MCP_FILE).as_deref(),
         project_config,
-    );
-    // A file that did not load may be the one that says `inherit = false`.
-    if errors.is_empty()
-        && config.inherit.unwrap_or(true)
-        && let Some(home) = makima_storage::paths::home()
-    {
-        merge_inherited(&mut config, foreign::discover(&home, cwd));
+        home.as_deref(),
+    )
+}
+
+fn load_config_with(
+    cwd: &Path,
+    global_path: Option<&Path>,
+    project_config: ProjectConfig,
+    inherit_from: Option<&Path>,
+) -> (McpConfig, McpConfigErrors) {
+    let (mut config, errors) = load_config_inner(cwd, global_path, project_config);
+    if let Some(home) = inherit_from {
+        merge_inherited(&mut config, foreign::discover(home, cwd));
     }
     (config, errors)
 }
@@ -875,6 +883,27 @@ enabled = true
         assert!(errors.is_empty(), "{errors:?}");
         merge_inherited(&mut config, vec![foreign_server("srv", "theirs")]);
         assert!(!config.mcp["srv"].enabled);
+    }
+
+    #[test_case(false ; "off_by_default")]
+    #[test_case(true ; "plugins_inherit_mcp")]
+    fn other_agents_servers_come_only_when_inherited(inherit: bool) {
+        const THEIRS: &str = "theirs";
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join(".claude.json"),
+            format!(r#"{{ "mcpServers": {{ "{THEIRS}": {{ "command": "a" }} }} }}"#),
+        )
+        .unwrap();
+        let (config, errors) = load_config_with(
+            home.path(),
+            None,
+            ProjectConfig::discover(home.path()),
+            inherit.then_some(home.path()),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(config.mcp.contains_key(THEIRS), inherit);
+        assert_eq!(config.inherited.contains(THEIRS), inherit);
     }
 
     #[test]

@@ -1055,6 +1055,7 @@ fn unknown_server_after_the_merge_carries_the_config_error() {
     let started = smol::block_on(start_with_extra_and_commands(
         dir.path(),
         project,
+        false,
         Vec::new(),
         CommandRegistry::new(),
         &[BLOCKED_TOOL.to_owned()],

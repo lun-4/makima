@@ -977,12 +977,14 @@ async fn wait_for_end(ended: flume::Receiver<()>) {
 /// Returns as soon as the config is read, so nothing with a screen waits on a
 /// slow `initialize`. Await `McpHandle::ready` before touching the tool index.
 /// The prompts of a server become commands in {registry} while it runs.
+/// {inherit} also takes the servers of other coding agents.
 pub async fn start(
     cwd: &Path,
     project_config: ProjectConfig,
+    inherit: bool,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
-    let (handle, errors) = prepare(cwd, project_config, registry).await;
+    let (handle, errors) = prepare(cwd, project_config, inherit, registry).await;
     if let Some(handle) = &handle {
         handle.send(McpCommand::Begin);
     }
@@ -994,11 +996,13 @@ pub async fn start(
 pub async fn prepare(
     cwd: &Path,
     project_config: ProjectConfig,
+    inherit: bool,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
-    tracing::info!(cwd = %cwd.display(), "starting MCP");
+    tracing::info!(cwd = %cwd.display(), inherit, "starting MCP");
     let cwd = cwd.to_owned();
-    let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
+    let (config, config_errors) =
+        smol::unblock(move || load_config(&cwd, project_config, inherit)).await;
     (prepare_with_config(config, Some(registry)), config_errors)
 }
 
@@ -1013,6 +1017,7 @@ pub async fn prepare(
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
+    inherit: bool,
     extra: Vec<(String, RawTransport)>,
     registry: CommandRegistry,
     blocked: &[String],
@@ -1020,7 +1025,7 @@ pub async fn start_with_extra_and_commands(
 ) -> Result<(Option<McpHandle>, McpConfigErrors), String> {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
-        smol::unblock(move || load_config(&owned_cwd, project_config)).await;
+        smol::unblock(move || load_config(&owned_cwd, project_config, inherit)).await;
     for (name, transport) in extra {
         match config.mcp.entry(name) {
             Entry::Vacant(slot) => {
