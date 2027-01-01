@@ -519,6 +519,7 @@ fn queued_deltas_of_one_reply_arrive_as_one() {
     let open = fixture.open_after(SESSION, [text("a"), text("b"), thinking]);
     assert!(matches!(open.next().event, AgentEvent::TextDelta { text } if text == "ab"));
     assert!(matches!(open.next().event, AgentEvent::ThinkingDelta { text } if text == "c"));
+    open.client.ask(open.client.calls().sync()).unwrap();
     assert!(open.client.is_empty());
 }
 

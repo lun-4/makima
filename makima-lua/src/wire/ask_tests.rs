@@ -415,6 +415,7 @@ fn the_first_client_to_answer_wins_and_the_other_hears_who_it_was(kind: Kind) {
     assert_eq!((answered.ask, &*answered.client), (shown, PHONE_NAME));
     laptop.answer(shown, kind.answer());
     assert_eq!(payload(&pending), kind.payload());
+    phone.ask(phone.calls().sync()).unwrap();
     assert!(phone.is_empty(), "it knows that it answered");
 }
 
@@ -432,13 +433,16 @@ fn a_late_answer_changes_nothing_and_is_told() {
     let pending = session.ask(Kind::Permission);
     let shown = next_asked(&laptop).key;
     next_asked(&phone);
+    let request = phone.request_of(shown).expect("the phone was asked");
     laptop.answer(shown, AskAnswer::Permission(PermissionAnswer::Deny));
     assert_eq!(payload(&pending), PermissionAnswer::Deny.encode());
-    phone.answer(shown, AskAnswer::Permission(PermissionAnswer::AllowOnce));
+    phone.answer_request(request, AskAnswer::Permission(PermissionAnswer::AllowOnce));
+    phone.ask(phone.calls().sync()).unwrap();
     let AskNews::Answered(answered) = next_ask(&phone) else {
         panic!("the phone may think that the call runs");
     };
     assert_eq!((answered.ask, &*answered.client), (shown, LAPTOP_NAME));
+    assert!(phone.is_empty(), "the late answer is told once");
     let next = session.ask(Kind::Permission);
     assert_key(next_asked(&phone).key, &next);
 }

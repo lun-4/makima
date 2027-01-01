@@ -392,6 +392,16 @@ impl TypedClient {
         }
     }
 
+    /// The request that asked {ask}, while this client has not answered it.
+    pub(super) fn request_of(&self, ask: AnswerKey) -> Option<RequestId> {
+        self.typed().asks.get(&ask).cloned()
+    }
+
+    /// Answers {request} whether or not the ask is over.
+    pub(super) fn answer_request(&self, request: RequestId, answer: AskAnswer) {
+        self.client.respond(encode_answer(request, answer));
+    }
+
     pub(super) fn ask<T: 'static>(&self, asking: Asking<T>) -> Result<T, String> {
         smol::block_on(self.carry(asking))
     }
