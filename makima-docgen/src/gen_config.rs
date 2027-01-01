@@ -376,6 +376,11 @@ All fields are optional. Typos in field names cause an error right away.
          `plugins.edit = {{ multiedit = false, edit_lines = true }}`. \
          The old `tools` table is gone. If your config still uses it, \
          Makima stops at startup and shows you the new form.\n\n\
+         The `keep_awake` plugin stops the system from sleeping while \
+         agents work, from the thirtieth second of a turn until the last \
+         agent rests. A session that waits for you does not count. It is on \
+         like the others, and `keep_awake = {{ enabled = false }}` lets the \
+         machine sleep as before.\n\n\
          This table is for bundled plugins only. Your own plugins go in \
          `~/.config/makima/lua/`, see [Plugins](/docs/plugins/).\n"
     );
@@ -387,6 +392,7 @@ makima.setup({{
     plugins = {{
         bash = {{ timeout_secs = 180 }},
         websearch = {{ enabled = false }},
+        keep_awake = {{ enabled = false }},
     }},
 }})
 ```\n"
