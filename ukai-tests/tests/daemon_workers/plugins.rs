@@ -14,6 +14,7 @@ use super::*;
 const MARK: &str = "SPAWNED_BY";
 /// Long enough for a spawner that answers, and one that never does is waited for four times.
 const SPAWNER_PATIENCE: Duration = Duration::from_secs(3);
+const NEVER_ANSWERS: &str = "too long";
 pub(super) const SANDBOX: &str = "sandbox";
 /// Starts workers through `env`, which leaves a mark on them. It needs `rules`, and with `stuck` it
 /// cannot clean up.
@@ -393,7 +394,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case(&replaced("", "disable = { 'rules' }"), "test/rules" ; "what it needs is not there")]
 #[test_case(&replaced("", "").replace("'marking'", "'greedy'"), "not granted" ; "it lacks a grant")]
 #[test_case(&replaced("wrong = 'raise'", ""), "no idea how" ; "its answer is an error")]
-#[test_case(&replaced("wrong = 'wait'", ""), "too long" ; "it never answers")]
+#[test_case(&replaced("wrong = 'wait'", ""), NEVER_ANSWERS ; "it never answers")]
 #[test_case(&replaced("wrong = 'shape'", ""), "not as declared" ; "its answer has the wrong shape")]
 #[test_case(&replaced("wrong = 'mounts'", ""), "leaves out" ; "its answer lacks a folder")]
 #[test_case(&replaced("", "").replace("'marking'", "'torn'"), "could not be applied" ; "it does not parse")]
@@ -409,10 +410,10 @@ fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
     write(&home, "plugins/greedy.luau", &greedy());
     write(&home, "plugins/torn.luau", "return {");
     let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
-    let pace = Pace {
-        call: SPAWNER_PATIENCE,
-        ..Pace::default()
-    };
+    let mut pace = Pace::default();
+    if why == NEVER_ANSWERS {
+        pace.call = SPAWNER_PATIENCE;
+    }
     let host = Host::start_paced(
         store,
         &home.place,
