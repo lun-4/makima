@@ -60,7 +60,7 @@ const COMPLETION_RECOVERY_EXHAUSTED: &str =
     "required output recovery exhausted before output was reported";
 const INSTRUCTION_BUDGET_EXHAUSTED: &str =
     "The request budget was exhausted before all accepted instructions reached the provider.";
-const BUDGET_SPENT: &str = "the run reached its spending cap";
+pub const BUDGET_SPENT: &str = "the run reached its spending cap";
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
 const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
@@ -885,8 +885,8 @@ impl<'h> Agent<'h> {
                 return Ok(());
             }
             warn!(spent, max, %agent_id, "spending cap reached");
-            Err(AgentError::Config {
-                message: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
+            Err(AgentError::Aborted {
+                reason: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
             })
         }
     }

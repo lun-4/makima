@@ -50,7 +50,7 @@ pub enum AgentError {
     /// The compaction a turn needed failed; the history was kept.
     #[error("compaction failed: {message}")]
     Compaction { message: String },
-    /// A pre-tool-call hook stopped the turn.
+    /// A pre-tool-call hook or the spending cap stopped the turn.
     #[error("{reason}")]
     Aborted { reason: String },
 }

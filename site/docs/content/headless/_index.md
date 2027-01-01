@@ -145,11 +145,11 @@ No turn starts for them, so the run ends with the reply it already has. A saved 
 
 ### Capping the cost
 
-`--max-budget-usd 2` stops a run that has spent two US dollars. The main agent, its subagents and compactions share the cap. Before each request Makima checks what they spent so far, and once that reaches the cap the run fails and says so.
+`--max-budget-usd 2` stops a run that has spent two US dollars. The main agent, its subagents and compactions share the cap. Before each request, and each retry of one, Makima checks what they spent so far, and once that reaches the cap the run fails and says so.
 
 - A request that is already on its way still finishes, so a run can end a little above the cap. With many subagents at work, that is one request for each.
 - A session that you continue starts at zero again: the cap is for this run, not for the session.
-- A model without a known price, such as a local one or one on a subscription, counts as free. The cap never stops it.
+- A model without a known price, such as a local one or one on a subscription, counts as free: its requests add nothing. Once the others reach the cap, it stops sending too, as every agent of the run does.
 
 ### Quick example
 

@@ -25,7 +25,7 @@ pub use instructions::{
     build_system_prompt, build_system_prompt_with_def, find_subdirectory_instructions,
     is_instruction_file, load_instructions,
 };
-pub use run::{Agent, NO_ADMITTED_CWD_ERR};
+pub use run::{Agent, BUDGET_SPENT, NO_ADMITTED_CWD_ERR};
 pub use streaming::end_conversation_detached;
 pub use turn_types::{
     AgentParams, AgentRunParams, ResolvedPromptInputs, RunSettings, TurnAdmissionSnapshot,
