@@ -58,6 +58,7 @@ impl<P> Connection<P> {
             token: turn.known.token().to_owned(),
             client: turn.known.name().to_owned(),
             ignores_pushes: pushes == Pushes::Ignored,
+            replaces: turn.known.replaced().map(str::to_owned),
         };
         let mut connection = Self {
             stream,

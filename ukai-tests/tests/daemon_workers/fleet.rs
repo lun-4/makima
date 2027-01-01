@@ -173,6 +173,7 @@ pub(super) fn screen(place: &Place) -> Ukai {
         token,
         client: PHONE.to_owned(),
         ignores_pushes: false,
+        replaces: None,
     };
     let client = Ukai::connect_with(port, &hello).unwrap();
     client.wait_at_most(HANG_GUARD).unwrap();
@@ -1304,6 +1305,7 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
         token,
         client: TABLET.to_owned(),
         ignores_pushes: true,
+        replaces: None,
     };
     let port = ukai_client::find(&home.place.state()).unwrap().port;
     let mut device = Ukai::connect_with(port, &hello).unwrap();
@@ -1540,6 +1542,7 @@ fn revoke_ends_open_channels() {
         token,
         client: TABLET.to_owned(),
         ignores_pushes: true,
+        replaces: None,
     };
     let mut device = Ukai::connect_with(port, &hello).unwrap();
     assert_eq!(

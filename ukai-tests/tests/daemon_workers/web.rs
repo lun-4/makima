@@ -8,7 +8,7 @@ use qrcode::{Color, EcLevel, QrCode};
 use ukai_daemon::{
     CONTENT_POLICY, REVOKED, Relay, SERVER, UNKNOWN_LOGIN, WRONG_HOST, WRONG_ORIGIN,
 };
-use ukai_protocol::{BrowserLogin, REVOKED_THREADS_GO_ON};
+use ukai_protocol::{BrowserLogin, REVOKED_THREADS_GO_ON, login_of};
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -1008,6 +1008,7 @@ fn shows_token(page: &Page, token: &str, protocol_version: u32) -> String {
         token: token.to_owned(),
         client: "another page".to_owned(),
         ignores_pushes: false,
+        replaces: None,
     } });
     let answer = page.eval(&format!(
         "new Promise((done) => {{
@@ -1027,6 +1028,7 @@ fn ends_own_login(page: &Page, token: &str) -> String {
         token: token.to_owned(),
         client: "another page".to_owned(),
         ignores_pushes: false,
+        replaces: None,
     } });
     let end = json!({ "jsonrpc": "2.0", "id": 2, "method": "_ukai/web/end_login", "params": { "login": null } });
     let said = page.eval(&format!(
@@ -1066,6 +1068,7 @@ fn the_token_of_a_browser_counts_only_for_the_page() {
             .to_owned(),
         client: "no page".to_owned(),
         ignores_pushes: false,
+        replaces: None,
     };
     let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
     let refused = Ukai::connect_with(port, &hello).err().unwrap().to_string();
@@ -1191,6 +1194,30 @@ fn a_browser_that_forgets_without_its_daemon_says_that_its_login_still_counts() 
     page.wait_for_text(STILL_LET_IN);
     drop(browser);
     Machine::with(home).stop();
+}
+
+/// One browser has one login, so that Forget ends all that it had.
+#[test]
+fn a_browser_that_logs_in_again_ends_the_login_that_it_had() {
+    let mut desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let before = page.eval(TOKEN_OF_PAGE);
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let again = browser.open(&address, Screen::Desktop);
+    again.wait_until(&format!("{TOKEN_OF_PAGE} !== {before}"));
+    let now = again.eval(TOKEN_OF_PAGE);
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    let ids: Vec<String> = logins.into_iter().map(|login| login.id).collect();
+    assert_eq!(ids, [login_of(now.as_str().unwrap())]);
+    let refused = shows_token(&again, before.as_str().unwrap(), UKAI_VERSION);
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
+    assert_quiet(&again);
+    drop(browser);
+    desk.stop();
 }
 
 /// The logins that `makima ukai web --logins` lists, one id in each line.

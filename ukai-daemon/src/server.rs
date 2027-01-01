@@ -908,6 +908,9 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
         }),
         Door::Local | Door::Node(_) => None,
     };
+    if let (Some(_), Some(replaced)) = (&device_token, &hello.replaces) {
+        end_replaced(replaced, shared);
+    }
     let token = device_token.as_ref().unwrap_or(&hello.token);
     let login = (door == Door::Browser).then(|| login_of(token));
     let is_owner = door == Door::Local && token_matches(&shared.token, token);
@@ -951,6 +954,18 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
         login,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
+}
+
+/// Ends the login that a browser had before it used a login code, when it is one of this machine.
+fn end_replaced(token: &str, shared: &Shared) {
+    let login = login_of(token);
+    match shared.state.end_browser_login(&login) {
+        Ok(true) => shared.clients.cut_login(&login),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!(%error, login, "a login that a browser replaced was not ended")
+        }
+    }
 }
 
 fn refuse(id: Option<RequestId>, refusal: &Refusal) -> String {

@@ -42,6 +42,10 @@ pub struct Hello {
     /// a client that does. Whoever does not say it gets them.
     #[serde(default)]
     pub ignores_pushes: bool,
+    /// Of a browser whose `token` is a login code: the token that it had before, whose login the
+    /// daemon ends once the code is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

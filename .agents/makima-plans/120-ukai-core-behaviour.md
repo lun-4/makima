@@ -15,7 +15,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version from 3 on, which is good for nothing else.
 - **enrol-8** To forget deletes the key and everything known, and dials nobody.
 - **enrol-9** Tabs of a browser are one device. What one tab forgets, the others forget, and none writes the key back. When it becomes another device, they go on as that one. *New.*
-- **enrol-10** A browser that a daemon served and that forgets its token ends its login there first, and hangs up once the daemon says that it did. When the daemon is not reached, refuses, or does not say so within 10 s, a notice says that the login still lets it in there, and how to end it. *New.*
+- **enrol-10** A browser that a daemon served and that forgets its token ends its login there first, and hangs up once the daemon says that it did. When the daemon is not reached, refuses, or does not say so within 10 s, a notice says that the login still lets it in there, and how to end it. A browser that is logged in and uses a login code names the token that it had, and the daemon ends that login. *New.*
 
 ## Link
 
