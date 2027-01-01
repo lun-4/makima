@@ -461,7 +461,11 @@ impl Lives {
         let coming: Vec<String> = coming.collect();
         let is_longer = writing.text.len() > told.text || writing.thinking.len() > told.thinking;
         let is_written = !writing.text.is_empty() || !writing.thinking.is_empty();
-        let writers = if is_written { writers } else { Names::default() };
+        let writers = if is_written {
+            writers
+        } else {
+            Names::default()
+        };
         let is_other = coming != told.coming || writing.retry != told.retry;
         if is_anew || is_longer || is_other || writers != told.writers {
             parts.push(SessionPart::Live(Live {
@@ -561,7 +565,12 @@ mod tests {
 
     fn hear(lives: &mut Lives, events: &[Value]) {
         for event in events {
-            lives.happened(&mut Out::default(), &Journal::new(true), ROOT, &happened(event, 1));
+            lives.happened(
+                &mut Out::default(),
+                &Journal::new(true),
+                ROOT,
+                &happened(event, 1),
+            );
         }
     }
 
@@ -1115,7 +1124,12 @@ mod tests {
     #[test]
     fn another_agent_takes_the_place_of_the_one_before() {
         let mut lives = lives(&[text("mine")]);
-        lives.happened(&mut Out::default(), &Journal::new(true), CHILD, &happened(&text("its"), 1));
+        lives.happened(
+            &mut Out::default(),
+            &Journal::new(true),
+            CHILD,
+            &happened(&text("its"), 1),
+        );
         show(&mut lives, ROOT);
         let its = (Some(live(true, "its")), Some(Status::default()));
         assert_eq!(show(&mut lives, CHILD), its);

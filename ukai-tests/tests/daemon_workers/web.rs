@@ -205,7 +205,10 @@ fn two_tabs_keep_the_drafts_of_both() {
     for (tab, title, text) in [(&page, "alpha", FIRST), (&other, "beta", SECOND)] {
         tab.wait_for_text(title);
         tab.click(title);
-        tab.wait_until(&format!("document.title === {}", json!(format!("ukai - {title}"))));
+        tab.wait_until(&format!(
+            "document.title === {}",
+            json!(format!("ukai - {title}"))
+        ));
         tab.wait_until("document.querySelector('.composer') !== null");
         tab.click("Message");
         tab.write(text);
