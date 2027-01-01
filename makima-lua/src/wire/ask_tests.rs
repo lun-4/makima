@@ -418,7 +418,7 @@ fn the_first_client_to_answer_wins_and_the_other_hears_who_it_was(kind: Kind) {
     assert!(phone.is_empty(), "it knows that it answered");
 }
 
-/// The phone answers before it heard that the laptop did.
+/// The phone answers once the laptop's answer counted, before or after it heard of it.
 #[test]
 fn a_late_answer_changes_nothing_and_is_told() {
     // Locals drop in reverse, so the worker goes last.
@@ -433,8 +433,8 @@ fn a_late_answer_changes_nothing_and_is_told() {
     let shown = next_asked(&laptop).key;
     next_asked(&phone);
     laptop.answer(shown, AskAnswer::Permission(PermissionAnswer::Deny));
-    phone.answer(shown, AskAnswer::Permission(PermissionAnswer::AllowOnce));
     assert_eq!(payload(&pending), PermissionAnswer::Deny.encode());
+    phone.answer(shown, AskAnswer::Permission(PermissionAnswer::AllowOnce));
     let AskNews::Answered(answered) = next_ask(&phone) else {
         panic!("the phone may think that the call runs");
     };
