@@ -108,6 +108,8 @@ pub struct Revocation {
     pub fates: Vec<Fate>,
     /// What does not end with it.
     pub goes_on: String,
+    /// What a machine that the user keeps may need, once one is kept.
+    pub after_keeping: Option<String>,
     /// What the last choice changes is not known yet. Until then nothing can be confirmed.
     pub is_asking: bool,
 }

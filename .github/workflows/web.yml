@@ -45,7 +45,7 @@ jobs:
           path: |
             ukai-web/dist/core.sums
             ukai-web/dist/ukai-core.wasm.gz
-          key: ukai-core-wasm-${{ hashFiles('Cargo.toml', 'ukai-core-wasm/**', 'makima-client/Cargo.toml', 'makima-client/src/**', 'makima-domain/Cargo.toml', 'makima-domain/src/**', 'makima-protocol/Cargo.toml', 'makima-protocol/src/**', 'ukai-core/Cargo.toml', 'ukai-core/src/**', 'makima-json/Cargo.toml', 'makima-json/src/**', 'ukai-protocol/Cargo.toml', 'ukai-protocol/src/**', 'ukai-web/app/pack.mjs') }}
+          key: ukai-core-wasm-${{ hashFiles('Cargo.toml', 'ukai-core-wasm/**', 'makima-client/Cargo.toml', 'makima-client/src/**', 'makima-domain/Cargo.toml', 'makima-domain/src/**', 'makima-protocol/Cargo.toml', 'makima-protocol/src/**', 'ukai-core/Cargo.toml', 'ukai-core/src/**', 'ukai-directory/Cargo.toml', 'ukai-directory/src/**', 'makima-json/Cargo.toml', 'makima-json/src/**', 'ukai-protocol/Cargo.toml', 'ukai-protocol/src/**', 'ukai-web/app/pack.mjs') }}
       - name: Find the version of wasm-bindgen
         if: steps.net.outputs.cache-hit != 'true'
         id: wasm-bindgen
