@@ -455,9 +455,10 @@ impl Starter {
         Err(error.into())
     }
 
-    /// Whether nothing was said in this thread yet, and only its first messages are known.
-    pub(crate) fn is_waiting(&self, id: &str) -> bool {
-        self.pending.lock_unpoisoned().contains_key(id)
+    /// Whether nothing was said in this thread yet, and only its first messages are known. One that
+    /// has begun may still have messages that wait for it.
+    pub(crate) fn waits_to_begin(&self, id: &str) -> bool {
+        self.pending.lock_unpoisoned().contains_key(id) && !self.has_begun(id)
     }
 
     async fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {

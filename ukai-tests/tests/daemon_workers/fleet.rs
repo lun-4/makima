@@ -2176,6 +2176,20 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
     machine.stop();
 }
 
+/// It has begun, so it is stopped like any other, and not only deleted.
+#[test]
+fn a_thread_that_began_stops_while_a_message_waits_for_it() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
+    wait_not_taken(&mut machine, &thread);
+    let stopped = machine.try_ask::<Value>(&Request::StopThread {
+        machine: machine.node.clone(),
+        thread,
+    });
+    stopped.unwrap();
+    assert_eq!(store.waiting_threads().unwrap().len(), 1);
+    machine.stop();
+}
+
 /// The model hears the message, but the worker crashes before the store took it.
 #[test]
 fn a_message_that_was_not_saved_outlives_its_worker() {

@@ -536,7 +536,9 @@ impl Fleet {
             }
             Errand::Start { thread } => written(self.starter.start(*thread).await?),
             Errand::Prompt { thread, text } => written(self.starter.prompt(&thread, text).await?),
-            Errand::Stop { thread } if self.starter.is_waiting(&thread) => Err(failed(NOT_STARTED)),
+            Errand::Stop { thread } if self.starter.waits_to_begin(&thread) => {
+                Err(failed(NOT_STARTED))
+            }
             Errand::Stop { thread } => {
                 written(self.threads.end_worker(&thread).await.map_err(failed)?)
             }
@@ -620,7 +622,7 @@ impl Fleet {
 
     async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {
         if let Err(error) = self.threads.check_known(&thread) {
-            return match self.starter.is_waiting(&thread) {
+            return match self.starter.waits_to_begin(&thread) {
                 true => Ok(Records::default()),
                 false => Err(failed(error)),
             };
