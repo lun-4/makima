@@ -2,9 +2,10 @@
 //! missed events.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use makima_agent::BufferSnapshot;
-use makima_lua::{CloseReason, Frontend, Leaving, Passed, ServedWorker};
+use makima_lua::{CloseReason, Dial, Frontend, Leaving, Passed, ServedWorker};
 use makima_protocol::acp::SESSION_PROMPT;
 use makima_protocol::method::{SESSION_INPUT, SESSION_STATE};
 use test_case::test_case;
@@ -299,7 +300,7 @@ fn a_worker_that_goes_after_its_session_ended_is_no_news() {
 fn serve(
     harness: &mut RuntimeHarness,
     now: flume::Receiver<Infallible>,
-    gone: Option<flume::Receiver<Infallible>>,
+    gone: flume::Receiver<Infallible>,
 ) -> ServedWorker {
     let ctx = harness.ctx.as_mut().unwrap();
     let end = HostEnd::from(&harness._host).with_sessions(ctx.host().clone());
@@ -308,7 +309,8 @@ fn serve(
         now,
     };
     let served = ServedWorker::start_until(end, leaving).unwrap();
-    let frontend = Frontend::connect(served.address().clone(), "test", gone).unwrap();
+    let dial = Arc::new(Dial::new(served.address().clone(), "test"));
+    let frontend = Frontend::through(dial, gone).unwrap();
     let port = frontend.port();
     ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host().clone());
     ctx.worker = WorkerLink::new(frontend);
@@ -320,7 +322,8 @@ fn a_tab_is_resumable_although_a_daemon_keeps_one_of_the_same_title() {
     let mut daemons = RuntimeHarness::new();
     daemons.change_host(|ctx| ctx.is_daemons = true);
     let (alive, now) = flume::bounded(0);
-    let _served = serve(&mut daemons, now, None);
+    let (_running, gone) = flume::bounded(0);
+    let _served = serve(&mut daemons, now, gone);
     let kept = daemons.runtime(daemons.session());
     let title = kept.app.title();
 
@@ -357,7 +360,7 @@ fn with_worker_lost_after(
     let mut harness = RuntimeHarness::new();
     let (alive, now) = flume::bounded(0);
     let (running, gone) = flume::bounded(0);
-    let _served = serve(&mut harness, now, Some(gone));
+    let _served = serve(&mut harness, now, gone);
     let runtime = *smol::block_on(harness.ctx().open(OpenParams {
         session: OpenSession::New {
             model: None,

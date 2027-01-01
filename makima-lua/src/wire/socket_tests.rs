@@ -25,7 +25,7 @@ use makima_domain::{LockExt, ModelId};
 use makima_protocol::acp::{PromptWhen, SESSION_REQUEST_PERMISSION};
 use makima_protocol::hello::{
     HELLO_REQUIRED_CODE, MAX_HELLO_BYTES, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION_CODE,
-    WRONG_TOKEN_CODE, WorkerToken,
+    WRONG_TOKEN_CODE,
 };
 use makima_protocol::method::{
     HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION, WIN_COMMAND, WIN_OPEN,
@@ -99,8 +99,10 @@ impl Served {
         self.worker.address().clone()
     }
 
+    /// Gives up once the worker is done.
     fn connect(&self, name: &str) -> Frontend {
-        Frontend::connect(self.address(), name, None).unwrap()
+        let gone = self.worker.finished.clone();
+        Frontend::dial(self.address(), name, Some(gone)).unwrap()
     }
 
     fn notice(&self, text: String) {
@@ -296,7 +298,7 @@ impl Cable {
             port: self.port,
             token: worker.token.clone(),
         };
-        Frontend::connect(address, name, None).unwrap()
+        Frontend::dial(address, name, None).unwrap()
     }
 }
 
@@ -423,17 +425,6 @@ fn only_a_hello_with_the_token_lets_a_client_in(first: fn(&str) -> String, code:
 }
 
 #[test]
-fn a_refused_frontend_does_not_try_again() {
-    let served = Served::new();
-    let address = WorkerAddress {
-        token: WorkerToken("guess".into()),
-        ..served.address()
-    };
-    let error = Frontend::connect(address, PHONE, None).err().unwrap();
-    assert!(error.to_string().contains("wrong worker token"), "{error}");
-}
-
-#[test]
 fn an_address_shows_no_token() {
     let address = Served::new().address();
     assert!(!format!("{address:?}").contains(&address.token.0));
@@ -455,7 +446,7 @@ fn a_peer_that_says_nothing_is_dropped_and_blocks_nobody_for_long() {
     assert_eq!(silent.next(), None, "{STILL_OPEN}");
     // Its place is free only a moment after it was hung up on.
     poll_until("a free place", || {
-        Frontend::connect(served.address(), LAPTOP, None).ok()
+        Frontend::dial(served.address(), LAPTOP, None).ok()
     });
 }
 
@@ -1449,18 +1440,6 @@ fn a_session_that_one_client_closes_ends_for_the_others() {
     assert!(sessions.is_free(id));
 }
 
-#[test]
-fn a_frontend_leaves_a_worker_that_is_gone() {
-    let served = Served::new();
-    let address = served.address();
-    let cable = Cable::to(address.port);
-    let phone = cable.connect(&address, PHONE);
-    cable.cut();
-    poll_until("the client gives up", || {
-        phone.port().is_disconnected().then_some(())
-    });
-}
-
 /// How a client shows things is not part of any session, and a worker that it
 /// comes back to has to hear of it again.
 #[test]
@@ -1499,8 +1478,8 @@ fn what_a_key_opens_goes_to_the_client_it_was_pressed_in() {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, &keymap_source("help")).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let clients = [LAPTOP, PHONE]
-        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let clients =
+        [LAPTOP, PHONE].map(|name| Frontend::dial(worker.address().clone(), name, None).unwrap());
     let key = poll_until("the keymap", || {
         let keymaps = clients[0].surfaces().keymaps.0.load_full();
         keymaps.entries.first().map(|entry| entry.id)
@@ -1535,8 +1514,8 @@ end)"#;
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, SOURCE).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let [laptop, phone] = [LAPTOP, PHONE]
-        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let [laptop, phone] =
+        [LAPTOP, PHONE].map(|name| Frontend::dial(worker.address().clone(), name, None).unwrap());
     let key = poll_until("the keymap", || {
         let keymaps = laptop.surfaces().keymaps.0.load_full();
         keymaps.entries.first().map(|entry| entry.id)
@@ -1577,7 +1556,7 @@ makima.api.create_autocmd("Measure", { callback = tell })"#;
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, SOURCE).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let connect = |name| Frontend::connect(worker.address().clone(), name, None).unwrap();
+    let connect = |name| Frontend::dial(worker.address().clone(), name, None).unwrap();
     let (laptop, phone) = (connect(LAPTOP), connect(PHONE));
     let key = poll_until("the keymap", || {
         let keymaps = laptop.surfaces().keymaps.0.load_full();
@@ -1654,8 +1633,8 @@ end)"#;
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, SOURCE).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let [laptop, phone] = [LAPTOP, PHONE]
-        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let [laptop, phone] =
+        [LAPTOP, PHONE].map(|name| Frontend::dial(worker.address().clone(), name, None).unwrap());
     let key = poll_until("the keymap", || {
         let keymaps = laptop.surfaces().keymaps.0.load_full();
         keymaps.entries.first().map(|entry| entry.id)
@@ -1689,8 +1668,8 @@ end)"#;
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, SOURCE).unwrap();
     let worker = ServedWorker::start(&host).unwrap();
-    let [laptop, phone] = [LAPTOP, PHONE]
-        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let [laptop, phone] =
+        [LAPTOP, PHONE].map(|name| Frontend::dial(worker.address().clone(), name, None).unwrap());
     let key = poll_until("the keymap", || {
         let keymaps = laptop.surfaces().keymaps.0.load_full();
         keymaps.entries.first().map(|entry| entry.id)
@@ -1958,7 +1937,7 @@ fn a_client_goes_on_without_what_it_does_not_know() {
     };
     let WorkerAddress { port, token } = served.address();
     let port = with_news(port, vec![tomorrow(None), tomorrow(Some(7))]);
-    let laptop = Frontend::connect(WorkerAddress { port, token }, LAPTOP, None).unwrap();
+    let laptop = Frontend::dial(WorkerAddress { port, token }, LAPTOP, None).unwrap();
     settle(&laptop);
     served.notice(PROMPT.into());
     assert_eq!(next_notice(&laptop), PROMPT);
@@ -2069,7 +2048,7 @@ fn a_client_gives_up_at_once_on_a_worker_whose_process_ended() {
         port: cable.port,
         ..address
     };
-    let laptop = Frontend::connect(through, LAPTOP, Some(gone)).unwrap();
+    let laptop = Frontend::dial(through, LAPTOP, Some(gone)).unwrap();
     let port = laptop.port();
 
     drop(running);

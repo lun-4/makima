@@ -10,9 +10,7 @@ use std::time::Instant;
 use futures_lite::future::or;
 use makima_agent::actor::{ActorCheckpoint, ActorHistory, ConfigChange, ToolLifecycleTrigger};
 use makima_agent::journal::Draft;
-use makima_agent::manager::{
-    AgentIncarnation, ResidentAgent, SpawnPublication, SpawnRestoration, SubmitOptions,
-};
+use makima_agent::manager::{ResidentAgent, SpawnPublication, SpawnRestoration, SubmitOptions};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::plan_state;
 use makima_agent::session::{AnswerRouter, SessionEventPump};
@@ -32,10 +30,9 @@ use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
-use makima_protocol::input::CompactParams;
 use makima_protocol::method::{
-    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_COMPACT,
-    SESSION_EVENT, SESSION_INPUT, SUBSCRIBE, TOOL_BUF_RESYNC,
+    HELLO, METHODS, QUEUE_REMOVE, Route, SESSION_ADMITTED, SESSION_CANCELLED, SESSION_EVENT,
+    SESSION_INPUT, SUBSCRIBE, TOOL_BUF_RESYNC,
 };
 use makima_protocol::queue::{QueueEntryId, QueueRemoveParams};
 use makima_protocol::rpc::{METHOD_NOT_FOUND, Notification, Outcome, RequestId};
@@ -245,7 +242,6 @@ impl Fixture {
             SessionNews::Agent(envelope) => *envelope,
             SessionNews::Ask(_) => panic!("nobody asked anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
-            SessionNews::Root => panic!("no child reported"),
             SessionNews::Resumed(_) => panic!("the connection was never lost"),
         }
     }
@@ -434,22 +430,10 @@ fn a_prompt_to_a_turn_that_is_about_to_start_starts_nothing(when: PromptWhen) {
     fixture.running(FIRST);
 }
 
-fn compact(fixture: &Fixture, incarnation: AgentIncarnation) -> Result<(), String> {
-    let params = CompactParams {
-        session_id: fixture.client.session_id().to_owned(),
-        agent: incarnation.agent_id,
-        incarnation: Some(wire_incarnation(incarnation)),
-        instructions: None,
-    };
-    let compacting = Asking::of::<SESSION_COMPACT>(&params, |()| ());
-    fixture.client.ask(compacting)
-}
-
 #[test]
 fn a_prompt_behind_a_compaction_starts_nothing() {
     let fixture = Fixture::new(true);
-    let incarnation = fixture.root.incarnation().unwrap();
-    compact(&fixture, incarnation).unwrap();
+    fixture.root.actor().unwrap().push_compact(1, None).unwrap();
     assert!(fixture.input().compaction_pending);
     let admission = fixture.prompt(FIRST, Some(0)).unwrap();
     assert!(!admission.starting);
@@ -530,7 +514,6 @@ fn a_refused_prompt_says_why(wire: bool) {
         ..typed(fixture.root.id(), FIRST)
     });
     assert!(refused.is_err(), "another activation took over");
-    assert!(compact(&fixture, stale).is_err());
     assert!(fixture.actor.latest_ticket().is_none());
 }
 
@@ -1169,7 +1152,7 @@ fn a_hold_counts_until_its_client_ends_it(another_looks: bool) {
     let address = worker.address();
     let cable = Cable::to(address.port);
     let holding = cable.connect(address, FIRST);
-    let other = Frontend::connect(address.clone(), SECOND, None).unwrap();
+    let other = Frontend::dial(address.clone(), SECOND, None).unwrap();
     let port = holding.port().knowing(events, sessions);
     let fixture = Fixture::on(&port, SessionServices::default());
     leased.bind(&fixture);

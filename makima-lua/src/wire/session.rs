@@ -32,14 +32,12 @@ use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::command::{
     CommandNewsParams, FrontendAnswer, FrontendParams, STALE_TARGET_CODE,
 };
-use makima_protocol::event::{
-    RootNewsParams, SessionEvent, SessionEventParams, Subagent, SubagentEntry,
-};
+use makima_protocol::event::{SessionEvent, SessionEventParams, Subagent, SubagentEntry};
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
     COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY,
-    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, Method, SESSION_EVENT, SESSION_HOLD, SESSION_ROOT,
-    SESSION_SYNC, TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
+    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, Method, SESSION_EVENT, SESSION_HOLD, SESSION_SYNC,
+    TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
 };
 #[cfg(test)]
 use makima_protocol::method::{SESSION_ADMITTED, SESSION_CANCELLED};
@@ -59,9 +57,7 @@ use smol::Timer;
 use super::asking::{Asking, SessionCalls, Telling};
 use super::asks::{AskOutlet, AskSource, Asks, Effect, SessionAsks};
 use super::call::{BodySink, HostRequest};
-#[cfg(test)]
-use super::convert::event::actor_event;
-use super::convert::event::{live_tool_buf, root_news, wire_event, wire_subagent, wire_work};
+use super::convert::event::{live_tool_buf, wire_event, wire_subagent, wire_work};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::passed::{Passed, ids_after, is_passed};
@@ -163,8 +159,6 @@ pub(super) struct SessionStream {
     actor: Option<flume::Receiver<ActorEvent>>,
     /// Taken from `actor`, and not sent yet.
     undelivered: VecDeque<ActorEvent>,
-    /// The root agent finished an answer and did not begin the next one.
-    is_between_answers: bool,
     asks: AskOutlet,
     bufs: ToolBufs,
     ready: VecDeque<String>,
@@ -219,7 +213,6 @@ impl SessionStream {
             held: None,
             actor,
             undelivered: VecDeque::new(),
-            is_between_answers: false,
             asks,
             bufs: ToolBufs::default(),
             ready: VecDeque::new(),
@@ -242,7 +235,13 @@ impl SessionStream {
             } else if let Some(effect) = self.asks.try_next() {
                 self.push_ask(effect)?;
             } else if let Some(event) = self.next_undelivered() {
-                self.push_root(event)?;
+                if let ActorEvent::Idle {
+                    settled: Some(settled),
+                    ..
+                } = event
+                {
+                    self.push_settled(settled)?;
+                }
             } else if let Some(Some((key, generation))) = self.bufs.changed.next().now_or_never() {
                 self.push_buffer(&key, generation)?;
             } else if let Some(answer) = self.input.try_answer() {
@@ -499,20 +498,6 @@ impl SessionStream {
         known.or_else(|| self.actor.as_ref()?.try_recv().ok())
     }
 
-    /// Sends the results of children that the root agent read before it began to write. They come on
-    /// a channel of their own, and would be in the middle of its answer or behind it.
-    fn push_deliveries(&mut self) -> Result<(), CodecError> {
-        let news = self.actor.iter().flat_map(flume::Receiver::try_iter);
-        self.undelivered.extend(news);
-        for event in mem::take(&mut self.undelivered) {
-            match event {
-                ActorEvent::Delivery(_) => self.push_root(event)?,
-                event => self.undelivered.push_back(event),
-            }
-        }
-        Ok(())
-    }
-
     /// Sends the records and states first that came before {envelope}.
     fn push_envelope(&mut self, mut envelope: Envelope) -> Result<(), CodecError> {
         if envelope.ask().is_some() {
@@ -524,13 +509,6 @@ impl SessionStream {
             && let Some(next) = self.next_envelope()
         {
             self.held = merge_delta(&mut envelope, next);
-        }
-        if envelope.subagent.is_none() {
-            if matches!(envelope.event, AgentEvent::TurnComplete(_)) {
-                self.is_between_answers = true;
-            } else if is_delta(&envelope.event) && mem::take(&mut self.is_between_answers) {
-                self.push_deliveries()?;
-            }
         }
         self.push_changes()?;
         let Envelope {
@@ -563,25 +541,6 @@ impl SessionStream {
                 work: identity.map(wire_work),
                 subagent,
             })?);
-        Ok(())
-    }
-
-    fn push_root(&mut self, event: ActorEvent) -> Result<(), CodecError> {
-        if let ActorEvent::Idle {
-            settled: Some(settled),
-            ..
-        } = event
-        {
-            return self.push_settled(settled);
-        }
-        if let Some(news) = root_news(event)? {
-            self.push_changes()?;
-            self.ready
-                .push_back(notice::<SESSION_ROOT>(&RootNewsParams {
-                    session_id: self.session_id.clone(),
-                    news,
-                })?);
-        }
         Ok(())
     }
 
@@ -1101,10 +1060,6 @@ impl SessionReceiver {
             SESSION_EVENT => {
                 let params = read::<SESSION_EVENT>(params)?;
                 self.told = Some(Passed::Event(Box::new(params)));
-            }
-            SESSION_ROOT => {
-                #[cfg(test)]
-                actor_event(read::<SESSION_ROOT>(params)?.news).map(|_| self.hand(Passed::Root))?;
             }
             TOOL_BUF => self.hand(Passed::Buffer(Box::new(read::<TOOL_BUF>(params)?))),
             #[cfg(test)]

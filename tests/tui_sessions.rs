@@ -25,7 +25,7 @@ use std::time::Duration;
 use std::{io, thread};
 
 use makima_domain::id::MakimaId;
-use makima_lua::{Frontend, OpenParams, OpenReason, OpenSession, WorkerAddress};
+use makima_lua::{Dial, Frontend, OpenParams, OpenReason, OpenSession, WorkerAddress};
 use makima_protocol::hello::{
     HelloParams, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WRONG_TOKEN, WorkerToken,
 };
@@ -770,8 +770,9 @@ fn a_worker_saves_and_releases_when_it_has_to_leave(connected: bool, left: Left)
     let address = worker.address();
     let client = connected.then(|| {
         let (session, owner) = open_as_owner(&address);
-        let frontend = Frontend::connect(address, "test", None).unwrap();
-        (session, owner, frontend)
+        let (running, gone) = flume::bounded(0);
+        let frontend = Frontend::through(Arc::new(Dial::new(address, "test")), gone).unwrap();
+        (session, owner, frontend, running)
     });
 
     let stdin = worker.child.stdin.take();
@@ -787,7 +788,7 @@ fn a_worker_saves_and_releases_when_it_has_to_leave(connected: bool, left: Left)
     }
 
     assert!(worker.wait().success());
-    if let Some((session, _owner, _frontend)) = client {
+    if let Some((session, _owner, _frontend, _running)) = client {
         assert!(home.is_released(session));
     }
 }

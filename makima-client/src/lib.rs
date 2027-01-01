@@ -51,6 +51,9 @@ pub use self::{
     states::Latest,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+pub use self::journal::answer_models;
+
 #[cfg(test)]
 #[path = "../tests/journal/journals.rs"]
 mod journals;

@@ -18,17 +18,6 @@ pub const RAN_ALREADY: &str = "Too late: the agent has this already";
 pub const FIELD_IN_USE: &str = "Send or clear what you are writing first";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueListParams {
-    pub session_id: String,
-    pub agent: AgentId,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueList {
-    pub entries: Vec<QueueEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub id: QueueEntryId,
     #[serde(flatten)]

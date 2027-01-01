@@ -284,11 +284,6 @@ export type CompactionStatus =
   | "failed"
   | "cancelled";
 
-export type RootNewsParams = { session_id: string; news: RootNews };
-
-export type RootNews =
-  | { type: "delivered"; label?: string; result: unknown; turn: TurnId };
-
 export type FilesListParams = { walk: number; dir: string; limit: number };
 
 export type FilesList = { paths: Array<string>; done: boolean };
@@ -387,8 +382,6 @@ export type Cancelled = { session_id: string; agent: AgentId; outcome: CancelOut
 export type CancelOutcome =
   | { fence: number }
   | { refused: string };
-
-export type CompactParams = { session_id: string; agent: AgentId; incarnation?: Incarnation; instructions?: string };
 
 export type BackgroundParams = { session_id: string; agent?: AgentId };
 
@@ -535,8 +528,6 @@ export const JOURNAL_SAVED = "_makima/journal/saved";
 
 export const SESSION_EVENT = "_makima/session/event";
 
-export const SESSION_ROOT = "_makima/session/root";
-
 export const SESSION_SYNC = "_makima/session/sync";
 
 export const SESSION_FLUSH = "_makima/session/flush";
@@ -567,8 +558,6 @@ export const SESSION_CANCELLED = "_makima/session/cancelled";
 
 export const SESSION_STOP = "_makima/session/stop";
 
-export const SESSION_COMPACT = "_makima/session/compact";
-
 export const SESSION_BACKGROUND = "_makima/session/background";
 
 export const SESSION_WAKE = "_makima/session/wake";
@@ -598,8 +587,6 @@ export const LOGIN_ANSWER = "_makima/session/login/answer";
 export const LOGIN_CANCEL = "_makima/session/login/cancel";
 
 export const LOGIN_NEWS = "_makima/session/login/news";
-
-export const QUEUE_LIST = "_makima/queue/list";
 
 export const QUEUE_REMOVE = "_makima/queue/remove";
 
@@ -797,10 +784,6 @@ export const GOES_IN_WITH_NEXT_MESSAGE = "Goes in with your next message";
 export const RAN_ALREADY = "Too late: the agent has this already";
 
 export const FIELD_IN_USE = "Send or clear what you are writing first";
-
-export type QueueListParams = { session_id: string; agent: AgentId };
-
-export type QueueList = { entries: Array<QueueEntry> };
 
 export type QueueEntry = { id: QueueEntryId; goes_in?: GoesIn } & QueueEntryKind;
 
@@ -1353,12 +1336,10 @@ export type Requests = {
   "_makima/session/plan": PlanParams;
   "_makima/session/plan/read": PlanReadParams;
   "_makima/session/plan/approve": ApproveParams;
-  "_makima/session/compact": CompactParams;
   "_makima/session/background": BackgroundParams;
   "_makima/session/wake": WakeParams;
   "_makima/session/rewind": RewindParams;
   "_makima/session/rewind/commit": RewindCommit;
-  "_makima/queue/list": QueueListParams;
   "_makima/queue/remove": QueueRemoveParams;
   "_makima/tool/body": ToolBodyParams;
   "_makima/tool/headers": ToolHeadersParams;
@@ -1398,12 +1379,10 @@ export type Answers = {
   "_makima/session/plan": null;
   "_makima/session/plan/read": PlanContent;
   "_makima/session/plan/approve": Approved;
-  "_makima/session/compact": null;
   "_makima/session/background": BackgroundResult;
   "_makima/session/wake": null;
   "_makima/session/rewind": RewindOffer;
   "_makima/session/rewind/commit": RewindResult;
-  "_makima/queue/list": QueueList;
   "_makima/queue/remove": QueueRemoveResult;
   "_makima/tool/body": ToolBody;
   "_makima/tool/headers": ToolHeaders;
@@ -1480,7 +1459,6 @@ export type News = {
   "_makima/journal": JournalEvent;
   "_makima/journal/saved": JournalSaved;
   "_makima/session/event": SessionEventParams;
-  "_makima/session/root": RootNewsParams;
   "_makima/session/input": InputState;
   "_makima/session/config": ConfigState;
   "_makima/session/state": SessionState;

@@ -65,8 +65,8 @@ const LOOKS_EVERY: Duration = Duration::from_secs(2);
 const MOST_LATE: usize = 32;
 pub(super) const TOO_LARGE: &str = "too large to send";
 const NO_COPY: &str = "no local copy to edit";
-/// Before each attempt to get back to a worker. The frontend waits meanwhile,
-/// so it gives up after a few seconds.
+/// Before each attempt to get back to a worker, and then the last one for every
+/// further attempt.
 const REDIAL_DELAYS: [Duration; 7] = [
     Duration::ZERO,
     Duration::from_millis(100),
@@ -81,11 +81,13 @@ const REDIAL_DELAYS: [Duration; 7] = [
 const SLOWEST_LINK: f64 = 65_536.0;
 
 const NO_SIGN_OF_LIFE: &str = "it does not answer";
+/// Workers up to 0.8 send it, on what a subagent gave the main agent, and no client reads it.
+const OLDER_ROOT_NEWS: &str = "_makima/session/root";
 const HUNG_UP: &str = "the connection was lost";
 
 pub(super) struct Client {
     worker: Peer,
-    /// Gets back to a worker behind a socket.
+    /// Gets back to a worker behind a passage.
     dialer: Option<Arc<Dialer>>,
     /// Since when an answer is due from a worker behind a passage without a
     /// word from it.
@@ -359,11 +361,7 @@ impl Client {
             && self.passed.is_empty()
             && self.saving.is_empty()
             && self.resuming.is_empty());
-        let minds = self
-            .dialer
-            .as_ref()
-            .is_some_and(|dialer| dialer.is_passage());
-        if !(minds && is_due) {
+        if !(self.dialer.is_some() && is_due) {
             self.silent = None;
         } else if heard || self.silent.is_none() {
             self.listen(false);
@@ -411,11 +409,11 @@ impl Client {
         for (_, window) in self.windows.drain() {
             let _ = window.commands.send(WinCommand::Close);
         }
-        let last = REDIAL_DELAYS.last().filter(|_| dialer.is_passage());
-        while let Some(delay) = REDIAL_DELAYS.get(self.redials).or(last) {
+        loop {
+            let delay = REDIAL_DELAYS[self.redials.min(REDIAL_DELAYS.len() - 1)];
             self.redials += 1;
             let mut dialing = pin!(async {
-                Timer::after(*delay).await;
+                Timer::after(delay).await;
                 dialer.dial().await
             });
             let dialed = loop {
@@ -431,9 +429,6 @@ impl Client {
                     },
                 );
                 let call = async {
-                    if !dialer.is_passage() {
-                        return pending().await;
-                    }
                     let call = self.calls.next().await;
                     call.map_or(Dialed::Over, Dialed::Call)
                 };
@@ -452,18 +447,12 @@ impl Client {
                     self.delivered.set(Instant::now());
                     return true;
                 }
-                Some(Err(error @ DialError::Refused(_))) => {
-                    tracing::error!(%error, "leaving the worker");
-                    return false;
-                }
                 Some(Err(error)) => {
                     tracing::warn!(%error, attempt = self.redials, "the worker is not back yet");
                 }
                 None => return false,
             }
         }
-        tracing::error!("the worker did not come back, leaving it");
-        false
     }
 
     /// Tells a worker that is back what it forgot, and goes on with every
@@ -1020,6 +1009,7 @@ impl Client {
                     tracing::warn!(?action, "action needs a request to answer");
                 }
             },
+            OLDER_ROOT_NEWS => {}
             name => match method::find(name).map(|method| method.route) {
                 Some(Route::FromSession) => {
                     return self.on_session_notification(name, params, bytes);

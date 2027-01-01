@@ -63,8 +63,6 @@ pub(super) enum SessionNews {
     Agent(Box<Envelope>),
     Ask(AskNews),
     Command(CommandEvent),
-    /// What the root agent did besides.
-    Root,
     /// The connection was lost and is back, and events in between were missed.
     Resumed(Box<RunningCalls>),
 }
@@ -152,7 +150,6 @@ impl Typed {
                     client.tell(resync);
                 }
             }
-            Passed::Root => self.news.push_back(SessionNews::Root),
             Passed::Command(event) => self.news.push_back(SessionNews::Command(*event)),
             Passed::Journal(message) => {
                 self.has_changed |= matches!(&*message, JournalMessage::Live(record) if record["t"] != DRAFT_RECORD);

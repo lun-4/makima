@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_lite::future::or;
-use makima_agent::actor::{
-    ActorEvent, ChildDelivery, CompactionStatus, DeliveryEvent, DeliveryStatus, TurnResult,
-};
+use makima_agent::actor::CompactionStatus;
 use makima_agent::journal::{JournalCommit, JournalMessage};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
@@ -207,62 +205,6 @@ fn model() -> ModelId {
 
 fn snapshot() -> BufferSnapshot {
     BufferSnapshot::plain_text(TEXT.into())
-}
-
-fn delivery() -> ActorEvent {
-    let outcome = TurnOutcome::completed(
-        AgentId::generate(),
-        TurnId::generate(),
-        TokenUsage::default(),
-        1,
-        DoneReason::EndTurn,
-    );
-    ActorEvent::Delivery(DeliveryEvent {
-        delivery: Arc::new(ChildDelivery {
-            label: None,
-            result: TurnResult {
-                outcome,
-                text: TEXT.to_owned(),
-                output: Vec::new(),
-                provenance: Default::default(),
-                duration_ms: 0,
-                background_calls: Vec::new(),
-            },
-        }),
-        status: DeliveryStatus::Executed {
-            parent_turn_id: TurnId::generate(),
-        },
-    })
-}
-
-/// The two come from the agent on channels of their own, and all is there before anybody reads.
-#[test]
-fn a_result_of_a_child_comes_between_the_answers() {
-    let session = Fixture::new(false).open(SESSION);
-    let (actor, news) = flume::unbounded();
-    session.client.replace_actor_events_for_test(news);
-    let text = || AgentEvent::TextDelta {
-        text: TEXT.to_owned(),
-    };
-    let complete = events()
-        .into_iter()
-        .find(|event| matches!(event, AgentEvent::TurnComplete(_)));
-    for event in [text(), text(), complete.unwrap(), text(), text()] {
-        session.send(event);
-    }
-    actor.send(delivery()).unwrap();
-    let told = std::iter::from_fn(|| session.client.try_next()).map(|news| match news {
-        SessionNews::Agent(envelope) => match envelope.event {
-            AgentEvent::TextDelta { .. } => "text",
-            AgentEvent::TurnComplete(_) => "complete",
-            event => panic!("{event:?}"),
-        },
-        SessionNews::Root => "result",
-        _ => panic!("nothing else happened"),
-    });
-    let mut told: Vec<&str> = told.collect();
-    told.dedup();
-    assert_eq!(told, ["text", "complete", "result", "text"]);
 }
 
 fn events() -> Vec<AgentEvent> {

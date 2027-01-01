@@ -16,11 +16,12 @@ use makima_agent::{
         TOOL_SEARCH_TOOL_NAME,
         test_support::{stub_session_with_result, stub_upfront_session_with_result},
     },
-    message_labels::MessageConfigs,
     permissions::{PermissionCheck, PermissionSnapshot},
     session::coordinator::SessionCoordinatorHandle,
+    test_util::replayed_records,
     tools::{BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, ToolContext},
 };
+use makima_client::answer_models;
 use makima_commands::CommandInvocation;
 use makima_config::ToolKey;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -48,6 +49,7 @@ const PLUGIN: &str = "restart_probe";
 const TOOL: &str = "restart_probe";
 const SAVED_MESSAGE: &str = "published before restart";
 const UNSAVED_MESSAGE: &str = "unpublished before restart";
+const ANSWER: &str = "answered";
 const FILE_BODY: &str = "Lua file survives VM replacement";
 const FILE_NAME: &str = "plugin-data.txt";
 const PLUGIN_SOURCE: &str = r#"
@@ -1028,20 +1030,25 @@ fn durable_child_model_change_publishes_prepared_journal_without_reacquiring_it(
     );
 }
 
-/// The model each of the root's messages is labelled with, oldest first.
-fn root_message_models(host: &RestartHost) -> Vec<String> {
-    let root = host.root.target.id();
-    let snapshot = host.manager.journal().snapshot();
-    let configs = MessageConfigs::project(&snapshot);
-    snapshot.histories[&root]
-        .ids
+/// The model each of the root's answers is labelled with, oldest first.
+fn root_answer_models(host: &RestartHost) -> Vec<Option<String>> {
+    let root = host.root.target.id().to_string();
+    let records = replayed_records(&host.manager.journal());
+    let answers = answer_models(records.iter().map(String::as_str), &root);
+    answers.into_iter().map(|(_, model)| model).collect()
+}
+
+/// The generation of the root's last setup.
+fn last_setup(host: &RestartHost) -> Option<u64> {
+    let root = json!(host.root.target.id());
+    let records = replayed_records(&host.manager.journal());
+    let records = records
         .iter()
-        .map(|id| {
-            let config = configs.message(root, *id).unwrap();
-            let recorded = configs.config(root, config).unwrap();
-            recorded.config.model.to_string()
-        })
-        .collect()
+        .map(|it| serde_json::from_str::<Value>(it).unwrap());
+    let setups = records.filter(|it| {
+        it["t"] == "state" && it["d"]["agent"] == root && it["d"]["change"]["kind"] == "config"
+    });
+    setups.last().and_then(|it| it["d"]["generation"].as_u64())
 }
 
 /// Model discovery refines details a config does not record, so the root's
@@ -1061,7 +1068,7 @@ fn messages_keep_their_model_when_it_changes_after_a_restart() {
         Arc::new(InMemoryFs::new()),
         Vec::new(),
         RestartProvider::new(Vec::new()),
-        Arc::new(|_| Box::pin(std::future::ready(()))),
+        Arc::new(|_| Box::pin(std::future::ready(Some(ANSWER.into())))),
     );
     let coordinator = || SessionCoordinatorHandle::resolve(session.id).unwrap();
     let generation = |host: &RestartHost| {
@@ -1099,10 +1106,7 @@ fn messages_keep_their_model_when_it_changes_after_a_restart() {
     smol::block_on(bounded(operation.commit_when_ready(Some(refresh)))).unwrap();
     run_turn(&host);
     let before = generation(&host);
-    let root = host.root.target.id();
-    let configs = MessageConfigs::project(&host.manager.journal().snapshot());
-    let recorded = configs.config(root, configs.live(root).unwrap()).unwrap();
-    assert!(recorded.generation < before);
+    assert!(last_setup(&host).unwrap() < before);
 
     let host = host.restart_host(dir.path());
     assert_eq!(generation(&host), before);
@@ -1111,10 +1115,10 @@ fn messages_keep_their_model_when_it_changes_after_a_restart() {
     assert!(generation(&host) > before);
     run_turn(&host);
 
-    let expected = [CHILD_MODEL, UPDATED_CHILD_MODEL];
-    assert_eq!(root_message_models(&host), expected);
+    let expected = [CHILD_MODEL, UPDATED_CHILD_MODEL].map(|it| Some(it.to_owned()));
+    assert_eq!(root_answer_models(&host), expected);
     let host = host.restart_host(dir.path());
-    assert_eq!(root_message_models(&host), expected);
+    assert_eq!(root_answer_models(&host), expected);
 }
 
 #[test]
@@ -2052,7 +2056,7 @@ fn restart_with_blocked_tool_withholds_it_from_saved_child(
         ],
         RestartOptions {
             // A fork reports to the root, whose turns must end for a restart.
-            root_turn: Some(Arc::new(|_| Box::pin(async {}))),
+            root_turn: Some(Arc::new(|_| Box::pin(async { None }))),
             ..Default::default()
         },
     );
@@ -2233,7 +2237,7 @@ fn resume_with_and_without_block(
         RestartOptions {
             mcp: Some(stub(&tools, MCP_FRESH_REPLY)),
             // A fork reports to the root, whose turns must end for a restart.
-            root_turn: Some(Arc::new(|_| Box::pin(async {}))),
+            root_turn: Some(Arc::new(|_| Box::pin(async { None }))),
             ..Default::default()
         },
     );

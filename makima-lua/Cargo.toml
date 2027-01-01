@@ -108,6 +108,7 @@ rustix = { workspace = true }
 base64 = { workspace = true }
 criterion = { workspace = true }
 image = { workspace = true }
+makima-client = { workspace = true, features = ["test-support"] }
 makima-plugins = { workspace = true }
 makima-storage = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }

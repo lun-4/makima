@@ -5,9 +5,9 @@ use crate::{
     agent::History,
     calls::{INTERRUPTED_TEXT, saved_end},
     journal::{Head, JournalChange, JournalCommit, JournalMessage, JournalReplica},
-    message_labels::MessageConfigs,
-    test_util::stored_records,
+    test_util::{replayed_records, stored_records},
 };
+use makima_client::answer_models;
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
 use makima_providers::{ModelInfo, test_util::offline_registry};
@@ -1393,6 +1393,7 @@ fn fork_leaves_the_drafts_of_subagents_behind() {
 /// recorded, and its messages still find that config.
 #[test]
 fn legacy_queued_turn_is_labelled_with_the_restored_config() {
+    const ANSWER: &str = "answered";
     let tmp = TempDir::new().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     let opening = open_session(
@@ -1417,11 +1418,16 @@ fn legacy_queued_turn_is_labelled_with_the_restored_config() {
     let journal = recovered.journal();
     let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
     history.append_turn_input(turn, vec![Message::user(LEGACY_QUEUED[0].into())]);
-    let snapshot = journal.snapshot();
-    let configs = MessageConfigs::project(&snapshot);
-    let label = configs.message(root, snapshot.histories[&root].ids[0]);
-    let config = label.and_then(|seq| configs.config(root, seq));
-    assert_eq!(config.unwrap().config.model.to_string(), MODEL);
+    history.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: ANSWER.into(),
+        }],
+        ..Default::default()
+    });
+    let records = replayed_records(&journal);
+    let answers = answer_models(records.iter().map(String::as_str), &root.to_string());
+    assert_eq!(answers, [(ANSWER.into(), Some(MODEL.into()))]);
 }
 
 #[test]
