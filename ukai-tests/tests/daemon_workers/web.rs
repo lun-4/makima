@@ -205,6 +205,45 @@ fn a_message_waits_for_its_picture(leaves: bool) {
     desk.stop();
 }
 
+/// Not a phone, so both ways to write here again work.
+#[test_case(false ; "with the button")]
+#[test_case(true ; "with escape")]
+fn the_page_writes_here_again_behind_a_new_that_never_ends(escapes: bool) {
+    const NEVER_NEW: &str = r#"makima.api.register_command({
+  name = "new", tui_only = false, description = "Never ends",
+  handler = function()
+    makima.notify("this one never ends")
+    while true do makima.async.sleep(60000) end
+  end,
+})"#;
+    const WRITE_HERE: &str = "Write here";
+    let mut desk = Machine::new();
+    desk.home.set_init(NEVER_NEW);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/new");
+    page.wait_for_text("this one never ends");
+    page.wait_for_text(WRITE_HERE);
+    match escapes {
+        true => {
+            page.click("Message");
+            page.press("Escape");
+        }
+        false => page.click(WRITE_HERE),
+    }
+    page.wait_until_gone(WRITE_HERE);
+    send(&page, "later");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("later"), "{}", turn.request);
+    turn.finish(ANSWER);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// Each tab saves all drafts of the browser at once, and hears what the other one saved.
 #[test]
 fn two_tabs_keep_the_drafts_of_both() {

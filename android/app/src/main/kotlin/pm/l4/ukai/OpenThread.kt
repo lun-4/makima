@@ -152,6 +152,9 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun cancel() = act(ThreadAction.Stop)
 
+    /** Writes to this thread again instead of the one that a /new may open. */
+    fun stay() = act(ThreadAction.Stay)
+
     /** Stops the agent that asks, which may be another one than the one on screen. */
     fun cancel(ask: Ask.Other) = act(ThreadAction.StopAsker(ask.id))
 

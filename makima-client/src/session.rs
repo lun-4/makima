@@ -128,9 +128,9 @@ const OF_WHOEVER_LEFT: [&str; 4] = [
 ];
 const LEFT: &str = "The user left the {it}";
 const ONLY_CD: &str = "Only /cd can change the working directory";
-/// Behind the command, which the user typed.
-const WAITS_TO_LEAVE: &str =
-    "may open another {it}, and the message is for that one. Esc to send it here";
+/// Behind the command, which the user typed. How to write here instead is up to each screen, as not
+/// all have an Esc.
+const WAITS_TO_LEAVE: &str = "may open another {it}, and the message is for that one";
 /// Behind the command too.
 const PICTURE_STAYS: &str =
     "may open another {it}, and only the text goes there. The picture stays in this one";

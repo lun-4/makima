@@ -8,7 +8,7 @@
     {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"input": [{"type": "text", "text": "/new"}]}}},
     {"user": "send", "text": "later"},
     {"see": {"thread": {"leaving": "/new", "draft": {"text": "later"}}}},
-    {"see": {"notices": [{"text": "/new may open another thread, and the message is for that one. Esc to send it here", "is_error": false}]}},
+    {"see": {"notices": [{"text": "/new may open another thread, and the message is for that one", "is_error": false}]}},
     {"user": "stay"},
     {"see_no": "thread.leaving"},
     {"user": "send"},
