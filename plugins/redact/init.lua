@@ -49,10 +49,17 @@ local function each_text(value, fn)
 end
 
 local function hide_output(prev, output, ctx)
+  local holds_key = false
   each_text(output, function(text)
     secrets:learn_from(text)
+    holds_key = holds_key or redactor.holds_private_key(text)
     return text
   end)
+  -- The chat builds a view again from its state, and `read` keeps one string
+  -- for each line there, so only the first line of a key would be hidden.
+  if holds_key then
+    output.state = nil
+  end
   each_text(output, function(text)
     return secrets:hide(text)
   end)

@@ -13,6 +13,8 @@ const UNKNOWN: &str = "no longer knows the secret";
 const SAME: &str = "same";
 const KEPT: &str = "kept";
 const SWAPPED: &str = "swapped";
+const PRIVATE_KEY_BODY: &str = "b3BlbnNzaC1rZXktdjEAAAAA";
+const PRIVATE_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
 
 fn redacting_host() -> (Arc<ToolRegistry>, PluginHost) {
     let redact = PluginFileConfig {
@@ -86,6 +88,22 @@ fn a_secret_is_usable_without_being_seen() {
     assert!(output.contains(SAME), "{output}");
     assert!(output.contains(PLACEHOLDER_START), "{output}");
     assert!(!output.contains(SECRET), "{output}");
+}
+
+#[test]
+fn the_chat_shows_no_line_of_a_private_key() {
+    let (reg, _host) = redacting_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("id_ed25519");
+    fs::write(&path, PRIVATE_KEY).unwrap();
+
+    let read = dispatch(
+        &reg,
+        "read",
+        json!({ "path": path, "offset": 1, "limit": 10 }),
+    );
+    let output = serde_json::to_string(&read.output).unwrap();
+    assert!(!output.contains(PRIVATE_KEY_BODY), "{output}");
 }
 
 #[test_case::test_case("bash", json!({ "command": format!("echo {UNKNOWN_PLACEHOLDER}") }) ; "bash")]
