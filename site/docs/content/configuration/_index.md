@@ -235,7 +235,7 @@ Each plugin checks its own options at startup. A typo, a wrong type, or an unkno
 
 The edit plugin's extra tools are options too: `plugins.edit = { multiedit = false, edit_lines = true }`. The old `tools` table is gone. If your config still uses it, Makima stops at startup and shows you the new form.
 
-The `keep_awake` plugin stops the system from sleeping while agents work, from the thirtieth second of a turn until the last agent rests. A session that waits for you does not count, as long as the makima TUI shows it: a ukai thread that asks with no makima open keeps the machine awake until its agents rest ([#623](https://github.com/lun-4/makima/issues/623)). It is on like the others, and `keep_awake = { enabled = false }` lets the machine sleep as before.
+The `keep_awake` plugin stops the system from sleeping while agents work, from the thirtieth second of a turn until the last agent rests. A session that waits for you does not count, as long as the makima TUI shows it: a ukai thread that asks with no makima open keeps the machine awake until its agents rest. It is on like the others, and `keep_awake = { enabled = false }` lets the machine sleep as before.
 
 This table is for bundled plugins only. Your own plugins go in `~/.config/makima/lua/`, see [Plugins](/docs/plugins/).
 
