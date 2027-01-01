@@ -1657,6 +1657,9 @@ fn a_crashed_worker_is_replaced_by_the_next_client() {
 /// Nobody knows of the thread, so its worker has to go.
 #[test]
 fn a_thread_that_cannot_be_recorded_leaves_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     let host = Host::start(&home.place);
     let store = UkaiStore::open(&home.place.ukai()).unwrap();
