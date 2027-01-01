@@ -13,7 +13,7 @@
     {"user": "history"},
     {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history", "limit": 100}}, "as": "list"},
     {"see": {"thread": {"dialog": {"kind": "history", "options": [], "is_waiting": true}}}},
-    {"on": "thread", "answer": "list", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second\nand more"}, {"id": 3, "text": "the third"}]}},
+    {"on": "thread", "answer": "list", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second\nand more"}, {"id": 3, "text": "the third"}, {"id": 4, "text": "/history"}]}},
     {"see": {"thread": {"dialog": {"kind": "history", "removes": true, "is_waiting": false, "options": [{"label": "the third", "detail": null}, {"label": "the second", "detail": "+1 line"}, {"label": "the first"}]}}}},
     {"user": "remove", "option": "the third"},
     {"on": "thread", "expect": {"method": "_makima/state/set", "params": {"type": "remove_input_history", "id": 3}}, "as": "removed"},

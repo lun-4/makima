@@ -57,6 +57,8 @@ const SERVERS_TITLE: &str = "MCP servers";
 const NO_SERVERS: &str = "No MCP servers are configured.";
 const HISTORY_TITLE: &str = "Prompt history";
 const NO_PROMPTS: &str = "No prompts yet";
+/// It goes into the history as every command that is typed, and is left out of the list.
+const HISTORY_COMMAND: &str = "/history";
 const UNREAD_PROMPTS: &str =
     "The prompts of that machine cannot be read here. It may run another build.";
 const BETWEEN: &str = "\n\n";
@@ -797,10 +799,11 @@ impl Dialogs {
         self.todos.push(Do::Ask(listed, Asked::History));
     }
 
-    fn listed(&mut self, out: &mut Out, entries: Vec<HistoryEntry>) {
+    fn listed(&mut self, out: &mut Out, mut entries: Vec<HistoryEntry>) {
         let Some(Open::History(listed)) = &mut self.open else {
             return;
         };
+        entries.retain(|entry| entry.text != HISTORY_COMMAND);
         if entries.is_empty() {
             out.notice(NO_PROMPTS.to_owned(), false);
             return self.close();
