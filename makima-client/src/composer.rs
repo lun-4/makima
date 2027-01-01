@@ -898,6 +898,19 @@ mod tests {
     }
 
     #[test]
+    fn pictures_of_the_draft_stay_when_the_earlier_message_changes() {
+        let mut out = Out::default();
+        let mut composer = typing(TYPED);
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.attached(&mut out, 1, DATA.to_owned());
+        composer.remembers(vec!["a".to_owned()]);
+        composer.recall(true);
+        write(&mut composer, "a!");
+        let sent = composer.take(MAIN);
+        assert_eq!((sent.text.as_str(), sent.pictures.len()), ("a!", 1));
+    }
+
+    #[test]
     fn earlier_messages_give_the_field_back() {
         let mut composer = typing(TYPED);
         composer.remembers(vec!["a".to_owned(), "b".to_owned()]);
