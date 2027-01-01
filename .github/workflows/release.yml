@@ -138,9 +138,11 @@ jobs:
       - name: Install Rust toolchain
         run: rustup target add ${{ matrix.target }}
 
+      # A rehearsal would save an LTO build under a key that no release uses.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}-${{ github.ref_name }}
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Build
         run: cargo build --profile release-lto --target ${{ matrix.target }}
