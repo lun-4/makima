@@ -1309,6 +1309,7 @@ pub struct Following {
 pub struct Replayed(flume::Receiver<Result<(), String>>);
 
 impl Replayed {
+    #[cfg(debug_assertions)]
     pub(super) fn already() -> Self {
         let (reply, answer) = flume::bounded(1);
         let _ = reply.send(Ok(()));
