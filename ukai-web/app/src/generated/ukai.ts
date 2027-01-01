@@ -51,6 +51,8 @@ export type Requests = {
   "_ukai/threads/take": { thread: GivenThread };
   "_ukai/web/login": Record<string, never>;
   "_ukai/web/logout": Record<string, never>;
+  "_ukai/web/logins": Record<string, never>;
+  "_ukai/web/end_login": { login: string | null };
   "_ukai/plugins/list": Record<string, never>;
   "_ukai/plugins/reload": Record<string, never>;
   "_ukai/plugins/use_defaults": Record<string, never>;
@@ -87,6 +89,8 @@ export type Answers = {
   "_ukai/threads/take": null;
   "_ukai/web/login": string;
   "_ukai/web/logout": null;
+  "_ukai/web/logins": Array<BrowserLogin>;
+  "_ukai/web/end_login": null;
   "_ukai/plugins/list": PluginsInfo;
   "_ukai/plugins/reload": null;
   "_ukai/plugins/use_defaults": null;
@@ -100,6 +104,8 @@ export type GivenThread = { session: string; cwd: string; flags: Array<string>; 
 export type FirstRun = { flags: Array<string>; env: Record<string, string> };
 
 export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean; problem?: string };
+
+export type BrowserLogin = { id: string; since_ms: number | null; online: boolean };
 
 export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
 

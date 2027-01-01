@@ -16,9 +16,9 @@ use makima_ui::format_size;
 use ukai_client::{Client, ClientError, Failure, dirs};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
-    Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact, StartedThread, ThreadInfo,
-    ThreadState, TransferState, ask,
+    BrowserLogin, CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message,
+    NewThread, NodeInfo, Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact,
+    StartedThread, ThreadInfo, ThreadState, TransferState, ask,
 };
 use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
@@ -46,6 +46,9 @@ pub const DEFAULTS_MSG: &str = "going on without ukai.luau; workers start withou
 pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
 pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
 pub const LOGGED_OUT_MSG: &str = "every browser of this machine has to log in again";
+pub const LOGIN_ENDED_MSG: &str = "that browser has to log in again";
+pub const NO_LOGINS_MSG: &str = "no browser of this machine is logged in";
+pub const ONLINE: &str = "online";
 pub const EXPORTED_MSG: &str =
     "put these on an https:// server, and tell the daemon where with --phone-page";
 pub const FOLDER_GONE_MSG: &str = "the folder is gone, so the thread can only be read";
@@ -79,9 +82,26 @@ pub fn run(
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         Command::Check | Command::Daemon(_) => {}
-        Command::Web { log_out: true, .. } => {
+        Command::Web {
+            log_out: Some(None),
+            ..
+        } => {
             client.request(ask::LogOutBrowsers {})?;
             writeln!(out, "{LOGGED_OUT_MSG}")?;
+        }
+        Command::Web {
+            log_out: Some(login),
+            ..
+        } => {
+            client.request(ask::EndBrowserLogin { login })?;
+            writeln!(out, "{LOGIN_ENDED_MSG}")?;
+        }
+        Command::Web { logins: true, .. } => {
+            let logins = client.request(ask::ListBrowserLogins {})?;
+            if logins.is_empty() {
+                writeln!(out, "{NO_LOGINS_MSG}")?;
+            }
+            print_lines(&mut out, logins.iter().map(login_line))?;
         }
         Command::Web { .. } => {
             let address = client.request(ask::LogInBrowser {})?;
@@ -782,12 +802,28 @@ fn place_line(place: &Place, nodes: &[NodeInfo]) -> String {
     format!("{}:{}", name_of(&place.machine, nodes), place.path)
 }
 
-fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
-    let date = i64::try_from(copy.copied_at_ms)
+fn date_of(ms: u64) -> String {
+    let date = i64::try_from(ms)
         .ok()
         .and_then(|at| Timestamp::from_millisecond(at).ok())
         .map(|at| at.to_zoned(TimeZone::system()).strftime(DATE_FORMAT));
-    let date = date.map_or_else(String::new, |date| date.to_string());
+    date.map_or_else(String::new, |date| date.to_string())
+}
+
+fn login_line(login: &BrowserLogin) -> String {
+    let since = login
+        .since_ms
+        .map_or_else(String::new, |ms| format!("  since {}", date_of(ms)));
+    let online = if login.online {
+        format!("  {ONLINE}")
+    } else {
+        String::new()
+    };
+    format!("{}{since}{online}", login.id)
+}
+
+fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
+    let date = date_of(copy.copied_at_ms);
     format!(
         "{}  copied {date} from {}",
         place_line(&copy.place, nodes),

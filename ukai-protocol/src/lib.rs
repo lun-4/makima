@@ -91,7 +91,7 @@ macro_rules! requests {
         /// Every [`Request`] as a type of its own, which knows its answer.
         pub mod ask {
             use super::{
-                Asks, CommandInfo, CopyPlan, GivenThread, Enrolled, Invitation, Message, ModelInfo, NewThread,
+                Asks, BrowserLogin, CommandInfo, CopyPlan, GivenThread, Enrolled, Invitation, Message, ModelInfo, NewThread,
                 NodeInfo, PluginsInfo, ProjectInfo, Records, Request,
                 RevocationImpact, Route, StartedThread, ThreadInfo,
             };
@@ -214,6 +214,10 @@ requests! {
     "_ukai/web/login" => LogInBrowser {} -> String;
     // Every browser of this machine has to log in again.
     "_ukai/web/logout" => LogOutBrowsers {} -> ();
+    "_ukai/web/logins" => ListBrowserLogins {} -> Vec<BrowserLogin>;
+    // That browser has to log in again, and the others stay. Without `login`, it is the browser
+    // that asks.
+    "_ukai/web/end_login" => EndBrowserLogin { login: Option<String> } -> ();
     "_ukai/plugins/list" => ListPlugins {} -> PluginsInfo;
     // Fails, and changes nothing, when what the files say cannot run.
     "_ukai/plugins/reload" => ReloadPlugins {} -> (), Slow;
@@ -267,6 +271,16 @@ pub struct NodeInfo {
     /// Why nothing can be asked of it although it is connected. It counts as offline then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// What a browser of this machine got for a login address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BrowserLogin {
+    pub id: String,
+    /// When it logged in, in milliseconds since 1970. Unknown of one from before that was kept.
+    pub since_ms: Option<u64>,
+    /// It is connected now.
+    pub online: bool,
 }
 
 /// What a machine or a phone needs to become one of the user's devices.

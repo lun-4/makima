@@ -114,6 +114,7 @@ pub(crate) const ROUTE: &str = "_ukai/threads/route";
 pub(crate) const START: &str = "_ukai/threads/start";
 pub(crate) const IMPACT_OF: &str = "_ukai/nodes/impact";
 pub(crate) const REVOKE: &str = "_ukai/nodes/revoke";
+pub(crate) const END_LOGIN: &str = "_ukai/web/end_login";
 /// Of `Placement`.
 pub(crate) const WILL_COPY: &str = "will_copy";
 /// Of `Ask`.
@@ -322,6 +323,12 @@ pub(crate) struct StartOf<'a> {
     pub(crate) thread: &'a NewThread,
 }
 
+/// `None` is the login of the browser that asks.
+#[derive(Serialize)]
+pub(crate) struct EndLoginOf<'a> {
+    pub(crate) login: Option<&'a str>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct PlanOf<'a> {
     pub(crate) project: &'a str,
@@ -472,6 +479,12 @@ mod tests {
             decline_revocations: Vec::new(),
         };
         "a_revocation"
+    )]
+    #[test_case(
+        END_LOGIN,
+        &EndLoginOf { login: None },
+        &Request::EndBrowserLogin { login: None };
+        "an_own_login_that_ends"
     )]
     fn requests_are_those_of_the_protocol(
         method: &str,

@@ -14,7 +14,7 @@ use thiserror::Error;
 use ukai_directory::{
     Body, Choices, Digest, Directory, EntryError, Key, Node, NodeId, SignedEntry, renew,
 };
-use ukai_store::{EntryRow, OwnedSession, UkaiStore};
+use ukai_store::{EntryRow, Login, OwnedSession, UkaiStore};
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -315,13 +315,24 @@ impl State {
         if !self.directory().trusts(node) {
             return Ok(false);
         }
-        self.store.add_device_token(token, &node.to_string())?;
+        self.store
+            .add_device_token(token, &node.to_string(), (self.now)())?;
         Ok(true)
     }
 
     /// Every browser of this machine has to log in again.
     pub(crate) fn forget_browsers(&self) -> Result<(), StateError> {
         Ok(self.store.revoke_device_tokens(&self.node.to_string())?)
+    }
+
+    /// Of the browsers of this machine.
+    pub(crate) fn browser_logins(&self) -> Result<Vec<Login>, StateError> {
+        Ok(self.store.logins(&self.node.to_string())?)
+    }
+
+    /// `false` when no browser of this machine has it.
+    pub(crate) fn end_browser_login(&self, login: &str) -> Result<bool, StateError> {
+        Ok(self.store.revoke_login(&self.node.to_string(), login)?)
     }
 
     pub(crate) fn device_of(&self, token: &str) -> Result<Option<NodeId>, StateError> {

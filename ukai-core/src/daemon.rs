@@ -23,14 +23,16 @@ use crate::{
     values::StreamId,
     view::{Contact, Copying, Machine, Project, Thread, View},
     wire::{
-        CopyState, LIST_NODES, LIST_PROJECTS, LIST_THREADS, News, Node, ProjectInfo, ThreadInfo,
-        Welcome,
+        CopyState, END_LOGIN, EndLoginOf, LIST_NODES, LIST_PROJECTS, LIST_THREADS, News, Node,
+        ProjectInfo, ThreadInfo, Welcome,
     },
 };
 
 /// How long a connection may take to show that it is alive after the device woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
 const NEWS: &str = "an event of the daemon";
+pub(crate) const NOT_LOGGED_OUT: &str = "The daemon was not reached, so it still lets this browser \
+    in. End the login there with makima ukai web --logins and --log-out.";
 
 /// What an answer is about.
 #[derive(Clone, Copy)]
@@ -83,7 +85,8 @@ pub(crate) struct Daemon {
     is_awake: bool,
     contact: Contact,
     shown_contact: Option<Contact>,
-    connection: Option<Connection<About>>,
+    /// `None` is what nobody waits for.
+    connection: Option<Connection<Option<About>>>,
     /// In the order of [`About`].
     lists: [List; About::ALL.len()],
     /// How many bytes of how many came so far, by project and machine.
@@ -149,6 +152,21 @@ impl Daemon {
         matches!(self.contact, Contact::Refused { .. })
     }
 
+    /// For a browser that the daemon served and that forgets its token now. The daemon hangs up.
+    pub(crate) fn log_out(&mut self, turn: &mut Turn<'_>) {
+        if !turn.known.is_served || turn.known.stored.token.is_none() {
+            return;
+        }
+        let is_up = matches!(self.contact, Contact::Connected { .. });
+        match self.connection.as_mut().filter(|_| is_up) {
+            Some(connection) => {
+                let call = Call::new(END_LOGIN, &EndLoginOf { login: None });
+                connection.ask(turn, &call, None);
+            }
+            None => turn.out.notice(NOT_LOGGED_OUT.to_owned(), true),
+        }
+    }
+
     fn connect(&mut self, turn: &mut Turn<'_>) {
         self.try_at = None;
         if self.is_over() {
@@ -188,7 +206,7 @@ impl Daemon {
             && self.lists[about as usize].wanted()
         {
             let call = Call::without_params(About::METHODS[about as usize]);
-            connection.ask(turn, &call, about);
+            connection.ask(turn, &call, Some(about));
         }
     }
 
@@ -198,7 +216,7 @@ impl Daemon {
         }
     }
 
-    fn hear(&mut self, turn: &mut Turn<'_>, heard: Heard<About>) {
+    fn hear(&mut self, turn: &mut Turn<'_>, heard: Heard<Option<About>>) {
         match heard {
             Heard::Welcome(welcome) => self.welcomed(turn, welcome),
             Heard::TurnedAway(error) => self.turned_away(turn, error),
@@ -213,7 +231,11 @@ impl Daemon {
                     connection.refuse_unknown(turn, &question.id);
                 }
             }
-            Heard::Answer { about, answer, .. } => self.answered(turn, about, answer),
+            Heard::Answer {
+                about: Some(about),
+                answer,
+            } => self.answered(turn, about, answer),
+            Heard::Answer { about: None, .. } => {}
         }
     }
 

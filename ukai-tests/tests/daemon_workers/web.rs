@@ -5,8 +5,10 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
-use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
-use ukai_protocol::REVOKED_THREADS_GO_ON;
+use ukai_daemon::{
+    CONTENT_POLICY, REVOKED, Relay, SERVER, UNKNOWN_LOGIN, WRONG_HOST, WRONG_ORIGIN,
+};
+use ukai_protocol::{BrowserLogin, REVOKED_THREADS_GO_ON};
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -15,6 +17,10 @@ use super::waiting::{self, Screen as Client};
 use super::*;
 
 const NOT_CONNECTED: &str = "Not connected for";
+/// What a browser keeps to be let in.
+const TOKEN_OF_PAGE: &str = "JSON.parse(localStorage['ukai.core']).token";
+const LOGGED_IN: &str = "No threads yet";
+const NOT_LOGGED_IN: &str = "not logged in";
 const WORKING: &str = "Working";
 const SWITCHED: &[u8] = b"HTTP/1.1 101";
 const ALLOW: &str =
@@ -988,9 +994,15 @@ fn the_web_server_answers_nobody_else() {
 /// A login address works once, what a browser gets for it lasts, and logging out ends it at once.
 /// What the daemon answers to a page that shows the code of {address}.
 fn says_hello(page: &Page, address: &str, protocol_version: u32) -> String {
+    let code = address.split("#login=").nth(1).unwrap();
+    shows_token(page, code, protocol_version)
+}
+
+/// What the daemon answers to a page that shows {token}.
+fn shows_token(page: &Page, token: &str, protocol_version: u32) -> String {
     let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
         protocol_version,
-        token: address.split("#login=").nth(1).unwrap().to_owned(),
+        token: token.to_owned(),
         client: "another page".to_owned(),
         ignores_pushes: false,
     } });
@@ -1079,6 +1091,80 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     page.reload();
     page.wait_for_text("makima ukai web");
     drop(first);
+    desk.stop();
+}
+
+/// A copy of the token, as in a backup of the browser, lets nobody in after the browser forgot it.
+#[test]
+fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
+    let mut desk = Machine::new();
+    let (first, second) = (Browser::start(), Browser::start());
+    let page = desk.browse(&first, Screen::Desktop);
+    let other = desk.browse(&second, Screen::Desktop);
+    let copied = page.eval(TOKEN_OF_PAGE);
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    page.wait_for_text(NOT_LOGGED_IN);
+    let refused = shows_token(&page, copied.as_str().unwrap(), UKAI_VERSION);
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
+    other.reload();
+    other.wait_for_text(LOGGED_IN);
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    assert_eq!(logins.len(), 1, "{logins:?}");
+    assert_quiet(&other);
+    drop((first, second));
+    desk.stop();
+}
+
+/// The logins that `makima ukai web --logins` lists, one id in each line.
+fn listed_logins(desk: &Machine) -> Vec<String> {
+    let listed = desk
+        .home
+        .command()
+        .args(["ukai", "web", "--logins"])
+        .output();
+    let listed = listed.unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let ids = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().next());
+    ids.map(str::to_owned).collect()
+}
+
+#[test]
+fn the_command_line_lists_the_logins_and_ends_one() {
+    let mut desk = Machine::new();
+    let (first, second) = (Browser::start(), Browser::start());
+    let page = desk.browse(&first, Screen::Desktop);
+    let [login] = <[String; 1]>::try_from(listed_logins(&desk)).unwrap();
+    let other = desk.browse(&second, Screen::Desktop);
+    let listed = listed_logins(&desk);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&login), "{listed:?}");
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    assert!(logins.iter().all(|login| login.online), "{logins:?}");
+
+    let log_out = || {
+        let args = ["ukai", "web", "--log-out", &login];
+        desk.home.command().args(args).output().unwrap()
+    };
+    let ended = log_out();
+    assert!(ended.status.success(), "{ended:?}");
+    page.wait_for_text(NOT_LOGGED_IN);
+    other.reload();
+    other.wait_for_text(LOGGED_IN);
+    let left = listed_logins(&desk);
+    assert!(!left.contains(&login), "{left:?}");
+    assert_eq!(left.len(), 1, "{left:?}");
+    let again = String::from_utf8(log_out().stderr).unwrap();
+    assert!(again.contains(UNKNOWN_LOGIN), "{again}");
+    assert_quiet(&other);
+    drop((first, second));
     desk.stop();
 }
 
