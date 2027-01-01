@@ -365,12 +365,21 @@ impl<'json: 'a, 'a> FromJson<'json> for RawRef<'a> {
     }
 }
 
-/// A value with the JSON that it was read from, in one pass.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A value with the JSON that it was read from, in one pass. Two are the same when their values are,
+/// however they were written.
+#[derive(Clone, Copy, Debug)]
 pub struct Spanned<'a, T> {
     pub it: T,
     pub raw: RawRef<'a>,
 }
+
+impl<T: PartialEq> PartialEq for Spanned<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.it == other.it
+    }
+}
+
+impl<T: Eq> Eq for Spanned<'_, T> {}
 
 impl<'json: 'a, 'a, T: FromJson<'json>> FromJson<'json> for Spanned<'a, T> {
     fn read(reader: &mut Reader<'json>) -> Read<Self> {
