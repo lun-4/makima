@@ -7,13 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use makima_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
+use makima_json::{RawRef, Spanned, from_str, record};
 
 use crate::{
     out::Out,
-    transcript::Transcript,
+    transcript::{Transcript, unreadable},
     values::Raw,
-    wire::{AgentRecord, Maybe},
+    wire::{AgentRecord, CallOp, Maybe, Record, StateChange, StateRecord, TurnOutcome, TurnResult},
 };
 
 /// Of `makima_storage::sessions::DEFAULT_TITLE`.
@@ -238,15 +238,32 @@ impl Saved {
 
     /// A record, in the order of the journal.
     pub fn read(&mut self, out: &mut Out, record: Raw) {
-        self.version += 1;
-        if !self.transcript.read(out, record.text()) {
-            self.has_gap();
+        match from_str::<Spanned<'_, Maybe<Record<'_>>>>(record.text()) {
+            Ok(Spanned { it, raw }) => self.heard(out, raw, &it),
+            // A `Raw` is JSON, so this is never.
+            Err(_) => self.has_gap(),
         }
-        self.take(&record);
+    }
+
+    /// The same, read once for the conversations too. {raw} is what was written.
+    pub(crate) fn heard(&mut self, out: &mut Out, raw: RawRef<'_>, record: &Maybe<Record<'_>>) {
+        self.version += 1;
+        match record {
+            Maybe(Some(record)) => {
+                if !self.transcript.take(out, record) {
+                    self.has_gap();
+                }
+                self.take(record);
+            }
+            Maybe(None) => {
+                unreadable(out);
+                self.has_gap();
+            }
+        }
         self.was_begun |= self.has_more || self.transcript.has_messages();
         match self.was_begun {
             true => self.records = Vec::new(),
-            false => self.records.push(record),
+            false => self.records.push(raw.into()),
         }
     }
 
@@ -268,20 +285,25 @@ impl Saved {
         }
     }
 
-    fn take(&mut self, record: &Raw) {
-        let Ok(record) = from_str(record.text()) else {
-            return self.has_gap();
-        };
+    fn take(&mut self, record: &Record<'_>) {
         match record {
-            Kept::Group { records } => {
+            Record::Group { records } => {
                 self.is_unread |= records.is_empty();
-                records.iter().for_each(|record| self.take(record));
+                for record in records {
+                    match record {
+                        Maybe(Some(record)) => self.take(record),
+                        Maybe(None) => self.has_gap(),
+                    }
+                }
             }
-            Kept::Header { cwd, parent } => {
-                self.cwd = cwd;
+            Record::Header { cwd, parent } => {
+                let Maybe(Some(cwd)) = cwd else {
+                    return self.has_gap();
+                };
+                self.cwd.clone_from(cwd);
                 self.has_more |= parent.is_some();
             }
-            Kept::Meta {
+            Record::Meta {
                 title,
                 parent,
                 updated_at,
@@ -290,79 +312,87 @@ impl Saved {
                 pictures,
                 drafts,
                 all_pictures,
+                ..
             } => {
-                self.title = title.filter(|title| title != NO_TITLE);
+                self.title = title.clone().filter(|title| title != NO_TITLE);
                 self.has_more |= parent.is_some();
-                self.updated_at = updated_at;
-                self.context_size = context_size;
+                self.updated_at = *updated_at;
+                self.context_size = context_size.unwrap_or_default();
                 self.shared = None;
                 self.drafts.clear();
                 self.write(None, |it| {
-                    it.text = draft.unwrap_or_default();
-                    it.pictures = pictures;
+                    it.text = draft.clone().unwrap_or_default();
+                    it.pictures = owned(pictures);
                 });
                 for (agent, text) in drafts {
-                    self.write(Some(agent), |it| it.text = text);
+                    self.write(Some(agent.clone()), |it| it.text.clone_from(text));
                 }
                 for (agent, pictures) in all_pictures {
-                    self.write(Some(agent), |it| it.pictures = pictures);
+                    self.write(Some(agent.clone()), |it| it.pictures = owned(pictures));
                 }
             }
-            Kept::Title { title } => self.title = Some(title),
-            Kept::Agent { agent } => self.meets(agent),
-            Kept::Input { state } | Kept::State { state } => self.stands(state),
-            Kept::Post {} => self.has_more = true,
-            Kept::Fork {
+            Record::Title { title } => self.title = Some(title.clone()),
+            Record::Agent { agent } => self.meets(agent),
+            Record::Input { state, .. } | Record::State { state } => self.stands(state),
+            Record::Post { .. } => self.has_more = true,
+            Record::Fork {
                 agent,
                 draft,
                 cleared,
+                ..
             } => {
-                if let Some(turns) = self.turns.get_mut(&agent) {
+                if let Some(turns) = self.turns.get_mut(agent) {
                     turns.waiting.retain(|turn| !cleared.contains(turn));
                     turns.ended.retain(|(turn, _)| !cleared.contains(turn));
                 }
                 if let Some(text) = draft {
-                    let chat = self.chat(Some(agent));
+                    let chat = self.chat(Some(agent.clone()));
                     self.shared = chat.clone().filter(|_| !text.is_empty());
                     self.write(chat, |it| {
-                        it.text = text;
+                        it.text.clone_from(text);
                         it.pictures = Vec::new();
                     });
                 }
             }
-            Kept::Draft {
+            Record::Draft {
                 agent,
                 text,
                 pictures,
                 keeps_pictures,
             } => {
-                let pictures = (!keeps_pictures).then_some(pictures);
-                self.types(agent, text, pictures);
+                let pictures = (!keeps_pictures).then(|| owned(pictures));
+                self.types(agent.clone(), text.clone(), pictures);
             }
-            Kept::Call { id, op } => self.called(id, op),
-            Kept::Out { id, output } => {
+            Record::Call { id, op } => self.called(id, op),
+            Record::Out { call: id, output } => {
+                let Some(output) = output else {
+                    return self.has_gap();
+                };
                 let call = SavedCall {
-                    output: Some(output),
+                    output: Some((*output).into()),
                     ..SavedCall::default()
                 };
-                self.calls.insert(id, call);
+                self.calls.insert(id.clone(), call);
             }
-            Kept::Message {} | Kept::Compaction {} | Kept::History {} | Kept::Usage {} => {}
-            Kept::Unknown => self.has_gap(),
+            Record::Message { .. }
+            | Record::Compaction { .. }
+            | Record::History
+            | Record::Usage { .. } => {}
+            Record::Unknown => self.has_gap(),
         }
     }
 
-    fn meets(&mut self, agent: WithRaw<AgentRecord>) {
+    fn meets(&mut self, agent: &Spanned<'_, AgentRecord>) {
         self.state_version += 1;
-        let WithRaw { it, raw } = agent;
+        let Spanned { it, raw } = agent;
         match it.parent {
             Some(_) => self.has_more = true,
             None => self.root = Some(it.id.clone()),
         }
         let mut agents = self.agents.iter_mut();
         match agents.find(|(id, _)| *id == it.id) {
-            Some((_, record)) => *record = raw,
-            None => self.agents.push((it.id, raw)),
+            Some((_, record)) => *record = (*raw).into(),
+            None => self.agents.push((it.id.clone(), (*raw).into())),
         }
         self.follow_folder();
     }
@@ -383,27 +413,33 @@ impl Saved {
         });
     }
 
-    fn called(&mut self, id: String, op: WithRaw<KeptOp>) {
-        let WithRaw { it, raw } = op;
+    fn called(&mut self, id: &str, op: &Spanned<'_, Maybe<CallOp>>) {
+        let Spanned {
+            it: Maybe(Some(it)),
+            raw,
+        } = op
+        else {
+            return self.has_gap();
+        };
         match it {
-            KeptOp::Opened { parent } => {
+            CallOp::Opened { parent, .. } => {
                 // It runs again.
-                self.forget_call(&id);
+                self.forget_call(id);
                 // One that names itself would be below itself without end.
-                let parent = parent.filter(|parent| *parent != id);
+                let parent = parent.clone().filter(|parent| parent != id);
                 if let Some(parent) = &parent {
                     let by = self.calls.entry(parent.clone()).or_default();
-                    by.made.push(id.clone());
+                    by.made.push(id.to_owned());
                 }
-                let call = self.calls.entry(id).or_default();
-                (call.start, call.by) = (Some(raw), parent);
+                let call = self.calls.entry(id.to_owned()).or_default();
+                (call.start, call.by) = (Some((*raw).into()), parent);
             }
-            KeptOp::Ended {} => {
-                if let Some(call) = self.calls.get_mut(&id) {
-                    call.end = Some(raw);
+            CallOp::Ended { .. } => {
+                if let Some(call) = self.calls.get_mut(id) {
+                    call.end = Some((*raw).into());
                 }
             }
-            KeptOp::Unknown => self.has_gap(),
+            CallOp::Unknown => self.has_gap(),
         }
     }
 
@@ -419,61 +455,66 @@ impl Saved {
         }
     }
 
-    fn stands(&mut self, state: StateOf) {
+    fn stands(&mut self, state: &StateRecord<'_>) {
         self.state_version += 1;
-        let StateOf { agent, change } = state;
-        let Maybe(Some(WithRaw { it, raw })) = change else {
+        let StateRecord { agent, change, .. } = state;
+        let Some(Maybe(Some(Spanned { it, raw }))) = change else {
             return self.has_gap();
         };
+        let agent = agent.clone();
         match it {
-            KeptChange::Config {} => {
+            StateChange::Config { .. } => {
                 if let Some(agent) = agent {
-                    self.configs.insert(agent, raw);
+                    self.configs.insert(agent, (*raw).into());
                     self.follow_folder();
                 }
             }
-            KeptChange::Plugin { key, value } => {
-                let key = (agent, key);
+            StateChange::Plugin { key, value } => {
+                let key = (agent, key.clone());
                 match value {
-                    Some(_) => self.plugins.insert(key, raw),
+                    Some(_) => self.plugins.insert(key, (*raw).into()),
                     None => self.plugins.remove(&key),
                 };
             }
-            KeptChange::Admitted { turn } => self.lets_in(agent, turn),
-            KeptChange::Preamble { id } => {
-                self.preambles.insert(id);
+            StateChange::Admitted { turn } => self.lets_in(agent, turn.clone()),
+            StateChange::Preamble { id } => {
+                let Some(id) = id else {
+                    return self.has_gap();
+                };
+                self.preambles.insert(id.clone());
             }
-            KeptChange::TurnInput {
+            StateChange::TurnInput {
                 turn,
                 input,
                 preambles,
+                ..
             } => {
-                for id in &preambles {
+                for id in preambles {
                     self.preambles.remove(id);
                 }
                 if input.is_some() && !preambles.is_empty() {
-                    self.lets_in(agent, turn);
+                    self.lets_in(agent, turn.clone());
                 }
             }
-            KeptChange::Turn { result } => {
+            StateChange::Turn { result } => {
                 if let Some(agent) = agent {
-                    let size = result.ran().then_some(result.outcome.context_size);
-                    let turn = result.outcome.turn_id;
+                    let size = ran(result).then(|| result.outcome.context_size.unwrap_or_default());
+                    let turn = result.outcome.turn_id.clone();
                     let turns = self.turns.entry(agent).or_default();
                     turns.waiting.remove(&turn);
                     turns.ended.push((turn, size));
                 }
             }
-            KeptChange::Hold {}
-            | KeptChange::Joined {}
-            | KeptChange::Rules {}
-            | KeptChange::Context {}
-            | KeptChange::Delivery {}
-            | KeptChange::Compaction {}
-            | KeptChange::CompactQueued {}
-            | KeptChange::CompactSettled {}
-            | KeptChange::Job {} => {}
-            KeptChange::Unknown => self.has_gap(),
+            StateChange::Hold
+            | StateChange::Joined
+            | StateChange::Rules
+            | StateChange::Context
+            | StateChange::Delivery
+            | StateChange::Compaction
+            | StateChange::CompactQueued
+            | StateChange::CompactSettled
+            | StateChange::Job { .. } => {}
+            StateChange::Unknown => self.has_gap(),
         }
     }
 
@@ -495,137 +536,17 @@ impl Saved {
     }
 }
 
-tagged! {
-    /// Of `makima_storage::sessions::SessionRecord`, all that there are.
-    enum Kept by "t" {
-        "header" => Header { cwd: String, parent: Option<Raw> },
-        "group" => Group { records: Vec<Raw> },
-        "agent" => Agent { agent = "d": WithRaw<AgentRecord> },
-        "msg" => Message {},
-        "input" => Input { state = "d": StateOf },
-        "compaction" => Compaction {},
-        "fork" => Fork {
-            agent: String,
-            draft = "input_draft": Option<String>,
-            cleared = "cleared_turns": Vec<String> = default,
-        },
-        "history" => History {},
-        "post" => Post {},
-        "state" => State { state = "d": StateOf },
-        "out" => Out { id: String, output = "d": Raw },
-        "call" => Call { id: String, op = "d": WithRaw<KeptOp> },
-        "draft" => Draft {
-            agent: Option<String>,
-            text: Option<String>,
-            pictures = "images": Vec<Raw> = default,
-            keeps_pictures = "keeps_images": bool = default,
-        },
-        "title" => Title { title: String },
-        "usage" => Usage {},
-        "meta" => Meta {
-            title: Option<String>,
-            parent: Option<Raw>,
-            updated_at: u64 = default,
-            context_size: u32 = default,
-            draft = "input_draft": Option<String>,
-            pictures = "draft_images": Vec<Raw> = default,
-            drafts = "child_drafts": BTreeMap<String, String> = default,
-            all_pictures = "child_draft_images": BTreeMap<String, Vec<Raw>> = default,
-        },
-    }
+/// As `makima_storage::session_state::turn_ran`.
+fn ran(result: &TurnResult) -> bool {
+    const CANCELLED: &str = "cancelled";
+    const INTERRUPTED: &str = "interrupted";
+    let TurnOutcome { status, reason, .. } = &result.outcome;
+    let was_cancelled = status.as_deref() == Some(CANCELLED);
+    result.duration > 0 || !was_cancelled || reason.as_deref() == Some(INTERRUPTED)
 }
 
-record! {
-    /// Of `makima_protocol::subscribe::JournalEvent`, for who wants the record as it is.
-    pub(crate) struct RawEntry {
-        pub(crate) record: Raw,
-    }
-}
-
-/// Something with the JSON that it was read from.
-struct WithRaw<T> {
-    it: T,
-    raw: Raw,
-}
-
-impl<'json, T: FromJson<'json>> FromJson<'json> for WithRaw<T> {
-    fn read(reader: &mut Reader<'json>) -> Read<Self> {
-        let raw = RawRef::<'json>::read(reader)?;
-        let it = from_str(raw.text())?;
-        Ok(Self {
-            it,
-            raw: raw.into(),
-        })
-    }
-}
-
-record! {
-    struct StateOf {
-        agent: Option<String>,
-        change: Maybe<WithRaw<KeptChange>>,
-    }
-}
-
-tagged! {
-    /// Of `makima_storage::calls::CallOp`.
-    enum KeptOp by "op" {
-        "opened" => Opened { parent: Option<String> },
-        "ended" => Ended {},
-    }
-}
-
-tagged! {
-    /// Of `makima_storage::session_state::StateChange`, all that there are.
-    enum KeptChange by "kind" {
-        "input_hold" => Hold {},
-        "preamble" => Preamble { id: String },
-        "admitted" => Admitted { turn: String },
-        "turn_input" => TurnInput {
-            turn: String,
-            input: Option<Raw>,
-            preambles: Vec<String> = default,
-        },
-        "joined_input" => Joined {},
-        "config" => Config {},
-        "rules" => Rules {},
-        "context" => Context {},
-        "plugin" => Plugin { key: String, value: Option<Raw> },
-        "turn" => Turn { result: Ended },
-        "delivery" => Delivery {},
-        "compaction" => Compaction {},
-        "compact_queued" => CompactQueued {},
-        "compact_settled" => CompactSettled {},
-        "background_call" => Job {},
-    }
-}
-
-record! {
-    /// Of `makima_storage::session_state::StoredTurnResult`.
-    struct Ended {
-        outcome: EndedAs,
-        duration = "duration_ms": u64 = default,
-    }
-}
-
-record! {
-    /// Of `makima_storage::session_state::StoredTurnOutcome`.
-    struct EndedAs {
-        turn_id: String,
-        context_size: u32 = default,
-        status: Option<String>,
-        reason: Option<String>,
-    }
-}
-
-impl Ended {
-    /// As `makima_storage::session_state::turn_ran`.
-    fn ran(&self) -> bool {
-        const CANCELLED: &str = "cancelled";
-        const INTERRUPTED: &str = "interrupted";
-        let EndedAs { status, reason, .. } = &self.outcome;
-        let was_cancelled = status.as_deref() == Some(CANCELLED);
-        self.duration > 0 || !was_cancelled || reason.as_deref() == Some(INTERRUPTED)
-    }
+fn owned(pictures: &[RawRef<'_>]) -> Vec<Raw> {
+    pictures.iter().map(|picture| (*picture).into()).collect()
 }
 
 record! {
@@ -691,13 +612,18 @@ mod tests {
         type Record = SessionRecord<Message, TokenUsage, ToolOutput>;
         let record = serde_json::from_value::<Record>(json!({ "t": NO_KIND }));
         for kind in kinds(&record.err().unwrap()) {
-            let read = from_str::<Kept>(&json!({ "t": kind }).to_string());
-            assert!(!matches!(read, Ok(Kept::Unknown)), "{kind}");
+            let read = json!({ "t": kind }).to_string();
+            let read = from_str::<crate::wire::Record<'_>>(&read);
+            assert!(!matches!(read, Ok(crate::wire::Record::Unknown)), "{kind}");
         }
         let change = serde_json::from_value::<StateChange>(json!({ "kind": NO_KIND }));
         for kind in kinds(&change.unwrap_err()) {
-            let read = from_str::<KeptChange>(&json!({ "kind": kind }).to_string());
-            assert!(!matches!(read, Ok(KeptChange::Unknown)), "{kind}");
+            let read = json!({ "kind": kind }).to_string();
+            let read = from_str::<crate::wire::StateChange<'_>>(&read);
+            assert!(
+                !matches!(read, Ok(crate::wire::StateChange::Unknown)),
+                "{kind}"
+            );
         }
     }
 

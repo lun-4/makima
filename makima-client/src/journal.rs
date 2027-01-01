@@ -29,6 +29,9 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "saved"))]
+use makima_json::RawRef;
+
+#[cfg(any(test, feature = "saved"))]
 use crate::saved::Saved;
 
 /// Of `makima_domain::calls::ChildCalls`.
@@ -712,10 +715,10 @@ impl Journal {
         self.saved.as_deref()
     }
 
-    /// Keeps what else is in a record.
-    pub(crate) fn save(&mut self, out: &mut Out, record: Raw) {
+    /// Keeps what else is in a record, which was written as {raw}.
+    pub(crate) fn save(&mut self, out: &mut Out, raw: RawRef<'_>, record: &Maybe<Record<'_>>) {
         if let Some(saved) = &mut self.saved {
-            saved.read(out, record);
+            saved.heard(out, raw, record);
         }
     }
 
@@ -1217,28 +1220,38 @@ impl Journal {
         self.apply(out, Maybe(from_str(record).ok()))
     }
 
-    pub(crate) fn apply(&mut self, out: &mut Out, record: Maybe<Record>) -> Change {
+    pub(crate) fn apply(&mut self, out: &mut Out, record: Maybe<Record<'_>>) -> Change {
         let mut change = Change::default();
         self.take(out, record, &mut change);
         change
     }
 
-    fn take(&mut self, out: &mut Out, record: Maybe<Record>, change: &mut Change) {
+    fn take(&mut self, out: &mut Out, record: Maybe<Record<'_>>, change: &mut Change) {
         let Maybe(Some(record)) = record else {
             return out.log(UNREADABLE.to_owned());
         };
+        let unreadable = |out: &mut Out| out.log(UNREADABLE.to_owned());
         match record {
             Record::Group { records } => {
                 for record in records {
                     self.take(out, record, change);
                 }
             }
-            Record::Agent { agent } => self.meet(agent),
+            Record::Agent { agent } => self.meet(agent.it),
             Record::Message { id, agent, message } => {
+                let Maybe(Some(message)) = message.it else {
+                    return unreadable(out);
+                };
                 let agent = self.speaker(agent);
                 self.say(&agent, id, message, change);
             }
             Record::Input { state, messages } => {
+                let messages = messages
+                    .into_iter()
+                    .map(|(id, said)| Some((id, said.it.0?)));
+                let Some(messages) = messages.collect::<Option<Vec<_>>>() else {
+                    return unreadable(out);
+                };
                 let Some(agent) = state.agent else {
                     return;
                 };
@@ -1251,6 +1264,11 @@ impl Journal {
                 ids,
                 messages,
             } => {
+                let messages = messages.unwrap_or_default().into_iter();
+                let Some(messages) = messages.map(|said| said.it.0).collect::<Option<Vec<_>>>()
+                else {
+                    return unreadable(out);
+                };
                 let conversation = self.of(&agent);
                 conversation.failure = None;
                 let is_known = |id: &&String| conversation.known.contains_key(*id);
@@ -1308,7 +1326,12 @@ impl Journal {
                 target,
                 note_id,
                 note,
+                ..
             } => {
+                let Some(note_id) = note_id else {
+                    return unreadable(out);
+                };
+                let note = note.unwrap_or_default();
                 change.went_back.push(agent.clone());
                 let has_milestones = self.has_milestones();
                 let conversation = self.of(&agent);
@@ -1330,6 +1353,9 @@ impl Journal {
                 change.turned.push(agent);
             }
             Record::Post { posted } => {
+                let Maybe(Some(posted)) = posted else {
+                    return unreadable(out);
+                };
                 let agent = self.speaker(posted.agent);
                 let Post {
                     text,
@@ -1350,36 +1376,43 @@ impl Journal {
                         .add_behind(&posted.after_message, vec![piece], Kind::Record);
                 change.kept.extend(kept.map(|kept| (agent, kept)));
             }
-            Record::State { state } => match (state.agent, state.change) {
-                (_, StateChange::Plugin { key, value }) if key == PLANS => {
-                    let plans = value.and_then(|plans| from_str(plans.text()).ok());
-                    self.plans = plans.unwrap_or_default();
+            Record::State { state } => {
+                let now = state.change.and_then(|Maybe(now)| now);
+                let Some(now) = now.and_then(|now| now.it.for_conversations()) else {
+                    return unreadable(out);
+                };
+                match (state.agent, now) {
+                    (_, StateChange::Plugin { key, value }) if key == PLANS => {
+                        let plans = value.and_then(|plans| from_str(plans.text()).ok());
+                        self.plans = plans.unwrap_or_default();
+                    }
+                    (Some(agent), now) => self.stand(agent, state.generation, now, change),
+                    (None, _) => {}
                 }
-                (Some(agent), now) => self.stand(agent, state.generation, now, change),
-                (None, _) => {}
-            },
-            Record::Out { call } => {
+            }
+            Record::Out { call, .. } => {
                 self.ended.insert(call.clone());
                 change.calls.push(call);
             }
-            Record::Call { id, op } => match op {
-                CallOp::Opened {
+            Record::Call { id, op } => match op.it {
+                Maybe(None) | Maybe(Some(CallOp::Opened { tool: None, .. })) => unreadable(out),
+                Maybe(Some(CallOp::Opened {
                     parent,
-                    tool,
+                    tool: Some(tool),
                     summary,
                     children,
-                } => {
-                    if children.as_deref() == Some(MADE_IS_RESULT) {
+                })) => {
+                    if children.0.as_deref() == Some(MADE_IS_RESULT) {
                         self.showing_made.insert(id.clone());
                     }
                     self.open_call(id, parent, (tool, summary), change);
                 }
-                CallOp::Ended {
+                Maybe(Some(CallOp::Ended {
                     is_error,
                     annotation,
                     usage,
                     output,
-                } => {
+                })) => {
                     let end = End {
                         annotation,
                         usage,
@@ -1393,14 +1426,15 @@ impl Journal {
                     self.ended.insert(id.clone());
                     change.calls.push(id);
                 }
-                CallOp::Unknown => {}
+                Maybe(Some(CallOp::Unknown)) => {}
             },
             Record::Title { title } => self.title = Some(title),
-            Record::Usage { models } => self.cost = cost_of(&models),
+            Record::Usage { models, .. } => self.cost = cost_of(&models),
             Record::Meta {
                 title,
                 context_size,
                 models,
+                ..
             } => {
                 self.title = title.filter(|title| title != NO_TITLE);
                 self.cost = cost_of(&models);
@@ -1410,11 +1444,11 @@ impl Journal {
                     self.context_size = context_size.unwrap_or_default();
                 }
             }
-            Record::Unknown => {}
+            Record::Header { .. } | Record::History | Record::Draft { .. } | Record::Unknown => {}
         }
     }
 
-    fn stand(&mut self, agent: String, generation: u64, now: StateChange, change: &mut Change) {
+    fn stand(&mut self, agent: String, generation: u64, now: StateChange<'_>, change: &mut Change) {
         if matches!(
             now,
             StateChange::Admitted { .. } | StateChange::TurnInput { .. }
