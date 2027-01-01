@@ -368,8 +368,8 @@ impl Passage for Dial {
 pub(super) struct Dialer {
     pub(super) passage: Arc<dyn Passage>,
     pub(super) limits: WireLimits,
-    /// Closes once the worker's process is over. `None` where that shows only as
-    /// refused connections.
+    /// Closes once the worker's process is over. `None` in tests, whose client then tries until it
+    /// is dropped.
     pub(super) gone: Option<flume::Receiver<Infallible>>,
 }
 
