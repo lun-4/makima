@@ -11,7 +11,7 @@
 //! since, but one that a stop took out of the queue goes behind that. All of it works without a link too, and outlives the session that it is for. Whoever holds
 //! it keeps the [drafts](Composer::take_drafts).
 
-use std::mem;
+use std::{iter, mem};
 
 use crate::{
     action::Written,
@@ -121,15 +121,14 @@ impl Input {
         recalled.map_or(&self.writing.field().text, |it| &it.written)
     }
 
-    /// The draft with its pictures, for whoever puts something else into the field. Pictures without a
-    /// text stay, with what comes.
+    /// The draft with its pictures, also those still read, for whoever puts something else into the
+    /// field. Pictures without a text stay, with what comes.
     fn aside(&mut self, at: usize) -> Recalled {
         if let Some(recalled) = self.recalled.take() {
             return Recalled { at, ..recalled };
         }
         let written = self.writing.field().text.clone();
-        let is_own = !written.trim().is_empty() && self.is_read();
-        let pictures = if is_own {
+        let pictures = if !written.trim().is_empty() {
             mem::take(&mut self.attachments)
         } else {
             Vec::new()
@@ -205,11 +204,34 @@ impl Input {
         self.attachments.iter().all(|it| it.is_read)
     }
 
-    /// It will not be read, so the message cannot go out either.
+    /// Those that this picture is read for: of the field, or of the draft aside.
+    fn reading(&mut self, id: u32) -> Option<&mut Vec<Attachment>> {
+        let aside = self.recalled.as_mut().map(|it| &mut it.pictures);
+        let mut batches = iter::once(&mut self.attachments).chain(aside);
+        batches.find(|batch| batch.iter().any(|it| it.id == id && !it.is_read))
+    }
+
+    fn reads(&self, id: u32) -> bool {
+        let aside = self.recalled.iter().flat_map(|it| &it.pictures);
+        let mut attachments = self.attachments.iter().chain(aside);
+        attachments.any(|it| it.id == id && !it.is_read)
+    }
+
+    /// It will not be read, so a message of the field cannot go out either.
     fn drops(&mut self, out: &mut Out, id: u32, problem: &str) {
-        if let Some(place) = self.attachments.iter().position(|it| it.id == id) {
-            let Attachment { picture, .. } = self.attachments.remove(place);
-            self.stays(out, &format!("{} {problem}", picture.name));
+        let is_aside = !self.attachments.iter().any(|it| it.id == id);
+        let Some(batch) = self.reading(id) else {
+            return;
+        };
+        let Some(place) = batch.iter().position(|it| it.id == id) else {
+            return;
+        };
+        let Attachment { picture, .. } = batch.remove(place);
+        let reason = format!("{} {problem}", picture.name);
+        if is_aside {
+            out.notice(reason, true);
+        } else {
+            self.stays(out, &reason);
         }
     }
 
@@ -329,12 +351,7 @@ impl Composer {
     /// The one that has this picture while it is read.
     fn that_reads(&mut self, id: u32) -> Option<&mut Input> {
         let mut inputs = self.inputs.iter_mut();
-        inputs.find(|input| {
-            input
-                .attachments
-                .iter()
-                .any(|it| it.id == id && !it.is_read)
-        })
+        inputs.find(|input| input.reads(id))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -462,13 +479,15 @@ impl Composer {
         let Some(input) = self.that_reads(id) else {
             return;
         };
-        let read = input.attachments.iter().map(|it| it.picture.data.len());
+        let Some(batch) = input.reading(id) else {
+            return;
+        };
+        let read = batch.iter().map(|it| it.picture.data.len());
         let room = MOST_TOGETHER.saturating_sub(read.sum());
         if data.len() > room {
             return input.drops(out, id, &format!("does not fit: {TOO_LARGE}"));
         }
-        let mut attachments = input.attachments.iter_mut();
-        if let Some(attachment) = attachments.find(|it| it.id == id) {
+        if let Some(attachment) = batch.iter_mut().find(|it| it.id == id) {
             attachment.picture.data = data;
             attachment.is_read = true;
         }
@@ -836,6 +855,35 @@ mod tests {
         assert_eq!(composer.take(MAIN).pictures.len(), sent);
         assert_eq!(text(&composer), typed);
         assert_eq!(composer.front().attachments.len(), drafted - sent);
+    }
+
+    #[test_case(true ; "read")]
+    #[test_case(false ; "unreadable")]
+    fn pictures_still_read_go_aside_with_their_draft(is_read: bool) {
+        let mut out = Out::default();
+        let mut composer = typing(TYPED);
+        for id in [1, 2] {
+            composer.attach(&mut out, id, picture(PNG), 1);
+        }
+        composer.attached(&mut out, 1, DATA.to_owned());
+        composer.remembers(vec!["a".to_owned()]);
+        composer.recall(true);
+        let sent = composer
+            .send(&mut out, None)
+            .expect("the earlier one has no pictures");
+        assert_eq!((sent.text.as_str(), sent.pictures.len()), ("a", 0));
+        if is_read {
+            composer.attached(&mut out, 2, DATA.to_owned());
+        } else {
+            composer.unreadable(&mut out, 2, BACK);
+        }
+        assert_eq!(out.take_notices().len(), usize::from(!is_read));
+        let draft = composer.send(&mut out, None).expect("the draft is read");
+        let expected = 1 + usize::from(is_read);
+        assert_eq!(
+            (draft.text.as_str(), draft.pictures.len()),
+            (TYPED, expected)
+        );
     }
 
     #[test]
