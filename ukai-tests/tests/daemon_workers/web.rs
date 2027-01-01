@@ -1141,6 +1141,11 @@ fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
     page.click("Forget this browser");
     page.click("Forget");
     page.wait_for_text(NOT_LOGGED_IN);
+    // The page forgets at once, and does not wait for the daemon.
+    poll_until("the login to end", || {
+        let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+        logins.len() == 1
+    });
     let refused = shows_token(&page, copied.as_str().unwrap(), UKAI_VERSION);
     assert!(
         refused.contains(&Refusal::WrongToken.to_string()),
@@ -1148,8 +1153,6 @@ fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
     );
     other.reload();
     other.wait_for_text(LOGGED_IN);
-    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
-    assert_eq!(logins.len(), 1, "{logins:?}");
     assert_quiet(&other);
     drop((first, second));
     desk.stop();
