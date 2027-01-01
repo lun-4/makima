@@ -21,6 +21,9 @@ const NOT_CONNECTED: &str = "Not connected for";
 const TOKEN_OF_PAGE: &str = "JSON.parse(localStorage['ukai.core']).token";
 const LOGGED_IN: &str = "No threads yet";
 const NOT_LOGGED_IN: &str = "not logged in";
+const NO_DAEMON: &str = "No connection to your daemon";
+/// Of the notice of a browser that forgot its token without its daemon.
+const STILL_LET_IN: &str = "still lets this browser in";
 const WORKING: &str = "Working";
 const SWITCHED: &[u8] = b"HTTP/1.1 101";
 const ALLOW: &str =
@@ -1072,12 +1075,12 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     } = desk;
     drop(cli);
     host.stop();
-    page.wait_for_text("No connection to your daemon");
+    page.wait_for_text(NO_DAEMON);
     // An alert that changes is read out again, so it has the seconds beside it.
     page.wait_until("document.querySelector('[role=alert] [aria-hidden=true]')?.textContent.endsWith(' s') ?? false");
     let host = Host::start(&home.place);
     let mut desk = Machine::on(home, host);
-    page.wait_until_gone("No connection to your daemon");
+    page.wait_until_gone(NO_DAEMON);
     page.wait_for_text("No threads yet");
 
     let unused: String = desk.ask(&Request::LogInBrowser {});
@@ -1118,6 +1121,27 @@ fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
     assert_quiet(&other);
     drop((first, second));
     desk.stop();
+}
+
+/// The notice is beside what a page shows that is not logged in.
+#[test]
+fn a_browser_that_forgets_without_its_daemon_says_that_its_login_still_counts() {
+    let desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    page.wait_for_text(NO_DAEMON);
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    page.wait_for_text(NOT_LOGGED_IN);
+    page.wait_for_text(STILL_LET_IN);
+    drop(browser);
+    Machine::with(home).stop();
 }
 
 /// The logins that `makima ukai web --logins` lists, one id in each line.
