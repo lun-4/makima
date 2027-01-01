@@ -173,7 +173,7 @@ export type SessionAction =
   | { delete_queued: { id: string } }
   | { edit_queued: { id: string } }
   | { permit: { ask: string; choice: PermissionChoice } }
-  | { answer: { ask: string; answers: Array<Array<string>> | null } }
+  | { answer: { ask: string; answers: Array<Array<string>> | null; feedback: string | null } }
   | { done: { ask: string } }
   | { configure: Raw }
   | "rewind"

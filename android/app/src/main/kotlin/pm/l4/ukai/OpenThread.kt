@@ -140,7 +140,8 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun answer(ask: Ask.Permission, choice: PermissionChoice) = act(ThreadAction.Permit(ask.id, choice))
 
-    fun answer(ask: Ask.Question, answers: List<List<String>>?) = act(ThreadAction.Answer(ask.id, answers))
+    fun answer(ask: Ask.Question, answers: List<List<String>>?, feedback: String?) =
+        act(ThreadAction.Answer(ask.id, answers, feedback))
 
     fun answer(ask: Ask.Other) = act(ThreadAction.Done(ask.id))
 

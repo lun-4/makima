@@ -1903,8 +1903,12 @@ impl Session {
                 let reply = self.asks.permit(&ask, choice);
                 self.answer_all(turn, reply);
             }
-            SessionAction::Answer { ask, answers } => {
-                let reply = self.asks.answer(&ask, answers);
+            SessionAction::Answer {
+                ask,
+                answers,
+                feedback,
+            } => {
+                let reply = self.asks.answer(&ask, answers, feedback.as_deref());
                 self.answer_all(turn, reply);
             }
             SessionAction::Done { ask } => {

@@ -338,6 +338,7 @@ pub enum ThreadAction {
     Answer {
         ask: String,
         answers: Option<Vec<Vec<String>>>,
+        feedback: Option<String>,
     },
     Done {
         ask: String,

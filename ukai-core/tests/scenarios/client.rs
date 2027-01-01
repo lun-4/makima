@@ -538,7 +538,12 @@ impl Client {
             SessionAction::Permit { ask, choice }
         } else if let Some(answers) = step.get("answers") {
             let answers = from_value(answers.clone()).map_err(|error| error.to_string())?;
-            SessionAction::Answer { ask, answers }
+            let feedback = step.get("feedback").and_then(Value::as_str).map(str::to_owned);
+            SessionAction::Answer {
+                ask,
+                answers,
+                feedback,
+            }
         } else {
             SessionAction::Done { ask }
         };

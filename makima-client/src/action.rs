@@ -87,6 +87,10 @@ pub enum SessionAction {
     Answer {
         ask: String,
         answers: Option<Vec<Vec<String>>>,
+        /// What the user wrote on the form as a whole, for the agent beside the answers. A client
+        /// from before it sends none.
+        #[serde(default)]
+        feedback: Option<String>,
     },
     /// The user did what an ask of another kind says.
     Done {

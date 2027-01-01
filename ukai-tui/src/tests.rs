@@ -1184,6 +1184,7 @@ fn answer(label: &str) -> SessionAction {
     SessionAction::Answer {
         ask: "ask".to_owned(),
         answers: Some(vec![vec![label.to_owned()]]),
+        feedback: None,
     }
 }
 
