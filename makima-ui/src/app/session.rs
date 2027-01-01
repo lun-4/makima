@@ -404,8 +404,10 @@ impl App {
         {
             return;
         }
+        // The restore has all calls of a chat at once, and asks for their bodies.
+        let is_restored_later = !self.is_shown();
         let wanted = self.chats[index].unknown_calls(&part);
-        let rows = (!wanted.is_empty()).then(|| {
+        let rows = (!wanted.is_empty() && !is_restored_later).then(|| {
             let agent = agent.filter(|_| index > 0);
             self.rows_of(agent, &wanted)
         });
