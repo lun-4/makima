@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use toml_edit::DocumentMut;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::error::McpError;
 use super::foreign::{self, ForeignServer};
@@ -17,6 +17,7 @@ use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 const MCP_SECTION: &str = "mcp";
 const INHERITED_SECTION: &str = "inherited";
 const NO_CONFIG_DIR: &str = "cannot resolve the config dir";
+const IMPORTED_COMMENT: &str = "# imported by makima /inherit";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub(super) const MAX_TIMEOUT_MS: u64 = 300_000;
 
@@ -515,6 +516,83 @@ fn write_enabled(
     Ok(())
 }
 
+fn parse_document(text: &str) -> Result<DocumentMut, McpError> {
+    text.parse()
+        .map_err(|error| McpError::Config(format!("not valid TOML: {error}")))
+}
+
+/// The servers `[mcp]` of {text} declares, however the file writes them.
+pub fn declared_servers(text: &str) -> Result<Vec<String>, McpError> {
+    let doc = parse_document(text)?;
+    Ok(doc
+        .get(MCP_SECTION)
+        .and_then(Item::as_table_like)
+        .map(|servers| servers.iter().map(|(name, _)| name.to_owned()).collect())
+        .unwrap_or_default())
+}
+
+fn string_table(values: &HashMap<String, String>) -> InlineTable {
+    let mut sorted: Vec<_> = values.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .map(|(key, value)| (key.as_str(), Value::from(value.as_str())))
+        .collect()
+}
+
+/// {text} with each of {servers} it does not declare yet added under `[mcp]`,
+/// and the names that were added. What is there stays as it was.
+pub fn add_servers(
+    text: &str,
+    servers: &[(String, RawTransport)],
+) -> Result<(String, Vec<String>), McpError> {
+    let mut doc = parse_document(text)?;
+    let section = doc.entry(MCP_SECTION).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let declared = section
+        .as_table_like_mut()
+        .ok_or_else(|| McpError::Config(format!("[{MCP_SECTION}] is not a table")))?;
+    let mut added = Vec::new();
+    for (name, transport) in servers {
+        if declared.contains_key(name) {
+            continue;
+        }
+        let mut table = Table::new();
+        table
+            .decor_mut()
+            .set_prefix(format!("\n{IMPORTED_COMMENT}\n"));
+        match transport {
+            RawTransport::Stdio(fields) => {
+                table.insert(
+                    "command",
+                    toml_edit::value(Array::from_iter(&fields.command)),
+                );
+                if !fields.environment.is_empty() {
+                    table.insert(
+                        "environment",
+                        toml_edit::value(string_table(&fields.environment)),
+                    );
+                }
+            }
+            RawTransport::Http(fields) => {
+                table.insert("url", toml_edit::value(&fields.url));
+                if !fields.headers.is_empty() {
+                    table.insert("headers", toml_edit::value(string_table(&fields.headers)));
+                }
+            }
+        }
+        declared.insert(name, Item::Table(table));
+        added.push(name.clone());
+    }
+    let text = doc.to_string();
+    toml::from_str::<McpConfig>(&text)
+        .map_err(|error| McpError::Config(format!("the merged file would not load: {error}")))?;
+    Ok((text, added))
+}
+
 fn read_config(path: &Path) -> Result<Option<McpConfig>, McpConfigError> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
@@ -556,6 +634,7 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const WINDOWS_ENV_KEY: &str = "ProgramFiles(x86)";
     const UNSET_HEADER_VAR: &str = "MAKIMA_TEST_MCP_UNSET_84421";
     const EMPTY_HEADER_VAR: &str = "MAKIMA_TEST_MCP_EMPTY_84421";
     const OAUTH_URL: &str = "https://mcp.acme.example.com/mcp";
@@ -601,6 +680,51 @@ mod tests {
 
     /// `mcp__` also starts Claude Code's spelling of a tool, which is for
     /// `--disallowed-tools` to sort out, not a reason to refuse the server.
+    fn copied(name: &str, environment: &[(&str, &str)]) -> (String, RawTransport) {
+        let environment = environment
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let fields = RawStdioFields {
+            command: vec![name.to_owned()],
+            environment,
+        };
+        (name.to_owned(), RawTransport::Stdio(fields))
+    }
+
+    fn stdio_of(config: &McpConfig, name: &str) -> RawStdioFields {
+        match &config.mcp[name].transport {
+            RawTransport::Stdio(fields) => fields.clone(),
+            RawTransport::Http(_) => panic!("expected stdio"),
+        }
+    }
+
+    #[test_case("[mcp.\"github\"]\ncommand = [\"g\"]\n" ; "quoted_name")]
+    #[test_case("[mcp]\ngithub = { command = [\"g\"] }\n" ; "inline_table")]
+    #[test_case("mcp.github.command = [\"g\"]\n" ; "dotted_keys")]
+    fn a_declared_server_is_not_added_twice(existing: &str) {
+        let servers = [
+            copied("github", &[]),
+            copied("fresh", &[(WINDOWS_ENV_KEY, "C:\\x")]),
+        ];
+        let (text, added) = add_servers(existing, &servers).unwrap();
+        assert_eq!(added, ["fresh"]);
+        let config: McpConfig = toml::from_str(&text).unwrap();
+        assert_eq!(stdio_of(&config, "github").command, ["g"]);
+        assert_eq!(
+            stdio_of(&config, "fresh").environment[WINDOWS_ENV_KEY],
+            "C:\\x"
+        );
+        let mut declared = declared_servers(&text).unwrap();
+        declared.sort();
+        assert_eq!(declared, ["fresh", "github"]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_gets_no_servers() {
+        assert!(add_servers("[mcp\n", &[copied("a", &[])]).is_err());
+    }
+
     #[test]
     fn parse_server_accepts_the_name_mcp() {
         parse_server("mcp".into(), stdio_raw(&["echo"])).unwrap();

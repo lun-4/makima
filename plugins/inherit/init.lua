@@ -15,7 +15,6 @@
 local H = require("inherit_helpers")
 local T = require("inherit_transcripts")
 
-local RULE_FILE = "AGENTS.md"
 local IMPORT_MARKER = "<!-- imported by makima /inherit from "
 local IMPORT_END = "<!-- /imported -->"
 local MAX_RULE_BYTES = 512 * 1024
@@ -26,6 +25,7 @@ local UNTITLED = "(untitled)"
 local IMPORTED_TITLE = "Imported session"
 local NO_PROJECT = "project not recorded"
 local ALREADY_IMPORTED = "already imported"
+local ALREADY_EXISTS = "already exists"
 local LEDGER_FILE = "inherit.json"
 local MAX_NAMED_SESSIONS = 3
 
@@ -95,14 +95,11 @@ local function read_own(path)
   return nil, "cannot read " .. path .. ": " .. tostring(err or stat_err)
 end
 
--- Appends a foreign rule to the global makima AGENTS.md inside a marked block.
-
--- A block already there is replaced, so re-running is idempotent.
+-- Appends a foreign rule to its `target` inside a marked block: makima's
+-- global AGENTS.md for a rule the other agent applies everywhere, the
+-- project's AGENTS.local.md for one a repository keeps. A block already there
+-- is replaced, so re-running is idempotent.
 local function import_rule(rule)
-  local dir = makima.env.config_dir()
-  if not dir then
-    return nil, "cannot resolve makima config dir"
-  end
   local text, err = makima.fs.read(rule.path)
   if not text then
     return nil, "read error: " .. tostring(err)
@@ -110,7 +107,7 @@ local function import_rule(rule)
   if #text > MAX_RULE_BYTES then
     return nil, "larger than " .. MAX_RULE_BYTES .. " bytes"
   end
-  local path = makima.fs.joinpath(dir, RULE_FILE)
+  local path = rule.target
   local existing, read_err = read_own(path)
   if not existing then
     return nil, read_err
@@ -129,7 +126,7 @@ local function import_rule(rule)
   else
     existing = existing .. (existing == "" and "" or "\n") .. block
   end
-  makima.fs.mkdir(dir, { parents = true })
+  makima.fs.mkdir(makima.fs.dirname(path), { parents = true })
   local ok, werr = makima.fs.atomic_write(path, existing)
   if not ok then
     return nil, "write error: " .. tostring(werr)
@@ -138,20 +135,19 @@ local function import_rule(rule)
 end
 
 -- Skills go to `<project>/.makima/skills/<name>/SKILL.md`, a tree makima's own
--- skill tool already scans. Source frontmatter is kept as it was.
+-- skill tool already scans. The file is copied as it is, so its frontmatter
+-- (a description, whether the model may call it) says the same here.
 local function import_skill(skill, cwd)
   local target, target_err = H.skill_target(cwd, skill.name)
   if not target then
     return nil, target_err
   end
   if makima.fs.metadata(target) then
-    return nil, "already exists"
+    return nil, ALREADY_EXISTS
   end
-  local body = skill.content
-  if not skill.frontmatter then
-    body = "---\nname: " .. skill.name .. "\ndescription: " .. (skill.description or "") .. "\n---\n" .. body
-  elseif not skill.frontmatter:match("\ndescription:") and skill.description ~= "" then
-    body = "---\n" .. skill.frontmatter .. "\ndescription: " .. skill.description .. "\n---\n" .. body
+  local body = skill.text
+  if not skill.has_frontmatter then
+    body = "---\nname: " .. skill.name .. "\ndescription: \n---\n" .. body
   end
   local ok, err = makima.fs.mkdir(makima.fs.dirname(target), { parents = true })
   if ok then
@@ -179,7 +175,7 @@ local function import_memory(memory, cwd)
   local name = memory.name:gsub("[^%w%-_]", "-"):sub(1, 60) .. ".md"
   local path = makima.fs.joinpath(memories, name)
   if makima.fs.metadata(path) then
-    return nil, "already exists"
+    return nil, ALREADY_EXISTS
   end
   makima.fs.mkdir(memories, { parents = true })
   local content = helpers.encode_frontmatter({ "imported" }) .. memory.content
@@ -373,16 +369,17 @@ local function inherit_project(cwd)
 end
 
 -- What `/inherit` imported by hand goes into the ledger too, or a launch with
--- `sessions` on would bring back a chat the user deleted since.
-local function remember_imported(conversations)
+-- `sessions` or `memories` on would bring back a chat or a memory the user
+-- deleted since.
+local function remember_imported(items)
   local path = ledger_path()
-  if not path or #conversations == 0 then
+  if not path or #items == 0 then
     return
   end
   local permit = pass_lock:acquire()
   local ledger = read_ledger(path)
-  for _, conversation in ipairs(conversations) do
-    ledger[conversation.path] = { imported = true, mtime = conversation.mtime }
+  for _, item in ipairs(items) do
+    ledger[item.path] = { imported = true, mtime = item.mtime }
   end
   save_ledger(path, ledger)
   permit:release()
@@ -408,7 +405,7 @@ end
 -- so is a second copy of the same text: users often share one file by hand.
 local function global_rules_prompt()
   local dir = makima.env.config_dir()
-  local own = dir and makima.fs.read(makima.fs.joinpath(dir, RULE_FILE)) or ""
+  local own = dir and makima.fs.read(makima.fs.joinpath(dir, H.RULE_FILE)) or ""
   local seen = { [own] = true, [""] = true }
   local out = {}
   for _, rule in ipairs(H.global_rules()) do
@@ -468,41 +465,80 @@ end
 
 -- -- import actions ----------------------------------------------------------
 
--- Each server goes to the `mcp.toml` of its `target`.
+-- Why a server cannot be copied, if it cannot. `mcp.toml` takes a command and
+-- a URL as they are. A project's `mcp.toml` is in the repository, so a value
+-- in plain text there is one `git add` away from everybody who clones it.
+local function mcp_refusal(server)
+  if server.needs_expansion then
+    return "its command or URL has a variable, which mcp.toml does not expand"
+  elseif server.project and server.plain_values then
+    return "it keeps values in plain text, and " .. server.target .. " is in the repository"
+  end
+end
+
+-- Each server goes to the `mcp.toml` of its `target`. Returns the names added,
+-- the files written and what was refused, or nil and why nothing was added.
 local function import_mcp(servers)
   if #servers == 0 then
     return nil, "no new MCP servers found"
   end
-  local by_target = {}
+  local by_target, refused = {}, {}
   for _, server in ipairs(servers) do
-    by_target[server.target] = by_target[server.target] or {}
-    by_target[server.target][server.name] = server
+    local reason = mcp_refusal(server)
+    if reason then
+      refused[#refused + 1] = server.name .. ": " .. reason
+    else
+      by_target[server.target] = by_target[server.target] or {}
+      table.insert(by_target[server.target], server)
+    end
   end
   local merged = {}
-  for path, by_name in pairs(by_target) do
+  for path, list in pairs(by_target) do
     local existing, err = read_own(path)
     if not existing then
       return nil, err
     end
-    merged[path] = { H.merge_mcp_toml(existing, by_name) }
+    local result, merge_err = makima.mcp.merge(existing, list)
+    if not result then
+      return nil, path .. ": " .. tostring(merge_err)
+    end
+    merged[path] = result
   end
-  local added = {}
+  local done = { added = {}, written = {}, refused = refused }
   for path, result in pairs(merged) do
-    local text, names = result[1], result[2]
-    if #names > 0 then
+    if #result.added > 0 then
       makima.fs.mkdir(makima.fs.dirname(path), { parents = true })
-      local ok, err = makima.fs.atomic_write(path, text)
+      local ok, err = makima.fs.atomic_write(path, result.text)
       if not ok then
         return nil, "write error: " .. tostring(err)
       end
-      table.move(names, 1, #names, #added + 1, added)
+      table.move(result.added, 1, #result.added, #done.added + 1, done.added)
+      done.written[#done.written + 1] = path
     end
   end
-  if #added == 0 then
-    return nil, "already configured"
+  if #done.added == 0 then
+    return nil, #refused > 0 and table.concat(refused, "; ") or "already configured"
   end
-  table.sort(added)
-  return added
+  table.sort(done.added)
+  table.sort(done.written)
+  return done
+end
+
+-- What a copy did, with each file named: one in the repository is for the
+-- user to keep out of git or share.
+local function mcp_report(done, cwd)
+  local root = H.project_root(cwd)
+  local lines = { "Added " .. table.concat(done.added, ", ") .. " to " .. table.concat(done.written, " and ") }
+  for _, path in ipairs(done.written) do
+    if path:sub(1, #root) == root then
+      lines[#lines + 1] = path .. " is in the repository: keep it out of git unless the project should share it"
+    end
+  end
+  for _, reason in ipairs(done.refused) do
+    lines[#lines + 1] = "Not copied: " .. reason
+  end
+  lines[#lines + 1] = "Restart makima to connect them"
+  return table.concat(lines, ". ")
 end
 
 local function tally_line(kind, items, apply)
@@ -581,19 +617,25 @@ end
 -- tally so the caller can report what happened.
 local function inherit_all(cwd)
   local plan = build_plan(cwd)
+  local memories = {}
   local tally = {
     tally_line("rules", plan.rules, import_rule),
     tally_line("skills", plan.skills, function(skill)
       return import_skill(skill, cwd)
     end),
     tally_line("memories", plan.memories, function(memory)
-      return import_memory(memory, cwd)
+      local ok, err = import_memory(memory, cwd)
+      if ok or err == ALREADY_EXISTS then
+        memories[#memories + 1] = memory
+      end
+      return ok
     end),
   }
+  remember_imported(memories)
 
   if #plan.mcp > 0 then
-    local added, err = import_mcp(plan.mcp)
-    tally[#tally + 1] = added and ("mcp: " .. #added .. " added") or ("mcp: " .. tostring(err))
+    local done, err = import_mcp(plan.mcp)
+    tally[#tally + 1] = "mcp: " .. (done and mcp_report(done, cwd) or tostring(err))
   else
     tally[#tally + 1] = "mcp: nothing new"
   end
@@ -611,7 +653,8 @@ local function project_line(cwd)
   return (cwd:gsub("/+", "/"):gsub("^(%a)/", "%1:/"))
 end
 
-local function pick_and_apply(cwd, items, apply, describe)
+-- {report} says what a successful {apply} did, when more than its name.
+local function pick_and_apply(cwd, items, apply, describe, report)
   if #items == 0 then
     makima.notify("Nothing to inherit here")
     return
@@ -635,7 +678,7 @@ local function pick_and_apply(cwd, items, apply, describe)
   local ok, err = apply(items[event.index])
   if ok then
     local imported = items[event.index]
-    announce("Imported " .. (imported.name or imported.label or imported.id))
+    announce(report and report(ok) or ("Imported " .. (imported.name or imported.label or imported.id)))
   else
     announce("Import failed: " .. tostring(err))
   end
@@ -645,19 +688,15 @@ end
 -- silently opening the picker: a typo used to look like `/inherit` ignoring it.
 local SUBCOMMANDS = {
   ["import-mcp"] = function(cwd)
-    local added, err = import_mcp(build_plan(cwd).mcp)
-    if added then
-      announce("Added " .. table.concat(added, ", ") .. " to mcp.toml; restart makima")
+    local done, err = import_mcp(build_plan(cwd).mcp)
+    if done then
+      announce(mcp_report(done, cwd))
     else
       announce("MCP import: " .. tostring(err))
     end
   end,
   all = function(cwd)
-    local summary = table.concat(inherit_all(cwd), "; ")
-    if summary:find("mcp: %d+ added") then
-      summary = summary .. ". Restart makima to connect the new MCP servers"
-    end
-    announce(summary)
+    announce(table.concat(inherit_all(cwd), "; "))
   end,
   conversations = function()
     announce(import_every_conversation())
@@ -667,7 +706,10 @@ local SUBCOMMANDS = {
 local function run_picker(cwd)
   local plan = build_plan(cwd)
   local items = {
-    { label = "Rules (" .. #plan.rules .. ")", detail = "foreign rule files makima does not load itself" },
+    {
+      label = "Rules (" .. #plan.rules .. ")",
+      detail = "into makima's AGENTS.md, or this project's AGENTS.local.md for its own",
+    },
     { label = "Skills (" .. #plan.skills .. ")", detail = "copy into this project's .makima/skills" },
     { label = "MCP servers (" .. #plan.mcp .. ")", detail = "copy one into makima's mcp.toml" },
     {
@@ -685,7 +727,7 @@ local function run_picker(cwd)
   end
   if event.index == 1 then
     pick_and_apply(cwd, plan.rules, import_rule, function(rule)
-      return rule.source .. " · " .. rule.path
+      return rule.source .. " · " .. rule.path .. " to " .. rule.target
     end)
   elseif event.index == 2 then
     pick_and_apply(cwd, plan.skills, function(skill)
@@ -699,10 +741,16 @@ local function run_picker(cwd)
       return import_mcp({ server })
     end, function(server)
       return server.origin .. " to " .. server.target
+    end, function(done)
+      return mcp_report(done, cwd)
     end)
   elseif event.index == 4 then
     pick_and_apply(cwd, plan.memories, function(memory)
-      return import_memory(memory, cwd)
+      local ok, err = import_memory(memory, cwd)
+      if ok or err == ALREADY_EXISTS then
+        remember_imported({ memory })
+      end
+      return ok, err
     end, function(memory)
       return memory.description ~= "" and memory.description or memory.path
     end)

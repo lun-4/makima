@@ -5320,6 +5320,54 @@ for _, server in ipairs(makima.mcp.inheritable(makima.uv.cwd()) or {}) do
 end
 ```
 
+---
+
+### `makima.mcp.merge()` {#makima-mcp-merge}
+
+```lua
+makima.mcp.merge({text}, {servers})
+```
+
+Adds servers to the text of an `mcp.toml`. A server the file already
+declares stays as it is, in whatever way the file writes it. Nothing is
+read or written: the caller saves the text.
+
+**Parameters:**
+
+- `{text}` (`string`) The file as it is, or "" for a new one.
+- `{servers}` (`table[]`) Servers in the shape `inheritable` gives them (`name`, and `command` with an optional `environment`, or `url` with optional `headers`). Values are written as they are, `${VAR}` included.
+
+**Returns:** (`table?`, `string?`) `{ text, added }`, where `added` names the servers that are new, or nil and an error when the text is not valid TOML.
+
+**Example:**
+
+```lua
+local merged = makima.mcp.merge("", { { name = "docs", command = { "docs-mcp" } } })
+print(merged.text)
+```
+
+---
+
+### `makima.mcp.declared()` {#makima-mcp-declared}
+
+```lua
+makima.mcp.declared({text})
+```
+
+The servers the text of an `mcp.toml` declares under `[mcp]`.
+
+**Parameters:**
+
+- `{text}` (`string`) The file.
+
+**Returns:** (`string[]?`, `string?`) Server names, or nil and an error when the text is not valid TOML.
+
+**Example:**
+
+```lua
+local names = makima.mcp.declared('[mcp.docs]\ncommand = ["docs-mcp"]')
+```
+
 
 ## makima.api.mode {#makima-api-mode}
 

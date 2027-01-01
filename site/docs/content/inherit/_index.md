@@ -43,11 +43,14 @@ Whatever is off, and the rules and skills that come from a repository, you can c
 
 | Kind | From | Lands in |
 |------|------|----------|
-| Rules | the global rules above while `rules` is off, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.cursor/rules/*.mdc`, `.windsurf/rules/`, `.github/instructions/*.instructions.md` | `~/.config/makima/AGENTS.md`, inside a marked block |
-| Skills | installed Claude Code plugins, and the skill folders above while `skills` is off | `<project>/.makima/skills/<name>/SKILL.md` |
-| MCP servers | the servers `mcp` would start, while `mcp` is off | appended to `~/.config/makima/mcp.toml`, or to `<project>/.makima/mcp.toml` for one the other agent keeps for this project alone |
+| Rules | the global rules above while `rules` is off | `~/.config/makima/AGENTS.md`, inside a marked block |
+| Project rules | `.cursorrules`, `.windsurfrules`, `.clinerules`, `.cursor/rules/*.mdc`, `.windsurf/rules/`, `.github/instructions/*.instructions.md` | `AGENTS.local.md` at the project root, inside a marked block, so they reach only this project |
+| Skills | installed Claude Code plugins, and the skill folders above while `skills` is off | `<project>/.makima/skills/<name>/SKILL.md`, the file as it is |
+| MCP servers | the servers `mcp` would start, while `mcp` is off | `~/.config/makima/mcp.toml`, or `.makima/mcp.toml` at the project root for one the other agent keeps for this project alone |
 | Memories | Claude Code `<project>/memory/*.md`, oh-my-pi `memories/<project>/MEMORY.md` and `learned.md` | the project's Makima memory store, so `/memory` sees them |
 | Conversations | Claude Code, OpenAI Codex, oh-my-pi, Gemini CLI, Continue, Cline and Copilot Chat | new resumable Makima sessions |
+
+A server is copied as the other agent wrote it: a `${VAR}` stays a `${VAR}`, and Makima reads the variable when the server starts. `mcp.toml` does not expand variables in a command or a URL, so a server with one there is not copied. A project's `mcp.toml` is in the repository, so a server for this project alone that keeps a value in plain text, such as a key in its environment, is not copied there. Keep it in the other agent and turn `mcp` on, or add it to `~/.config/makima/mcp.toml` yourself. When `/inherit` writes a project's `mcp.toml`, it says so: keep the file out of git unless the project should share it.
 
 Makima already loads the first of `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `GEMINI.md` and the rest from each project directory, so those are skipped: importing them again would pay for the same text on every request.
 
@@ -65,7 +68,7 @@ Every import is a no-op when there is nothing new. A rule block is replaced in p
 
 ## Limits
 
-- A conversation is converted to Makima's own message shape. The text, thinking, tool calls and tool results come across; tool output that a source stored separately is dropped.
+- A conversation is converted to Makima's own message shape. The text, thinking, tool calls and tool results come across; tool output that a source stored separately is dropped. Every call gets its result, so the chat can go on: a call whose result the source does not have gets a note that none was recorded. Copilot Chat keeps only the line it showed for a call, so that line is the result.
 - Very large transcripts (over 24 MB) are skipped rather than read into memory.
 - A memory is copied once. What the other agent adds to the same file later does not follow.
 - oh-my-pi's memories come across from its `local` backend. The `mnemopi` database and a `hindsight` server are not read.

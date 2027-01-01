@@ -11,6 +11,10 @@ local M = {}
 -- The largest transcript we are willing to read into Lua memory (see the
 -- plugin's memory cap). Listing never reads bodies, so this only gates import.
 M.MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
+-- Where imported rules go: makima's global instructions, and a project's own
+-- that makima reads beside its AGENTS.md.
+M.RULE_FILE = "AGENTS.md"
+M.LOCAL_RULE_FILE = "AGENTS.local.md"
 -- The longest name Agent Skills allows.
 local MAX_SKILL_NAME = 64
 -- The skill folders of other agents that makima does not read by itself: under
@@ -149,15 +153,14 @@ local function parse_skill(path)
   if not text then
     return nil
   end
-  local frontmatter, body = M.split_frontmatter(text)
-  local has_frontmatter = frontmatter ~= ""
+  local frontmatter = "\n" .. M.split_frontmatter(text)
   local name = frontmatter:match("\nname:%s*([^\r\n]*)")
   local description = frontmatter:match("\ndescription:%s*([^\r\n]*)") or ""
   return {
     name = unquote(name or makima.fs.basename(makima.fs.dirname(path)) or "skill"),
     description = unquote(trim(description)),
-    content = body,
-    frontmatter = has_frontmatter and frontmatter or nil,
+    text = text,
+    has_frontmatter = frontmatter ~= "\n",
     location = path,
   }
 end
@@ -198,93 +201,47 @@ function M.skill_target(cwd, name)
   return path
 end
 
--- TOML basic-string quoting. `string.format("%q", s)` emits Lua escapes
--- (`\n`, `\t`, `\ddd`) that TOML rejects, so Windows paths and newlines in a
--- scraped value would produce a file makima refuses to load.
-local TOML_ESCAPES = {
-  ["\\"] = "\\\\",
-  ['"'] = '\\"',
-  ["\n"] = "\\n",
-  ["\r"] = "\\r",
-  ["\t"] = "\\t",
-}
-
-function M.toml_string(value)
-  return '"' .. tostring(value):gsub('[\\"\n\r\t]', TOML_ESCAPES) .. '"'
+-- Where makima reads a project's own files: the root of its checkout, or
+-- the folder itself outside one.
+function M.project_root(cwd)
+  return makima.fs.root(cwd, ".git") or cwd
 end
 
--- Renders one server as its `[mcp.<name>]` table.
-function M.mcp_block(name, server)
-  local out = { "[mcp." .. name .. "]" }
-  if server.command then
-    local quoted = {}
-    for i, value in ipairs(server.command) do
-      quoted[i] = M.toml_string(value)
-    end
-    out[#out + 1] = "command = [" .. table.concat(quoted, ", ") .. "]"
-    if server.environment then
-      local keys = {}
-      for key in pairs(server.environment) do
-        keys[#keys + 1] = key
-      end
-      table.sort(keys)
-      local parts = {}
-      for _, key in ipairs(keys) do
-        parts[#parts + 1] = key .. " = " .. M.toml_string(server.environment[key])
-      end
-      out[#out + 1] = "environment = { " .. table.concat(parts, ", ") .. " }"
-    end
-  else
-    out[#out + 1] = "url = " .. M.toml_string(server.url)
-    if server.headers then
-      local keys = {}
-      for key in pairs(server.headers) do
-        keys[#keys + 1] = key
-      end
-      table.sort(keys)
-      local parts = {}
-      for _, key in ipairs(keys) do
-        parts[#parts + 1] = key .. " = " .. M.toml_string(server.headers[key])
-      end
-      out[#out + 1] = "headers = { " .. table.concat(parts, ", ") .. " }"
+-- A value with no variable in it is written out in plain text: a key, as
+-- often as not.
+local function has_plain_value(values)
+  for _, value in pairs(values or {}) do
+    if not tostring(value):find("${", 1, true) then
+      return true
     end
   end
-  return table.concat(out, "\n")
+  return false
 end
 
--- Appends new servers to an existing mcp.toml. Existing tables are never
--- rewritten, so the user's edits and credentials survive a re-run.
-function M.merge_mcp_toml(existing, servers)
-  local names = {}
-  for name in pairs(servers) do
-    if not existing:find("[mcp." .. name .. "]", 1, true) then
-      names[#names + 1] = name
+-- `mcp.toml` expands variables in `environment` and `headers` only.
+local function needs_expansion(server)
+  for _, arg in ipairs(server.command or {}) do
+    if arg:find("${", 1, true) then
+      return true
     end
   end
-  table.sort(names)
-  if #names == 0 then
-    return existing, {}
-  end
-  local trimmed = existing:gsub("%s+$", "")
-  local out = { trimmed }
-  for _, name in ipairs(names) do
-    out[#out + 1] = ""
-    out[#out + 1] = "# imported by makima /inherit"
-    out[#out + 1] = M.mcp_block(name, servers[name])
-  end
-  return table.concat(out, "\n") .. "\n", names
+  return server.url ~= nil and server.url:find("${", 1, true) ~= nil
 end
 
 -- The servers `/inherit` can copy, each with the `mcp.toml` it goes to: those
 -- the user's other agents start everywhere go to makima's global one, and
 -- those they keep for this project alone to the project's. The discovery is
 -- the one `plugins.inherit.mcp` uses, so nothing a repository ships, nothing
--- of another project and nothing turned off is among them.
+-- of another project and nothing turned off is among them. Values stay as the
+-- other agent wrote them, `${VAR}` included.
 function M.mcp_servers(cwd)
   local global = makima.env.config_dir()
+  local project = join(M.project_root(cwd), ".makima", "mcp.toml")
   local servers = makima.mcp.inheritable(cwd) or {}
   for _, server in ipairs(servers) do
-    server.target = server.project and join(cwd, ".makima", "mcp.toml") or (global and join(global, "mcp.toml"))
+    server.target = server.project and project or (global and join(global, "mcp.toml"))
+    server.plain_values = has_plain_value(server.environment) or has_plain_value(server.headers)
+    server.needs_expansion = needs_expansion(server)
   end
   return servers
 end
@@ -294,9 +251,8 @@ end
 function M.makima_mcp_names(cwd)
   local names = {}
   local function add_from(path)
-    -- One that cannot be read is refused when the import writes.
-    local text = read(path) or ""
-    for name in text:gmatch("%[mcp%.([%w%-_]+)%]") do
+    -- One that cannot be read or parsed is refused when the import writes.
+    for _, name in ipairs(makima.mcp.declared(read(path) or "") or {}) do
       names[name] = true
     end
   end
@@ -304,14 +260,15 @@ function M.makima_mcp_names(cwd)
   if config then
     add_from(join(config, "mcp.toml"))
   end
-  add_from(join(cwd, ".makima", "mcp.toml"))
+  add_from(join(M.project_root(cwd), ".makima", "mcp.toml"))
   return names
 end
 
 -- The instruction file each harness applies to every project.
 function M.global_rules()
   local h = home()
-  if not h then
+  local config = makima.env.config_dir()
+  if not h or not config then
     return {}
   end
   local copilot = env("COPILOT_HOME") or join(h, ".copilot")
@@ -333,6 +290,7 @@ function M.global_rules()
     },
   }) do
     if is_file(rule.path) then
+      rule.target = join(config, M.RULE_FILE)
       out[#out + 1] = rule
     end
   end
@@ -342,14 +300,16 @@ end
 -- Rules: the project's markdown files that steer the model, one list of paths
 -- per source. makima already loads the first of AGENTS.md / CLAUDE.md /
 -- .cursorrules / .windsurfrules / .clinerules / GEMINI.md etc. from the project
--- root itself; the caller drops those.
+-- root itself; the caller drops those. They go to the project's own
+-- AGENTS.local.md, never to every project: a repository wrote them.
 function M.project_rules(cwd)
   local out = {}
   local seen = {}
+  local target = join(M.project_root(cwd), M.LOCAL_RULE_FILE)
   local function add(source, path, label)
     if is_file(path) and not seen[path] then
       seen[path] = true
-      out[#out + 1] = { source = source, path = path, label = label or makima.fs.basename(path) }
+      out[#out + 1] = { source = source, path = path, label = label or makima.fs.basename(path), target = target }
     end
   end
 

@@ -118,8 +118,114 @@ case("gemini_wraps_thoughts", function()
   local doc =
     '{"messages":[{"type":"user","content":"q"},{"type":"gemini","content":"a","thoughts":[{"description":"thinking"}],"toolCalls":[{"id":"g1","name":"x","args":{}}]}]}'
   local result = T.gemini(doc)
-  eq(roles(result.messages), "user,assistant")
+  eq(roles(result.messages), "user,assistant,user")
   eq(kinds(result.messages[2]), "thinking,text,tool_use")
+  eq(result.messages[3].content[1].content, T.NO_RESULT)
+end)
+
+-- The tool_use ids of each assistant message, and those the next message answers.
+local function calls_and_answers(messages)
+  local out = {}
+  for i, message in ipairs(messages) do
+    if message.role == "assistant" then
+      local calls, answers = {}, {}
+      for _, block in ipairs(message.content) do
+        if block.type == "tool_use" then
+          calls[#calls + 1] = block.id
+        end
+      end
+      for _, block in ipairs(messages[i + 1] and messages[i + 1].content or {}) do
+        if block.type == "tool_result" then
+          answers[#answers + 1] = block.tool_use_id
+        end
+      end
+      out[#out + 1] = table.concat(calls, ",") .. "=" .. table.concat(answers, ",")
+    end
+  end
+  return table.concat(out, " ")
+end
+
+local CLAUDE_CALL_A =
+  '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]}}'
+local CLAUDE_CALL_B =
+  '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"b","name":"read","input":{}}]}}'
+local CLAUDE_RESULT_A = '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"A"}]}}'
+local CLAUDE_RESULT_B = '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"B"}]}}'
+local CLAUDE_REPLY = '{"type":"assistant","message":{"id":"n","content":[{"type":"text","text":"done"}]}}'
+
+case("claude_parallel_calls_each_get_their_result", function()
+  local after =
+    T.claude(table.concat({ CLAUDE_CALL_A, CLAUDE_CALL_B, CLAUDE_RESULT_A, CLAUDE_RESULT_B, CLAUDE_REPLY }, "\n"))
+  eq(roles(after.messages), "assistant,user,assistant")
+  eq(calls_and_answers(after.messages), "a,b=a,b =")
+  local between =
+    T.claude(table.concat({ CLAUDE_CALL_A, CLAUDE_RESULT_A, CLAUDE_CALL_B, CLAUDE_RESULT_B, CLAUDE_REPLY }, "\n"))
+  eq(calls_and_answers(between.messages), "a=a b=b =")
+end)
+
+case("a_call_without_a_result_gets_one_and_a_stray_result_goes", function()
+  local result = T.claude(table.concat({
+    CLAUDE_CALL_A,
+    CLAUDE_CALL_B,
+    CLAUDE_RESULT_B,
+    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"nobody","content":"x"}]}}',
+    '{"type":"user","message":{"content":"next"}}',
+  }, "\n"))
+  eq(roles(result.messages), "assistant,user,user")
+  eq(calls_and_answers(result.messages), "a,b=a,b")
+  eq(result.messages[2].content[1].content, T.NO_RESULT)
+  eq(result.messages[2].content[2].content, "B")
+end)
+
+case("codex_calls_in_a_row_are_one_turn", function()
+  local result = T.codex(table.concat({
+    '{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"x","arguments":"{}"}}',
+    '{"type":"response_item","payload":{"type":"function_call","call_id":"b","name":"x","arguments":"{}"}}',
+    '{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"A"}}',
+    '{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"B"}}',
+  }, "\n"))
+  eq(calls_and_answers(result.messages), "a,b=a,b")
+end)
+
+case("codex_keeps_only_what_the_user_typed", function()
+  local result = T.codex(table.concat({
+    '{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<permissions>"}]}}',
+    '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}',
+    '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}',
+    '{"type":"event_msg","payload":{"type":"user_message","message":"go"}}',
+  }, "\n"))
+  eq(roles(result.messages), "user")
+  eq(result.messages[1].content[1].text, "go")
+  eq(T.title(result), "go")
+  -- A rollout with prompts only as events keeps them.
+  local events = T.codex('{"type":"event_msg","payload":{"type":"user_message","message":"only"}}')
+  eq(events.messages[1].content[1].text, "only")
+end)
+
+case("gemini_calls_keep_their_results", function()
+  local doc = [[{"messages":[{"type":"user","content":"q"},{"type":"gemini","content":"","toolCalls":[
+    {"id":"g1","name":"x","args":{},"status":"success","result":[{"functionResponse":{"id":"g1","name":"x","response":{"output":"out"}}}]},
+    {"id":"g2","name":"y","args":{},"status":"error","resultDisplay":"failed"}]},
+    {"type":"gemini","content":"done"}]}]]
+  local result = T.gemini(doc)
+  eq(roles(result.messages), "user,assistant,user,assistant")
+  eq(calls_and_answers(result.messages), "g1,g2=g1,g2 =")
+  eq(result.messages[3].content[1].content, "out")
+  eq(result.messages[3].content[2].content, "failed")
+  eq(result.messages[3].content[2].is_error, true)
+end)
+
+case("copilot_calls_are_answered_before_the_reply_goes_on", function()
+  local jsonl = table.concat({
+    '{"kind":0,"v":{"requests":[{"message":{"text":"q"},"response":[{"value":"looking"},'
+      .. '{"kind":"toolInvocationSerialized","toolCallId":"c1","toolId":"read","invocationMessage":"Reading a","pastTenseMessage":{"value":"Read a"}},'
+      .. '{"value":"found it"}]}]}}',
+  }, "\n")
+  local result = T.copilot(jsonl)
+  eq(roles(result.messages), "user,assistant,user,assistant")
+  eq(calls_and_answers(result.messages), "c1=c1 =")
+  eq(result.messages[3].content[1].content, "Read a")
+  eq(result.messages[4].content[1].text, "found it")
 end)
 
 case("continue_reads_history", function()
@@ -156,12 +262,6 @@ case("copilot_replays_patch_log", function()
   eq(result.messages[2].content[2].text, "answer")
 end)
 
-case("toml_string_escapes_backslashes", function()
-  eq(H.toml_string("C:\\Program Files\\x"), '"C:\\\\Program Files\\\\x"')
-  eq(H.toml_string('a"b'), '"a\\"b"')
-  eq(H.toml_string("line\nbreak"), '"line\\nbreak"')
-end)
-
 case("dir_from_uri_decodes_local_workspaces", function()
   eq(H.dir_from_uri("file:///w%3A/projects%2Dmakima"), "w:/projects-makima")
   eq(H.dir_from_uri("file:///home/x/My%20Project"), "/home/x/My Project")
@@ -178,20 +278,6 @@ case("same_project_matches_only_this_project", function()
   eq(H.same_project({ cwd = "C:/elsewhere" }, "W:/projects/makima"), false)
   -- No recorded project: readable one at a time, never in bulk.
   eq(H.same_project({}, "W:/projects/makima"), false)
-end)
-
-case("merge_mcp_toml_appends_only_new", function()
-  local existing = '[mcp.old]\ncommand = ["a"]\n'
-  local servers = {
-    old = { command = { "a" } },
-    fresh = { command = { "b", "--flag" } },
-  }
-  local merged, added = H.merge_mcp_toml(existing, servers)
-  eq(#added, 1)
-  eq(added[1], "fresh")
-  th.has(merged, "[mcp.old]")
-  th.has(merged, "[mcp.fresh]")
-  th.has(merged, 'command = ["b", "--flag"]')
 end)
 
 case("split_frontmatter_separates_body", function()

@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use makima_agent::agent::remove_orphaned_tool_results;
 use makima_agent::mcp::config::McpConfig;
 use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::session::writer::StoredSession;
 use makima_agent::tools::ToolRegistry;
 use makima_config::PluginsConfig;
-use makima_lua::test_support::{HANG_GUARD, InMemoryFs, run_command, spawn_host};
+use makima_lua::test_support::{FsBackend, HANG_GUARD, InMemoryFs, run_command, spawn_host};
 use makima_lua::{CompletionCtx, PluginHost, UiAction};
-use makima_providers::ContentBlock;
+use makima_providers::{ContentBlock, Message, Role};
 use makima_storage::StateDir;
 use makima_storage::sessions::SessionSummary;
 use serde_json::{Value, json};
@@ -55,6 +56,11 @@ const HERE: &str = "here";
 const ELSEWHERE: &str = "elsewhere";
 const SHIPPED: &str = "shipped";
 const SECRET: &str = "elsewhere-secret";
+const PLAIN_SECRET: &str = "plain-secret";
+const UNSET_VARIABLE: &str = "${MAKIMA_TEST_INHERIT_UNSET_TOKEN}";
+const SET_VARIABLE: &str = "${PATH}";
+const PROJECT_RULE: &str = "only in this repository";
+const LOCAL_RULE_FILE: &str = "AGENTS.local.md";
 /// Where other agents keep what the plugin reads. Makima's own skill folders
 /// (`.claude/skills` and the like) are not among them.
 const FOREIGN_PLACES: &[&str] = &[
@@ -260,15 +266,32 @@ fn inherit(host: &PluginHost, subcommand: &str) -> String {
     next_notice(host)
 }
 
-fn claude_memory_path() -> PathBuf {
+fn claude_project_dir() -> PathBuf {
     let encoded: String = cwd()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    home()
-        .join(".claude/projects")
-        .join(encoded)
-        .join("memory/build.md")
+    home().join(".claude/projects").join(encoded)
+}
+
+fn claude_memory_path() -> PathBuf {
+    claude_project_dir().join("memory/build.md")
+}
+
+/// Whether each call has its result in the message right after it, as a
+/// provider requires of a conversation that goes on.
+fn every_call_answered(messages: &[Message]) -> bool {
+    messages.iter().enumerate().all(|(index, message)| {
+        message.role != Role::Assistant
+            || message.content.iter().all(|block| match block {
+                ContentBlock::ToolUse { id, .. } => messages.get(index + 1).is_some_and(|next| {
+                    next.content.iter().any(|answer| {
+                        matches!(answer, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
+                    })
+                }),
+                _ => true,
+            })
+    })
 }
 
 fn rules_in_prompt(host: &PluginHost) -> bool {
@@ -526,7 +549,10 @@ fn copied_skills_stay_in_the_makima_skill_folder() {
     let host = machine.boot(json!({}));
     inherit(&host, "all");
     let skills = Path::new(&cwd()).join(".makima").join("skills");
-    assert!(machine.file(&skills.join(SKILL).join("SKILL.md")).is_some());
+    assert_eq!(
+        machine.file(&skills.join(SKILL).join("SKILL.md")),
+        Some(SKILL_BODY.as_bytes().to_vec())
+    );
     let astray: Vec<_> = machine
         .written_paths()
         .into_iter()
@@ -581,4 +607,140 @@ fn a_rule_block_without_its_end_is_not_replaced() {
     let host = machine.boot(json!({}));
     inherit(&host, "all");
     assert_eq!(machine.file(&path), Some(own.into_bytes()));
+}
+
+#[test]
+fn secrets_stay_out_of_the_repository() {
+    let machine = Machine::new();
+    let claude = json!({
+        "mcpServers": {
+            "global-reference": { "command": "g", "env": { "TOKEN": UNSET_VARIABLE } },
+            "global-argument": { "command": "g", "args": [SET_VARIABLE] },
+        },
+        "projects": { cwd(): { "mcpServers": {
+            "local-plain": { "command": "l", "env": { "TOKEN": PLAIN_SECRET } },
+        } } },
+    });
+    machine.fs.seed(
+        &home().join(".claude.json"),
+        claude.to_string().into_bytes(),
+    );
+    let host = machine.boot(json!({}));
+    let notice = inherit(&host, "import-mcp");
+    let global = config_dir().join(MCP_FILE);
+    assert_eq!(machine.servers_in(&global), ["global-reference"]);
+    let written = String::from_utf8(machine.file(&global).unwrap()).unwrap();
+    assert!(written.contains(UNSET_VARIABLE), "{written}");
+    assert!(
+        notice.contains("local-plain") && notice.contains("global-argument"),
+        "{notice}"
+    );
+    let in_project: Vec<_> = machine
+        .written_paths()
+        .into_iter()
+        .filter(|path| path.starts_with(cwd()))
+        .collect();
+    assert_eq!(in_project, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_project_server_goes_where_makima_reads_it() {
+    let machine = Machine::new();
+    machine.seed_mcp_servers();
+    let root = Path::new(&cwd()).parent().unwrap().to_path_buf();
+    machine
+        .fs
+        .seed(&root.join(".git"), b"gitdir: elsewhere".to_vec());
+    let host = machine.boot(json!({}));
+    let notice = inherit(&host, "import-mcp");
+    let project = root.join(".makima").join(MCP_FILE);
+    assert_eq!(machine.servers_in(&project), [HERE]);
+    assert!(notice.contains(&project.display().to_string()), "{notice}");
+}
+
+#[test]
+fn a_repositorys_rules_stay_in_the_repository() {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    machine.fs.seed(
+        &Path::new(&cwd()).join(".cursor/rules/style.mdc"),
+        PROJECT_RULE.as_bytes().to_vec(),
+    );
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    let text = |path: PathBuf| String::from_utf8(machine.file(&path).unwrap_or_default()).unwrap();
+    let global = text(config_dir().join(RULE_FILE));
+    assert!(
+        global.contains(RULE) && !global.contains(PROJECT_RULE),
+        "{global}"
+    );
+    assert!(text(Path::new(&cwd()).join(LOCAL_RULE_FILE)).contains(PROJECT_RULE));
+}
+
+#[test]
+fn a_memory_imported_by_hand_stays_deleted() {
+    let machine = Machine::new();
+    machine
+        .fs
+        .seed(&claude_memory_path(), MEMORY.as_bytes().to_vec());
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    drop(host);
+    let [(imported, _)] = machine
+        .fs
+        .files()
+        .into_iter()
+        .filter(|(path, bytes)| {
+            path.starts_with(machine.state.path())
+                && String::from_utf8_lossy(bytes).ends_with(MEMORY_BODY)
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    smol::block_on(machine.fs.rm(imported, false, false)).unwrap();
+
+    let host = machine.boot(json!({ "sessions": true, "memories": true }));
+    launch(&host);
+    machine.fence(&host, "fence");
+    assert_eq!(machine.imported_memories(), 0);
+}
+
+#[test]
+fn an_imported_chat_with_parallel_calls_can_go_on() {
+    let machine = Machine::new();
+    let call = |id: &str| {
+        json!({ "type": "assistant", "cwd": cwd(), "message": { "id": "m", "content": [
+            { "type": "tool_use", "id": id, "name": "read", "input": {} }
+        ] } })
+    };
+    let result = |id: &str| {
+        json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": TOOL_OUTPUT }
+        ] } })
+    };
+    let records = [
+        json!({ "type": "user", "cwd": cwd(), "message": { "content": FIRST_PROMPT } }),
+        call("a"),
+        call("b"),
+        result("a"),
+        result("b"),
+        json!({ "type": "assistant", "message": { "id": "n", "content": [{ "type": "text", "text": "done" }] } }),
+    ];
+    let text = records.map(|record| record.to_string()).join("\n");
+    machine.fs.seed(
+        &claude_project_dir().join("parallel.jsonl"),
+        text.into_bytes(),
+    );
+    let host = machine.boot(json!({}));
+    inherit(&host, "conversations");
+    let sessions = machine.sessions();
+    let [summary] = sessions.as_slice() else {
+        panic!("one session, not {}", sessions.len());
+    };
+    let mut messages = StoredSession::load(summary.id, &machine.storage())
+        .unwrap()
+        .messages()
+        .to_vec();
+    assert!(every_call_answered(&messages));
+    assert!(!remove_orphaned_tool_results(&mut messages));
 }

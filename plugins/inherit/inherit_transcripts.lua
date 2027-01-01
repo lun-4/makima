@@ -12,6 +12,10 @@
 local M = {}
 
 local MAX_TEXT_BYTES = 200 * 1024
+-- The result of a call the transcript never answered.
+M.NO_RESULT = "(no result was recorded)"
+-- What Codex puts in the user's turn besides what the user typed.
+local CODEX_INJECTED = { "<environment_context>", "<user_instructions>", "# AGENTS.md instructions" }
 local TITLE_BYTES = 60
 -- A number of seconds this large is a date thousands of years away, so a
 -- source that writes one means milliseconds.
@@ -121,10 +125,8 @@ local function text_block(text)
   return clipped and { type = "text", text = clipped } or nil
 end
 
--- Appends one turn after dropping empty blocks. Consecutive turns of the same
--- role are left as separate messages on purpose: makima's own history has one
--- assistant message per model call, and merging would detach a tool_use from
--- the tool_result that answers it.
+-- Appends one turn after dropping empty blocks. `answer_calls` puts the turns
+-- that carry calls and results into the shape a model takes.
 local function push_message(messages, role, blocks)
   local kept = {}
   for _, block in ipairs(blocks or {}) do
@@ -135,6 +137,79 @@ local function push_message(messages, role, blocks)
   if #kept > 0 then
     messages[#messages + 1] = { role = role, content = kept }
   end
+end
+
+local function answers_all(assistant, answered)
+  for _, block in ipairs(assistant.content) do
+    if block.type == "tool_use" and not answered[block.id] then
+      return false
+    end
+  end
+  return true
+end
+
+-- {messages} as a model takes them: each assistant message with calls is
+-- followed by a user message with a result for every one of them, in their
+-- order. Sources write parallel calls as a record each, with the results
+-- before, between or after them, so assistant messages in a row become one,
+-- until a user turn or the last missing result ends it. A result that answers
+-- no call is dropped, and a call without one gets `NO_RESULT`.
+function M.answer_calls(messages)
+  local results = {}
+  for _, message in ipairs(messages) do
+    for _, block in ipairs(message.content) do
+      if block.type == "tool_result" and results[block.tool_use_id] == nil then
+        results[block.tool_use_id] = block
+      end
+    end
+  end
+  local out, called, answered = {}, {}, {}
+  local open
+  local function close()
+    local answers = {}
+    for _, block in ipairs(open and open.content or {}) do
+      if block.type == "tool_use" then
+        answers[#answers + 1] = results[block.id]
+          or { type = "tool_result", tool_use_id = block.id, content = M.NO_RESULT, is_error = true }
+      end
+    end
+    push_message(out, "user", answers)
+    open = nil
+  end
+  for _, message in ipairs(messages) do
+    if message.role == "assistant" then
+      local kept = {}
+      for _, block in ipairs(message.content) do
+        if block.type ~= "tool_use" or not called[block.id] then
+          if block.type == "tool_use" then
+            called[block.id] = true
+          end
+          kept[#kept + 1] = block
+        end
+      end
+      if #kept > 0 and open then
+        table.move(kept, 1, #kept, #open.content + 1, open.content)
+      elseif #kept > 0 then
+        open = { role = "assistant", content = kept }
+        out[#out + 1] = open
+      end
+    else
+      local said = {}
+      for _, block in ipairs(message.content) do
+        if block.type == "tool_result" then
+          answered[block.tool_use_id] = true
+        else
+          said[#said + 1] = block
+        end
+      end
+      if open and (#said > 0 or answers_all(open, answered)) then
+        close()
+      end
+      push_message(out, message.role, said)
+    end
+  end
+  close()
+  return out
 end
 
 -- Claude Code: records carry `message.content` arrays with Anthropic block
@@ -206,14 +281,27 @@ function M.claude(text)
   return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
+local function codex_injected(text)
+  for _, prefix in ipairs(CODEX_INJECTED) do
+    if text:sub(1, #prefix) == prefix then
+      return true
+    end
+  end
+  return false
+end
+
 -- Codex rollouts interleave `response_item` and `event_msg` records. The
 -- response items carry the canonical turns (user text, assistant text,
--- function calls and outputs), so event messages only fill gaps.
+-- function calls and outputs). Older rollouts write each prompt as both, so a
+-- prompt of an event counts only when no response item had one. Developer
+-- messages and the context Codex adds to a user turn are Codex's own.
 function M.codex(text)
   local messages = {}
   local title
   local cwd
   local span = {}
+  local item_prompts = false
+  local event_prompts = {}
   for _, record in ipairs(decode_jsonl(text)) do
     note_time(span, record.timestamp)
     local payload = record.payload
@@ -221,20 +309,22 @@ function M.codex(text)
       title = title or payload.title
       cwd = cwd or payload.cwd
     elseif record.type == "response_item" and type(payload) == "table" then
-      if payload.type == "message" then
+      if payload.type == "message" and (payload.role == "user" or payload.role == "assistant") then
         local parts = {}
         for _, item in ipairs(payload.content or {}) do
           if
-            type(item) == "table" and (item.type == "input_text" or item.type == "output_text" or item.type == "text")
+            type(item) == "table"
+            and (item.type == "input_text" or item.type == "output_text" or item.type == "text")
+            and type(item.text) == "string"
+            and not (payload.role == "user" and codex_injected(item.text))
           then
             parts[#parts + 1] = item.text
           end
         end
-        push_message(
-          messages,
-          payload.role == "assistant" and "assistant" or "user",
-          { text_block(table.concat(parts, "\n")) }
-        )
+        if #parts > 0 then
+          item_prompts = item_prompts or payload.role == "user"
+          push_message(messages, payload.role, { text_block(table.concat(parts, "\n")) })
+        end
       elseif payload.type == "function_call" or payload.type == "custom_tool_call" then
         local id = payload.call_id or payload.id
         if id and payload.name then
@@ -257,7 +347,17 @@ function M.codex(text)
       end
     elseif record.type == "event_msg" and type(payload) == "table" and payload.type == "user_message" then
       push_message(messages, "user", { text_block(payload.message) })
+      event_prompts[messages[#messages]] = true
     end
+  end
+  if item_prompts then
+    local kept = {}
+    for _, message in ipairs(messages) do
+      if not event_prompts[message] then
+        kept[#kept + 1] = message
+      end
+    end
+    messages = kept
   end
   return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
@@ -318,7 +418,29 @@ function M.omp(text)
   return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
--- Gemini CLI chat snapshots: a flat `messages` array, role in `type`.
+-- The text of a Gemini tool call's result: the `functionResponse` parts it
+-- sent back to the model, else what the CLI showed.
+local function gemini_result(call)
+  local parts = {}
+  for _, part in ipairs(type(call.result) == "table" and call.result or {}) do
+    local response = type(part) == "table" and type(part.functionResponse) == "table" and part.functionResponse.response
+    if type(response) == "table" then
+      local value = response.output or response.error
+      if type(value) == "string" then
+        parts[#parts + 1] = value
+      elseif value ~= nil then
+        parts[#parts + 1] = makima.json.encode(value)
+      end
+    end
+  end
+  if #parts == 0 and type(call.resultDisplay) == "string" then
+    parts[1] = call.resultDisplay
+  end
+  return #parts > 0 and table.concat(parts, "\n") or nil
+end
+
+-- Gemini CLI chat snapshots: a flat `messages` array, role in `type`. A reply
+-- holds its tool calls with their results.
 function M.gemini(text)
   local ok, data = pcall(makima.json.decode, text)
   if not ok or type(data) ~= "table" or type(data.messages) ~= "table" then
@@ -331,7 +453,7 @@ function M.gemini(text)
   for _, message in ipairs(data.messages) do
     if type(message) == "table" then
       note_time(span, message.timestamp)
-      local blocks = {}
+      local blocks, results = {}, {}
       if message.type == "gemini" then
         for _, thought in ipairs(message.thoughts or {}) do
           if type(thought) == "table" then
@@ -342,12 +464,21 @@ function M.gemini(text)
         for _, call in ipairs(message.toolCalls or {}) do
           if type(call) == "table" and call.id and call.name then
             blocks[#blocks + 1] = { type = "tool_use", id = call.id, name = call.name, input = call.args or {} }
+            local result = gemini_result(call)
+            results[#results + 1] = result
+              and {
+                type = "tool_result",
+                tool_use_id = call.id,
+                content = clip(result),
+                is_error = call.status == "error" or call.status == "cancelled",
+              }
           end
         end
       else
         blocks[1] = text_block(message.content)
       end
       push_message(messages, message.type == "gemini" and "assistant" or "user", blocks)
+      push_message(messages, "user", results)
     end
   end
   return { messages = messages, started_at = span.started_at, ended_at = span.ended_at }
@@ -500,10 +631,20 @@ function M.copilot(text)
       note_time(span, request.timestamp)
       local prompt = type(request.message) == "table" and request.message.text
       push_message(messages, "user", { text_block(prompt) })
-      local blocks = {}
+      -- What the model says after a call is a reply of its own, after the
+      -- results.
+      local blocks, results = {}, {}
+      local function said()
+        if #results > 0 then
+          push_message(messages, "assistant", blocks)
+          push_message(messages, "user", results)
+          blocks, results = {}, {}
+        end
+      end
       for _, item in ipairs(request.response or {}) do
         if type(item) == "table" then
           if item.kind == "thinking" then
+            said()
             blocks[#blocks + 1] = { type = "thinking", thinking = clip(item.value) or "" }
           elseif item.kind == "toolInvocationSerialized" and item.toolCallId then
             local label = item.invocationMessage
@@ -516,12 +657,25 @@ function M.copilot(text)
               name = item.toolId or "tool",
               input = { description = clip(label) or "" },
             }
+            -- Copilot keeps what a call did only as the line it shows.
+            local done = item.pastTenseMessage
+            if type(done) == "table" then
+              done = done.value
+            end
+            results[#results + 1] = {
+              type = "tool_result",
+              tool_use_id = item.toolCallId,
+              content = clip(done) or M.NO_RESULT,
+              is_error = false,
+            }
           elseif item.kind == nil and type(item.value) == "string" then
+            said()
             blocks[#blocks + 1] = text_block(item.value)
           end
         end
       end
       push_message(messages, "assistant", blocks)
+      push_message(messages, "user", results)
     end
   end
   return { messages = messages, title = title, started_at = span.started_at, ended_at = span.ended_at }
@@ -536,6 +690,15 @@ M.CONVERTERS = {
   cline = M.cline,
   copilot = M.copilot,
 }
+for source, convert in pairs(M.CONVERTERS) do
+  local function answered(text)
+    local converted = convert(text)
+    converted.messages = M.answer_calls(converted.messages)
+    return converted
+  end
+  M.CONVERTERS[source] = answered
+  M[source] = answered
+end
 
 -- The name a session list shows: the transcript's own title, else the first
 -- user text, collapsed onto one line. Nil when the transcript has neither.
