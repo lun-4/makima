@@ -895,6 +895,9 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
             .unwrap();
 
         runtime.activate_deferred();
+        // The count comes after the first frame.
+        let _ = runtime.handles.events.sync().recv();
+        runtime.app.hear_lines();
         let notice = continuation_notice(0, 1);
         assert_eq!(
             runtime.app.notices().last(),
