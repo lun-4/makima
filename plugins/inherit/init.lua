@@ -79,21 +79,9 @@ local function cwd_of(ctx)
 end
 
 -- -- import writers ----------------------------------------------------------
-
--- The text of one of makima's own files, or "" when there is none yet. Nil
--- and an error when it is there and cannot be read: writing then would put
--- the import in place of what the user has.
-local function read_own(path)
-  local text, err = makima.fs.read(path)
-  if text then
-    return text
-  end
-  local meta, stat_err = makima.fs.metadata(path)
-  if not meta and not stat_err then
-    return ""
-  end
-  return nil, "cannot read " .. path .. ": " .. tostring(err or stat_err)
-end
+--
+-- Each writes through `H.write_own`, so none follows a link out of makima's
+-- own files.
 
 -- Appends a foreign rule to its `target` inside a marked block: makima's
 -- global AGENTS.md for a rule the other agent applies everywhere, the
@@ -108,7 +96,7 @@ local function import_rule(rule)
     return nil, "larger than " .. MAX_RULE_BYTES .. " bytes"
   end
   local path = rule.target
-  local existing, read_err = read_own(path)
+  local existing, read_err = H.read_own(rule.base, path)
   if not existing then
     return nil, read_err
   end
@@ -126,16 +114,12 @@ local function import_rule(rule)
   else
     existing = existing .. (existing == "" and "" or "\n") .. block
   end
-  makima.fs.mkdir(makima.fs.dirname(path), { parents = true })
-  local ok, werr = makima.fs.atomic_write(path, existing)
-  if not ok then
-    return nil, "write error: " .. tostring(werr)
-  end
-  return true
+  return H.write_own(rule.base, path, existing)
 end
 
--- Skills go to `<project>/.makima/skills/<name>/SKILL.md`, a tree makima's own
--- skill tool already scans. The file is copied as it is, so its frontmatter
+-- Skills go to `<project>/.makima/skills/<name>/`, a tree makima's own skill
+-- tool already scans. The folder is copied whole, as its `SKILL.md` may point
+-- at scripts and notes beside it, and the file as it is, so its frontmatter
 -- (a description, whether the model may call it) says the same here.
 local function import_skill(skill, cwd)
   local target, target_err = H.skill_target(cwd, skill.name)
@@ -145,16 +129,28 @@ local function import_skill(skill, cwd)
   if makima.fs.metadata(target) then
     return nil, ALREADY_EXISTS
   end
-  local body = skill.text
-  if not skill.has_frontmatter then
-    body = "---\nname: " .. skill.name .. "\ndescription: \n---\n" .. body
+  local source = makima.fs.dirname(skill.location)
+  local files, files_err = H.skill_files(source)
+  if not files then
+    return nil, files_err
   end
-  local ok, err = makima.fs.mkdir(makima.fs.dirname(target), { parents = true })
-  if ok then
-    ok, err = makima.fs.atomic_write(target, body)
-  end
-  if not ok then
-    return nil, "write error: " .. tostring(err)
+  for _, rel in ipairs(files) do
+    local content, err
+    if rel == H.SKILL_FILE then
+      content = skill.has_frontmatter and skill.text
+        or ("---\nname: " .. skill.name .. "\ndescription: \n---\n" .. skill.text)
+    else
+      content, err = makima.fs.read_bytes(makima.fs.joinpath(source, rel))
+    end
+    local ok
+    if content then
+      ok, err = H.write_own(cwd, makima.fs.joinpath(target, rel), content)
+    end
+    if not ok then
+      -- Half a skill would win over the whole one on its name.
+      makima.fs.rm(target, { recursive = true, force = true })
+      return nil, tostring(err)
+    end
   end
   return true
 end
@@ -170,20 +166,15 @@ local function import_memory(memory, cwd)
   if not state then
     return nil, "cannot resolve makima state dir"
   end
+  -- The memory plugin's own rule for a project's store, or `/memory` would
+  -- look elsewhere.
   local root = makima.fs.root(cwd, ".git") or cwd
-  local memories = makima.fs.joinpath(state, "projects", helpers.project_id(root), "memories")
   local name = memory.name:gsub("[^%w%-_]", "-"):sub(1, 60) .. ".md"
-  local path = makima.fs.joinpath(memories, name)
+  local path = makima.fs.joinpath(state, "projects", helpers.project_id(root), "memories", name)
   if makima.fs.metadata(path) then
     return nil, ALREADY_EXISTS
   end
-  makima.fs.mkdir(memories, { parents = true })
-  local content = helpers.encode_frontmatter({ "imported" }) .. memory.content
-  local wok, err = makima.fs.atomic_write(path, content)
-  if not wok then
-    return nil, "write error: " .. tostring(err)
-  end
-  return true
+  return H.write_own(state, path, helpers.encode_frontmatter({ "imported" }) .. memory.content)
 end
 
 -- Saves one converted transcript as a stored session and returns its id. The
@@ -267,7 +258,7 @@ local function save_ledger(path, ledger)
       ledger[key] = saved
     end
   end
-  local ok, err = makima.fs.atomic_write(path, makima.json.encode(ledger))
+  local ok, err = H.write_own(makima.env.state_dir(), path, makima.json.encode(ledger))
   if not ok then
     makima.log.warn("cannot save " .. path .. ": " .. tostring(err))
   end
@@ -315,8 +306,8 @@ end
 local function import_new_memories(ledger, cwd)
   for _, memory in ipairs(H.memories(cwd)) do
     if not ledger[memory.path] then
-      local _, err = import_memory(memory, cwd)
-      if not (err and err:find("error", 1, true)) then
+      local ok, err = import_memory(memory, cwd)
+      if ok or err == ALREADY_EXISTS then
         ledger[memory.path] = { imported = true }
       end
     end
@@ -447,7 +438,7 @@ local function build_plan(cwd)
   local mcp = {}
   -- With `mcp` on, they start from where they are already.
   for _, server in ipairs(options.mcp and {} or H.mcp_servers(cwd)) do
-    if server.target and not configured[server.name] then
+    if not configured[server.name] then
       mcp[#mcp + 1] = server
     end
   end
@@ -466,13 +457,14 @@ end
 -- -- import actions ----------------------------------------------------------
 
 -- Why a server cannot be copied, if it cannot. `mcp.toml` takes a command and
--- a URL as they are. A project's `mcp.toml` is in the repository, so a value
--- in plain text there is one `git add` away from everybody who clones it.
+-- a URL as they are.
 local function mcp_refusal(server)
-  if server.needs_expansion then
+  if server.project then
+    return "the other agent keeps it for this project alone, and /inherit writes no server into the repository"
+  elseif not server.target then
+    return "makima has no config directory"
+  elseif server.needs_expansion then
     return "its command or URL has a variable, which mcp.toml does not expand"
-  elseif server.project and server.plain_values then
-    return "it keeps values in plain text, and " .. server.target .. " is in the repository"
   end
 end
 
@@ -482,19 +474,20 @@ local function import_mcp(servers)
   if #servers == 0 then
     return nil, "no new MCP servers found"
   end
-  local by_target, refused = {}, {}
+  local by_target, bases, refused = {}, {}, {}
   for _, server in ipairs(servers) do
     local reason = mcp_refusal(server)
     if reason then
       refused[#refused + 1] = server.name .. ": " .. reason
     else
       by_target[server.target] = by_target[server.target] or {}
+      bases[server.target] = server.base
       table.insert(by_target[server.target], server)
     end
   end
   local merged = {}
   for path, list in pairs(by_target) do
-    local existing, err = read_own(path)
+    local existing, err = H.read_own(bases[path], path)
     if not existing then
       return nil, err
     end
@@ -507,10 +500,9 @@ local function import_mcp(servers)
   local done = { added = {}, written = {}, refused = refused }
   for path, result in pairs(merged) do
     if #result.added > 0 then
-      makima.fs.mkdir(makima.fs.dirname(path), { parents = true })
-      local ok, err = makima.fs.atomic_write(path, result.text)
+      local ok, err = H.write_own(bases[path], path, result.text)
       if not ok then
-        return nil, "write error: " .. tostring(err)
+        return nil, err
       end
       table.move(result.added, 1, #result.added, #done.added + 1, done.added)
       done.written[#done.written + 1] = path
@@ -524,16 +516,9 @@ local function import_mcp(servers)
   return done
 end
 
--- What a copy did, with each file named: one in the repository is for the
--- user to keep out of git or share.
-local function mcp_report(done, cwd)
-  local root = H.project_root(cwd)
+-- What a copy did, with each file named, and each server it left out.
+local function mcp_report(done)
   local lines = { "Added " .. table.concat(done.added, ", ") .. " to " .. table.concat(done.written, " and ") }
-  for _, path in ipairs(done.written) do
-    if path:sub(1, #root) == root then
-      lines[#lines + 1] = path .. " is in the repository: keep it out of git unless the project should share it"
-    end
-  end
   for _, reason in ipairs(done.refused) do
     lines[#lines + 1] = "Not copied: " .. reason
   end
@@ -635,7 +620,7 @@ local function inherit_all(cwd)
 
   if #plan.mcp > 0 then
     local done, err = import_mcp(plan.mcp)
-    tally[#tally + 1] = "mcp: " .. (done and mcp_report(done, cwd) or tostring(err))
+    tally[#tally + 1] = "mcp: " .. (done and mcp_report(done) or tostring(err))
   else
     tally[#tally + 1] = "mcp: nothing new"
   end
@@ -690,7 +675,7 @@ local SUBCOMMANDS = {
   ["import-mcp"] = function(cwd)
     local done, err = import_mcp(build_plan(cwd).mcp)
     if done then
-      announce(mcp_report(done, cwd))
+      announce(mcp_report(done))
     else
       announce("MCP import: " .. tostring(err))
     end
@@ -740,10 +725,8 @@ local function run_picker(cwd)
     pick_and_apply(cwd, plan.mcp, function(server)
       return import_mcp({ server })
     end, function(server)
-      return server.origin .. " to " .. server.target
-    end, function(done)
-      return mcp_report(done, cwd)
-    end)
+      return server.origin .. " to " .. (server.target or "nowhere: it is for this project alone")
+    end, mcp_report)
   elseif event.index == 4 then
     pick_and_apply(cwd, plan.memories, function(memory)
       local ok, err = import_memory(memory, cwd)

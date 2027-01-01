@@ -15,8 +15,15 @@ M.MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
 -- that makima reads beside its AGENTS.md.
 M.RULE_FILE = "AGENTS.md"
 M.LOCAL_RULE_FILE = "AGENTS.local.md"
+M.MCP_FILE = "mcp.toml"
+M.SKILL_FILE = "SKILL.md"
 -- The longest name Agent Skills allows.
 local MAX_SKILL_NAME = 64
+-- How much of a skill folder `/inherit` copies. A larger one is refused whole:
+-- a skill missing some of its files points its model at nothing.
+local MAX_SKILL_FILES = 200
+local MAX_SKILL_BYTES = 8 * 1024 * 1024
+local MAX_SKILL_DEPTH = 8
 -- The skill folders of other agents that makima does not read by itself: under
 -- the home directory, and under each folder of the project.
 M.SKILL_DIRS = {
@@ -169,7 +176,7 @@ end
 -- clash, matching how makima's own skill tool resolves duplicates.
 local function scan_skills(root, into, seen)
   for _, dirname in ipairs(sorted_entries(root, "directory")) do
-    local path = join(root, dirname, "SKILL.md")
+    local path = join(root, dirname, M.SKILL_FILE)
     if is_file(path) then
       local skill = parse_skill(path)
       if skill and not seen[skill.name] then
@@ -180,42 +187,107 @@ local function scan_skills(root, into, seen)
   end
 end
 
--- Where `/inherit` copies a skill: `<cwd>/.makima/skills/<name>/SKILL.md`. The
--- name comes from a file someone else wrote, so it must be one plain folder
--- name, and no folder on the way may be a link that leads elsewhere. Nil and
--- the reason otherwise.
+-- {path}, a file of makima's own below {base}, when nothing on the way from
+-- {base} to it is a link. A link there, which a repository can ship, would
+-- lead a write into a file of somebody else's. Nil and the reason otherwise.
+function M.own_path(base, path)
+  if path:sub(1, #base) ~= base then
+    return nil, path .. " is not in " .. base
+  end
+  local current = base
+  for part in path:sub(#base + 1):gmatch("[^/\\]+") do
+    current = join(current, part)
+    local meta, err = makima.fs.metadata(current)
+    if err then
+      return nil, "cannot check " .. current .. ": " .. tostring(err)
+    elseif meta and meta.is_symlink then
+      return nil, current .. " is a link"
+    end
+  end
+  return current
+end
+
+-- The text of {path}, a file of makima's own below {base}, or "" when there is
+-- none yet. Nil and an error when it is there and cannot be read: writing
+-- then would put the import in place of what the user has.
+function M.read_own(base, path)
+  local own, link_err = M.own_path(base, path)
+  if not own then
+    return nil, link_err
+  end
+  local text, err = makima.fs.read(own)
+  if text then
+    return text
+  end
+  local meta, stat_err = makima.fs.metadata(own)
+  if not meta and not stat_err then
+    return ""
+  end
+  return nil, "cannot read " .. own .. ": " .. tostring(err or stat_err)
+end
+
+-- Writes {content} to {path}, a file of makima's own below {base}, and the
+-- folders on the way.
+function M.write_own(base, path, content)
+  local own, link_err = M.own_path(base, path)
+  if not own then
+    return nil, link_err
+  end
+  local ok, err = makima.fs.mkdir(makima.fs.dirname(own), { parents = true })
+  if ok then
+    ok, err = makima.fs.atomic_write(own, content)
+  end
+  if not ok then
+    return nil, "write error: " .. tostring(err)
+  end
+  return true
+end
+
+-- Where `/inherit` copies a skill: `<cwd>/.makima/skills/<name>`. The name
+-- comes from a file someone else wrote, so it must be one plain folder name.
+-- Nil and the reason otherwise.
 function M.skill_target(cwd, name)
   if type(name) ~= "string" or #name > MAX_SKILL_NAME or not name:match("^[%w][%w._%-]*$") then
     return nil, "not a plain folder name: " .. tostring(name)
   end
-  local path = cwd
-  for _, part in ipairs({ ".makima", "skills", name, "SKILL.md" }) do
-    path = join(path, part)
-    local meta, err = makima.fs.metadata(path)
-    if err then
-      return nil, "cannot check " .. path .. ": " .. tostring(err)
-    elseif meta and meta.is_symlink then
-      return nil, path .. " is a link"
+  return M.own_path(cwd, join(cwd, ".makima", "skills", name))
+end
+
+-- The files of the skill folder {dir}, relative to it, when it can be copied
+-- whole: nothing in it is a link, and it is not too large. Nil and the
+-- reason otherwise.
+function M.skill_files(dir)
+  local entries, err = makima.fs.dir(dir, { depth = MAX_SKILL_DEPTH })
+  if not entries then
+    return nil, "cannot list " .. dir .. ": " .. tostring(err)
+  end
+  local files, bytes = {}, 0
+  for _, entry in ipairs(entries) do
+    local rel, kind = entry[1], entry[2]
+    local meta = makima.fs.metadata(join(dir, rel))
+    local depth = select(2, rel:gsub("[/\\]", "")) + 1
+    if kind == "link" or (meta and meta.is_symlink) then
+      return nil, rel .. " in " .. dir .. " is a link"
+    elseif not meta or (kind ~= "file" and kind ~= "directory") then
+      return nil, rel .. " in " .. dir .. " is neither a file nor a folder"
+    elseif kind == "directory" and depth >= MAX_SKILL_DEPTH then
+      return nil, dir .. " has folders more than " .. MAX_SKILL_DEPTH .. " deep"
+    elseif kind == "file" then
+      files[#files + 1] = rel
+      bytes += meta.size
     end
   end
-  return path
+  if #files > MAX_SKILL_FILES or bytes > MAX_SKILL_BYTES then
+    return nil, dir .. " has more than " .. MAX_SKILL_FILES .. " files or " .. (MAX_SKILL_BYTES / 1048576) .. " MB"
+  end
+  table.sort(files)
+  return files
 end
 
 -- Where makima reads a project's own files: the root of its checkout, or
 -- the folder itself outside one.
 function M.project_root(cwd)
-  return makima.fs.root(cwd, ".git") or cwd
-end
-
--- A value with no variable in it is written out in plain text: a key, as
--- often as not.
-local function has_plain_value(values)
-  for _, value in pairs(values or {}) do
-    if not tostring(value):find("${", 1, true) then
-      return true
-    end
-  end
-  return false
+  return makima.env.project_root(cwd) or cwd
 end
 
 -- `mcp.toml` expands variables in `environment` and `headers` only.
@@ -228,19 +300,21 @@ local function needs_expansion(server)
   return server.url ~= nil and server.url:find("${", 1, true) ~= nil
 end
 
--- The servers `/inherit` can copy, each with the `mcp.toml` it goes to: those
--- the user's other agents start everywhere go to makima's global one, and
--- those they keep for this project alone to the project's. The discovery is
--- the one `plugins.inherit.mcp` uses, so nothing a repository ships, nothing
--- of another project and nothing turned off is among them. Values stay as the
--- other agent wrote them, `${VAR}` included.
+-- The servers the user's other agents would start here. Those they start
+-- everywhere have a `target`, makima's global `mcp.toml`. Those they keep for
+-- this project alone have none: the project's own `mcp.toml` is in the
+-- repository, and their keys would be one `git add` away from everybody who
+-- clones it. The discovery is the one `plugins.inherit.mcp` uses, so nothing
+-- a repository ships, nothing of another project and nothing turned off is
+-- among them. Values stay as the other agent wrote them, `${VAR}` included.
 function M.mcp_servers(cwd)
   local global = makima.env.config_dir()
-  local project = join(M.project_root(cwd), ".makima", "mcp.toml")
   local servers = makima.mcp.inheritable(cwd) or {}
   for _, server in ipairs(servers) do
-    server.target = server.project and project or (global and join(global, "mcp.toml"))
-    server.plain_values = has_plain_value(server.environment) or has_plain_value(server.headers)
+    if global and not server.project then
+      server.base = global
+      server.target = join(global, M.MCP_FILE)
+    end
     server.needs_expansion = needs_expansion(server)
   end
   return servers
@@ -258,9 +332,9 @@ function M.makima_mcp_names(cwd)
   end
   local config = makima.env.config_dir()
   if config then
-    add_from(join(config, "mcp.toml"))
+    add_from(join(config, M.MCP_FILE))
   end
-  add_from(join(M.project_root(cwd), ".makima", "mcp.toml"))
+  add_from(join(M.project_root(cwd), ".makima", M.MCP_FILE))
   return names
 end
 
@@ -290,6 +364,7 @@ function M.global_rules()
     },
   }) do
     if is_file(rule.path) then
+      rule.base = config
       rule.target = join(config, M.RULE_FILE)
       out[#out + 1] = rule
     end
@@ -305,11 +380,13 @@ end
 function M.project_rules(cwd)
   local out = {}
   local seen = {}
-  local target = join(M.project_root(cwd), M.LOCAL_RULE_FILE)
+  local project = M.project_root(cwd)
+  local target = join(project, M.LOCAL_RULE_FILE)
   local function add(source, path, label)
     if is_file(path) and not seen[path] then
       seen[path] = true
-      out[#out + 1] = { source = source, path = path, label = label or makima.fs.basename(path), target = target }
+      out[#out + 1] =
+        { source = source, path = path, label = label or makima.fs.basename(path), base = project, target = target }
     end
   end
 
@@ -636,8 +713,9 @@ function M.conversations.omp(cwd)
   return out
 end
 
--- Gemini CLI: `~/.gemini/tmp/<hash>/chats/session-*.json`, with the project
--- root in a sibling `.project_root` file when the CLI wrote one.
+-- Gemini CLI: `~/.gemini/tmp/<hash>/chats/session-*.jsonl`, or `.json` before
+-- v0.39, with the project root in a sibling `.project_root` file when the CLI
+-- wrote one. A chat the CLI carried over to `.jsonl` is listed once.
 function M.conversations.gemini(cwd)
   local h = home()
   if not h then
@@ -651,13 +729,18 @@ function M.conversations.gemini(cwd)
     if project then
       project = project:gsub("%s+$", "")
     end
-    for _, name in ipairs(sorted_entries(join(dir, "chats"), "file")) do
-      if name:match("^session%-.+%.json$") then
+    local names = sorted_entries(join(dir, "chats"), "file")
+    local listed = {}
+    for _, name in ipairs(names) do
+      listed[name] = true
+    end
+    for _, name in ipairs(names) do
+      if name:match("^session%-.+%.jsonl$") or (name:match("^session%-.+%.json$") and not listed[name .. "l"]) then
         local path = join(dir, "chats", name)
         local meta = makima.fs.metadata(path)
         out[#out + 1] = {
           source = "gemini",
-          id = name:gsub("%.json$", ""),
+          id = name:gsub("%.jsonl?$", ""),
           path = path,
           cwd = project and project ~= "" and project or nil,
           mtime = meta and meta.mtime or 0,

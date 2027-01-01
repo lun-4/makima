@@ -3702,6 +3702,32 @@ local dir = makima.env.cache_dir()
 
 ---
 
+### `makima.env.project_root()` {#makima-env-project_root}
+
+```lua
+makima.env.project_root({dir})
+```
+
+The root of the project {dir} belongs to, where makima reads its `.makima`
+directory and `AGENTS.local.md`: the top of its git checkout, or {dir}
+itself outside one. A repository in the home directory is no project root.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{dir}` (`string`) Absolute directory path.
+
+**Returns:** (`string?`) The project root, or nil if it is not valid UTF-8.
+
+**Example:**
+
+```lua
+local root = makima.env.project_root(makima.uv.cwd())
+```
+
+---
+
 ### `makima.env.no_project()` {#makima-env-no_project}
 
 ```lua

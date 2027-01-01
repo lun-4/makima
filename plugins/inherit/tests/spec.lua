@@ -367,13 +367,145 @@ end)
 
 case("a_skill_goes_only_into_its_own_folder", function()
   local project = makima.fs.joinpath(makima.uv.cwd(), "no-such-project")
-  eq(
-    H.skill_target(project, "review-code"),
-    makima.fs.joinpath(project, ".makima", "skills", "review-code", "SKILL.md")
-  )
+  eq(H.skill_target(project, "review-code"), makima.fs.joinpath(project, ".makima", "skills", "review-code"))
   for _, name in ipairs({ "..", ".", "", "../escaped", "a/b", "a\\b", "/abs", "C:", ("x"):rep(65) }) do
     local path, err = H.skill_target(project, name)
     eq(path, nil)
     th.has(err, "not a plain folder name")
   end
+end)
+
+-- The texts of {messages}, one per block, with what a call or a result carries.
+local function texts(messages)
+  local out = {}
+  for _, message in ipairs(messages) do
+    for _, block in ipairs(message.content) do
+      out[#out + 1] = block.text or block.content or block.name
+    end
+  end
+  return table.concat(out, ",")
+end
+
+local function record(fields)
+  return makima.json.encode(fields)
+end
+
+case("claude_keeps_only_the_branch_it_was_on_last", function()
+  local function turn(kind, uuid, parent, content)
+    return record({ type = kind, uuid = uuid, parentUuid = parent, message = { content = content } })
+  end
+  local result = T.claude(table.concat({
+    turn("user", "u1", nil, "first"),
+    turn("assistant", "a1", "u1", { { type = "text", text = "answer" } }),
+    turn("user", "u2", "a1", "taken back"),
+    turn("assistant", "a2", "u2", { { type = "tool_use", id = "old", name = "read", input = {} } }),
+    turn("user", "r2", "a2", { { type = "tool_result", tool_use_id = "old", content = "old result" } }),
+    turn("user", "u3", "a1", "instead"),
+    turn("assistant", "a3", "u3", { { type = "text", text = "new answer" } }),
+    record({ type = "system", uuid = "c1", logicalParentUuid = "a3" }),
+    turn("user", "u4", "c1", "after compaction"),
+  }, "\n"))
+  eq(texts(result.messages), "first,answer,instead,new answer,after compaction")
+end)
+
+case("codex_leaves_out_the_turns_it_rolled_back", function()
+  local function prompt(text)
+    return record({
+      type = "response_item",
+      payload = { type = "message", role = "user", content = { { type = "input_text", text = text } } },
+    }) .. "\n" .. record({ type = "event_msg", payload = { type = "user_message", message = text } })
+  end
+  local function reply(text)
+    return record({
+      type = "response_item",
+      payload = { type = "message", role = "assistant", content = { { type = "output_text", text = text } } },
+    })
+  end
+  local result = T.codex(table.concat({
+    prompt("one"),
+    reply("reply one"),
+    prompt("two"),
+    record({
+      type = "response_item",
+      payload = { type = "function_call", call_id = "c", name = "x", arguments = "{}" },
+    }),
+    record({
+      type = "response_item",
+      payload = { type = "function_call_output", call_id = "c", output = "old result" },
+    }),
+    reply("reply two"),
+    record({ type = "event_msg", payload = { type = "thread_rolled_back", num_turns = 1 } }),
+    prompt("three"),
+    reply("reply three"),
+  }, "\n"))
+  eq(texts(result.messages), "one,reply one,three,reply three")
+end)
+
+case("call_ids_become_ones_every_provider_takes", function()
+  local ids = { "call_a|fc_b", "call_a_fc_b", "call_a|fc_c", ("x"):rep(80) .. "|1", ("x"):rep(80) .. "|2" }
+  local lines = { record({ type = "message", message = { role = "user", content = "go" } }) }
+  for _, id in ipairs(ids) do
+    lines[#lines + 1] = record({
+      type = "message",
+      message = { role = "assistant", content = { { type = "toolCall", id = id, name = "bash", arguments = {} } } },
+    })
+    lines[#lines + 1] = record({
+      type = "message",
+      message = { role = "toolResult", toolCallId = id, content = { { type = "text", text = id } } },
+    })
+  end
+  local result = T.omp(table.concat(lines, "\n"))
+  local seen = {}
+  for i = 2, #result.messages, 2 do
+    local call, answer = result.messages[i].content[1], result.messages[i + 1].content[1]
+    eq(call.id, answer.tool_use_id)
+    eq(call.id:match("^[%w_%-]+$") ~= nil and #call.id <= 64, true)
+    eq(seen[call.id], nil)
+    seen[call.id] = true
+  end
+  eq(#result.messages, 1 + 2 * #ids)
+end)
+
+case("omp_leaves_out_its_own_roles", function()
+  local result = T.omp(table.concat({
+    record({ type = "message", message = { role = "developer", content = "oh-my-pi's own" } }),
+    record({ type = "message", message = { role = "user", content = "mine" } }),
+  }, "\n"))
+  eq(texts(result.messages), "mine")
+end)
+
+case("gemini_reads_prompts_written_as_parts", function()
+  local result = T.gemini(makima.json.encode({
+    messages = {
+      { type = "user", content = { { text = "what " }, { text = "now" } } },
+      { type = "info", content = "the CLI's own" },
+      { type = "gemini", content = { { text = "this" } } },
+    },
+  }))
+  eq(roles(result.messages), "user,assistant")
+  eq(texts(result.messages), "what now,this")
+  eq(T.title(result), "what now")
+end)
+
+case("gemini_replays_a_jsonl_log", function()
+  local call = { id = "g1", name = "x", args = {} }
+  local result = T.gemini(table.concat({
+    record({ sessionId = "s", projectHash = "h", startTime = "2024-02-29T12:00:00Z" }),
+    record({ id = "u1", type = "user", content = { { text = "q" } } }),
+    record({ id = "m1", type = "gemini", content = "", toolCalls = { call } }),
+    record({
+      ["$patch"] = {
+        id = "m1",
+        toolCalls = { { id = "g1", result = { { functionResponse = { response = { output = "out" } } } } } },
+      },
+    }),
+    record({ id = "u2", type = "user", content = { { text = "taken back" } } }),
+    record({ ["$rewindTo"] = "u2" }),
+    record({ id = "u3", type = "user", content = { { text = "again" } } }),
+    record({ id = "m3", type = "gemini", content = "first try" }),
+    record({ id = "m3", type = "gemini", content = "done" }),
+  }, "\n"))
+  eq(roles(result.messages), "user,assistant,user,user,assistant")
+  eq(texts(result.messages), "q,,x,out,again,done")
+  eq(result.started_at, 1709208000)
 end)

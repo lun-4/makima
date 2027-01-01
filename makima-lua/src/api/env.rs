@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use makima_agent::shell::ResolvedShell;
-use makima_config::Shell;
+use makima_config::{ProjectConfig, Shell};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::StateDir;
 use mlua::Lua;
@@ -97,6 +97,25 @@ fn no_project(lua: &Lua) -> mlua::Result<bool> {
     Ok(lua.app_data_ref::<NoProject>().is_some())
 }
 
+/// The root of the project {dir} belongs to, where makima reads its `.makima`
+/// directory and `AGENTS.local.md`: the top of its git checkout, or {dir}
+/// itself outside one. A repository in the home directory is no project root.
+///
+/// @param dir string Absolute directory path.
+/// @return (string?) The project root, or nil if it is not valid UTF-8.
+/// @example
+/// local root = makima.env.project_root(makima.uv.cwd())
+#[lua_fn(guard = FsRead)]
+async fn project_root(_lua: Lua, dir: String) -> mlua::Result<Option<String>> {
+    let root = smol::unblock(move || {
+        ProjectConfig::discover(dir.as_ref())
+            .config_root()
+            .to_path_buf()
+    })
+    .await;
+    Ok(utf8(root))
+}
+
 /// Which shell `makima.fn.jobstart` and the `bash` tool run on Windows:
 /// `"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere.
 ///
@@ -139,7 +158,7 @@ lua_table! {
     /// ```
     "makima.env" => pub(crate) fn create_env_table(perms: &PluginPermissions), DOCS [
         state_dir(perms), config_dir(perms), logs_dir(perms), cache_dir(perms),
-        no_project(perms), shell(perms),
+        project_root(perms), no_project(perms), shell(perms),
     ]
 }
 

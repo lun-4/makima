@@ -10,7 +10,7 @@ use makima_agent::mcp::config::McpConfig;
 use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::session::writer::StoredSession;
 use makima_agent::tools::ToolRegistry;
-use makima_config::PluginsConfig;
+use makima_config::{PluginsConfig, ProjectConfig};
 use makima_lua::test_support::{FsBackend, HANG_GUARD, InMemoryFs, run_command, spawn_host};
 use makima_lua::{CompletionCtx, PluginHost, UiAction};
 use makima_providers::{ContentBlock, Message, Role};
@@ -57,10 +57,16 @@ const ELSEWHERE: &str = "elsewhere";
 const SHIPPED: &str = "shipped";
 const SECRET: &str = "elsewhere-secret";
 const PLAIN_SECRET: &str = "plain-secret";
+const NOT_COPIED: &str = "Not copied";
 const UNSET_VARIABLE: &str = "${MAKIMA_TEST_INHERIT_UNSET_TOKEN}";
 const SET_VARIABLE: &str = "${PATH}";
 const PROJECT_RULE: &str = "only in this repository";
 const LOCAL_RULE_FILE: &str = "AGENTS.local.md";
+const SKILL_FILE: &str = "SKILL.md";
+/// What a skill keeps beside its `SKILL.md`.
+const SKILL_EXTRAS: &[&str] = &["scripts/run.sh", "references/notes.md"];
+#[cfg(unix)]
+const OUTSIDE: &str = "somebody else's file";
 /// Where other agents keep what the plugin reads. Makima's own skill folders
 /// (`.claude/skills` and the like) are not among them.
 const FOREIGN_PLACES: &[&str] = &[
@@ -523,10 +529,12 @@ fn copied_mcp_servers_are_those_that_would_start_here() {
     let machine = Machine::new();
     machine.seed_mcp_servers();
     let host = machine.boot(json!({}));
-    inherit(&host, "import-mcp");
-    let project = Path::new(&cwd()).join(".makima").join(MCP_FILE);
+    let notice = inherit(&host, "import-mcp");
     assert_eq!(machine.servers_in(&config_dir().join(MCP_FILE)), [ON]);
-    assert_eq!(machine.servers_in(&project), [HERE]);
+    assert!(
+        notice.contains(&format!("{NOT_COPIED}: {HERE}")),
+        "{notice}"
+    );
     let leaked = machine
         .fs
         .files()
@@ -564,22 +572,6 @@ fn copied_skills_stay_in_the_makima_skill_folder() {
     assert_eq!(astray, Vec::<PathBuf>::new());
 }
 
-#[cfg(unix)]
-#[test]
-fn a_skill_is_not_copied_through_a_link() {
-    let project = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".makima")).unwrap();
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let source = format!(
-        r#"local path, err = require("inherit_helpers").skill_target({:?}, "{SKILL}")
-assert(path == nil, path)
-assert(err:find("{LINK_ERR}", 1, true), err)"#,
-        project.path().to_str().unwrap()
-    );
-    host.load_source("link_check", &source).unwrap();
-}
-
 #[test_case(RULE_FILE ; "rules")]
 #[test_case(MCP_FILE ; "mcp")]
 fn a_config_that_cannot_be_read_is_not_overwritten(file: &str) {
@@ -610,52 +602,67 @@ fn a_rule_block_without_its_end_is_not_replaced() {
 }
 
 #[test]
-fn secrets_stay_out_of_the_repository() {
+fn a_server_for_this_project_alone_is_copied_nowhere() {
     let machine = Machine::new();
+    let local = [
+        (
+            "local-environment",
+            json!({ "command": "l", "env": { "TOKEN": PLAIN_SECRET } }),
+        ),
+        (
+            "local-argument",
+            json!({ "command": "l", "args": ["--api-key", PLAIN_SECRET] }),
+        ),
+        (
+            "local-url",
+            json!({ "type": "http", "url": format!("https://mcp.test/?api_key={PLAIN_SECRET}") }),
+        ),
+        (
+            "local-default",
+            json!({ "command": "l", "env": { "TOKEN": format!("${{TOKEN:-{PLAIN_SECRET}}}") } }),
+        ),
+    ];
+    let servers: serde_json::Map<_, _> = local
+        .iter()
+        .map(|(name, server)| ((*name).to_owned(), server.clone()))
+        .collect();
     let claude = json!({
         "mcpServers": {
             "global-reference": { "command": "g", "env": { "TOKEN": UNSET_VARIABLE } },
             "global-argument": { "command": "g", "args": [SET_VARIABLE] },
         },
-        "projects": { cwd(): { "mcpServers": {
-            "local-plain": { "command": "l", "env": { "TOKEN": PLAIN_SECRET } },
-        } } },
+        "projects": { cwd(): { "mcpServers": servers } },
     });
-    machine.fs.seed(
-        &home().join(".claude.json"),
-        claude.to_string().into_bytes(),
-    );
+    let claude_file = home().join(".claude.json");
+    machine
+        .fs
+        .seed(&claude_file, claude.to_string().into_bytes());
     let host = machine.boot(json!({}));
     let notice = inherit(&host, "import-mcp");
     let global = config_dir().join(MCP_FILE);
     assert_eq!(machine.servers_in(&global), ["global-reference"]);
     let written = String::from_utf8(machine.file(&global).unwrap()).unwrap();
     assert!(written.contains(UNSET_VARIABLE), "{written}");
-    assert!(
-        notice.contains("local-plain") && notice.contains("global-argument"),
-        "{notice}"
-    );
-    let in_project: Vec<_> = machine
-        .written_paths()
-        .into_iter()
-        .filter(|path| path.starts_with(cwd()))
-        .collect();
-    assert_eq!(in_project, Vec::<PathBuf>::new());
-}
-
-#[test]
-fn a_project_server_goes_where_makima_reads_it() {
-    let machine = Machine::new();
-    machine.seed_mcp_servers();
-    let root = Path::new(&cwd()).parent().unwrap().to_path_buf();
-    machine
+    for name in local
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(["global-argument"])
+    {
+        assert!(
+            notice.contains(&format!("{NOT_COPIED}: {name}")),
+            "{notice}"
+        );
+    }
+    let leaked: Vec<_> = machine
         .fs
-        .seed(&root.join(".git"), b"gitdir: elsewhere".to_vec());
-    let host = machine.boot(json!({}));
-    let notice = inherit(&host, "import-mcp");
-    let project = root.join(".makima").join(MCP_FILE);
-    assert_eq!(machine.servers_in(&project), [HERE]);
-    assert!(notice.contains(&project.display().to_string()), "{notice}");
+        .files()
+        .into_iter()
+        .filter(|(path, bytes)| {
+            path != &claude_file && String::from_utf8_lossy(bytes).contains(PLAIN_SECRET)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(leaked, Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -674,7 +681,10 @@ fn a_repositorys_rules_stay_in_the_repository() {
         global.contains(RULE) && !global.contains(PROJECT_RULE),
         "{global}"
     );
-    assert!(text(Path::new(&cwd()).join(LOCAL_RULE_FILE)).contains(PROJECT_RULE));
+    let root = ProjectConfig::discover(Path::new(&cwd()))
+        .config_root()
+        .to_path_buf();
+    assert!(text(root.join(LOCAL_RULE_FILE)).contains(PROJECT_RULE));
 }
 
 #[test]
@@ -743,4 +753,113 @@ fn an_imported_chat_with_parallel_calls_can_go_on() {
         .to_vec();
     assert!(every_call_answered(&messages));
     assert!(!remove_orphaned_tool_results(&mut messages));
+}
+
+#[test]
+fn a_skill_is_copied_with_its_folder() {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    let source = home().join(".codex/skills").join(SKILL);
+    for extra in SKILL_EXTRAS {
+        machine
+            .fs
+            .seed(&source.join(extra), extra.as_bytes().to_vec());
+    }
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    let copy = Path::new(&cwd()).join(".makima/skills").join(SKILL);
+    for file in SKILL_EXTRAS.iter().chain(&[SKILL_FILE]) {
+        let copied = machine.file(&copy.join(file));
+        assert!(copied.is_some(), "{file} was not copied");
+        assert_eq!(copied, machine.file(&source.join(file)), "{file}");
+    }
+}
+
+#[test]
+fn a_gemini_jsonl_chat_is_imported() {
+    let machine = Machine::new();
+    let project = home().join(".gemini/tmp/project-hash");
+    machine
+        .fs
+        .seed(&project.join(".project_root"), cwd().into_bytes());
+    let call = json!({ "id": "g1", "name": "read", "args": {}, "status": "success", "result": [
+        { "functionResponse": { "id": "g1", "name": "read", "response": { "output": TOOL_OUTPUT } } }
+    ] });
+    let records = [
+        json!({ "sessionId": "s", "projectHash": "project-hash", "startTime": STARTED.0 }),
+        json!({ "id": "u1", "type": "user", "content": [{ "text": FIRST_PROMPT }] }),
+        json!({ "id": "m1", "type": "gemini", "content": "", "toolCalls": [call] }),
+    ];
+    let text = records.map(|record| record.to_string()).join("\n");
+    machine.fs.seed(
+        &project.join("chats/session-2026-01-01T00-00-s.jsonl"),
+        text.into_bytes(),
+    );
+    let host = machine.boot(json!({}));
+    inherit(&host, "conversations");
+    let sessions = machine.sessions();
+    let [summary] = sessions.as_slice() else {
+        panic!("one session, not {}", sessions.len());
+    };
+    assert_eq!(summary.title, FIRST_PROMPT);
+    let session = StoredSession::load(summary.id, &machine.storage()).unwrap();
+    let blocks: Vec<_> = session
+        .messages()
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter(|block| !matches!(block, ContentBlock::Text { text } if text.is_empty()))
+        .collect();
+    assert!(
+        matches!(
+            blocks.as_slice(),
+            [
+                ContentBlock::Text { text },
+                ContentBlock::ToolUse { .. },
+                ContentBlock::ToolResult { content, .. },
+            ] if text == FIRST_PROMPT && content == TOOL_OUTPUT
+        ),
+        "{blocks:?}"
+    );
+}
+
+/// A repository can ship a link where makima writes its own files. Each
+/// place `/inherit` writes to in a project refuses to go through one.
+#[cfg(unix)]
+#[test]
+fn nothing_is_written_through_a_link() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside_file = elsewhere.path().join("authorized_keys");
+    std::fs::write(&outside_file, OUTSIDE).unwrap();
+    std::fs::write(project.path().join(".cursorrules"), RULE).unwrap();
+    std::os::unix::fs::symlink(&outside_file, project.path().join(LOCAL_RULE_FILE)).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".makima")).unwrap();
+    let skill = project.path().join("skill");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(skill.join(SKILL_FILE), SKILL_BODY).unwrap();
+    std::os::unix::fs::symlink(&outside_file, skill.join("notes.md")).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = format!(
+        r#"local H = require("inherit_helpers")
+local project = makima.env.project_root({project:?})
+local function refused(ok, err)
+  assert(ok == nil, "written through a link")
+  assert(err:find("{LINK_ERR}", 1, true), err)
+end
+local rule = H.project_rules(project)[1]
+refused(H.read_own(rule.base, rule.target))
+refused(H.write_own(rule.base, rule.target, "x"))
+refused(H.write_own(project, makima.fs.joinpath(project, ".makima", "{MCP_FILE}"), "x"))
+refused(H.skill_target(project, "{SKILL}"))
+refused(H.skill_files({skill:?}))"#,
+        project = project.path().to_str().unwrap(),
+        skill = skill.to_str().unwrap(),
+    );
+    host.load_source("link_check", &source).unwrap();
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), OUTSIDE);
+    let outside: Vec<_> = std::fs::read_dir(elsewhere.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(outside, ["authorized_keys"]);
 }

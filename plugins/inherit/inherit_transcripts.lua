@@ -17,6 +17,9 @@ M.NO_RESULT = "(no result was recorded)"
 -- What Codex puts in the user's turn besides what the user typed.
 local CODEX_INJECTED = { "<environment_context>", "<user_instructions>", "# AGENTS.md instructions" }
 local TITLE_BYTES = 60
+-- Call ids every provider takes: Anthropic's pattern, and OpenAI's length.
+local MAX_CALL_ID_BYTES = 64
+local CALL_ID_FALLBACK = "call"
 -- A number of seconds this large is a date thousands of years away, so a
 -- source that writes one means milliseconds.
 local MILLIS_FROM = 1e11
@@ -148,6 +151,38 @@ local function answers_all(assistant, answered)
   return true
 end
 
+-- Gives each call id in {messages} a form every provider takes, the same for a
+-- call and its result: oh-my-pi writes `<call_id>|<item_id>`, which Anthropic
+-- refuses. Different ids stay different.
+local function provider_ids(messages)
+  local mapped, taken = {}, {}
+  local function map(id)
+    id = tostring(id)
+    if mapped[id] then
+      return mapped[id]
+    end
+    local base = id:gsub("[^%w_%-]", "_"):sub(1, MAX_CALL_ID_BYTES)
+    base = base ~= "" and base or CALL_ID_FALLBACK
+    local candidate, n = base, 1
+    while taken[candidate] do
+      n += 1
+      local suffix = "_" .. n
+      candidate = base:sub(1, MAX_CALL_ID_BYTES - #suffix) .. suffix
+    end
+    mapped[id], taken[candidate] = candidate, true
+    return candidate
+  end
+  for _, message in ipairs(messages) do
+    for _, block in ipairs(message.content) do
+      if block.type == "tool_use" then
+        block.id = map(block.id)
+      elseif block.type == "tool_result" then
+        block.tool_use_id = map(block.tool_use_id)
+      end
+    end
+  end
+end
+
 -- {messages} as a model takes them: each assistant message with calls is
 -- followed by a user message with a result for every one of them, in their
 -- order. Sources write parallel calls as a record each, with the results
@@ -155,6 +190,7 @@ end
 -- until a user turn or the last missing result ends it. A result that answers
 -- no call is dropped, and a call without one gets `NO_RESULT`.
 function M.answer_calls(messages)
+  provider_ids(messages)
   local results = {}
   for _, message in ipairs(messages) do
     for _, block in ipairs(message.content) do
@@ -212,6 +248,33 @@ function M.answer_calls(messages)
   return out
 end
 
+-- The records on the branch a Claude Code chat was on last, or nil for a
+-- transcript without parent links. Going back to an earlier prompt leaves the
+-- turns it replaced in the file, beside the new ones with the same parent, so
+-- only the links from the last turn back say which still count. A compaction
+-- begins a new chain, whose `logicalParentUuid` leads on to the old one.
+local function claude_branch(records)
+  local by_uuid, leaf = {}, nil
+  for _, record in ipairs(records) do
+    if type(record.uuid) == "string" then
+      by_uuid[record.uuid] = record
+      if (record.type == "user" or record.type == "assistant") and record.isSidechain ~= true then
+        leaf = record
+      end
+    end
+  end
+  if not leaf then
+    return nil
+  end
+  local branch, current = {}, leaf
+  while current and not branch[current] do
+    branch[current] = true
+    local parent = current.parentUuid
+    current = by_uuid[type(parent) == "string" and parent or current.logicalParentUuid]
+  end
+  return branch
+end
+
 -- Claude Code: records carry `message.content` arrays with Anthropic block
 -- shapes, so most blocks pass through unchanged.
 function M.claude(text)
@@ -219,7 +282,9 @@ function M.claude(text)
   local title
   local cwd
   local span = {}
-  for _, record in ipairs(decode_jsonl(text)) do
+  local records = decode_jsonl(text)
+  local branch = claude_branch(records)
+  for _, record in ipairs(records) do
     note_time(span, record.timestamp)
     -- The first record that names the directory wins. Messages carry it too,
     -- so this is read before the type dispatch rather than as a branch of it.
@@ -234,6 +299,7 @@ function M.claude(text)
       (record.type == "user" or record.type == "assistant")
       and record.isSidechain ~= true
       and record.isMeta ~= true
+      and not (branch and record.uuid and not branch[record])
       and type(record.message) == "table"
     then
       local content = record.message.content
@@ -294,7 +360,9 @@ end
 -- response items carry the canonical turns (user text, assistant text,
 -- function calls and outputs). Older rollouts write each prompt as both, so a
 -- prompt of an event counts only when no response item had one. Developer
--- messages and the context Codex adds to a user turn are Codex's own.
+-- messages and the context Codex adds to a user turn are Codex's own. A turn
+-- begins with the `user_message` event, or with its prompt item just before,
+-- and `thread_rolled_back` takes back the last `num_turns` of them.
 function M.codex(text)
   local messages = {}
   local title
@@ -302,6 +370,8 @@ function M.codex(text)
   local span = {}
   local item_prompts = false
   local event_prompts = {}
+  local turn_starts = {}
+  local prompt_item_at
   for _, record in ipairs(decode_jsonl(text)) do
     note_time(span, record.timestamp)
     local payload = record.payload
@@ -324,8 +394,14 @@ function M.codex(text)
         if #parts > 0 then
           item_prompts = item_prompts or payload.role == "user"
           push_message(messages, payload.role, { text_block(table.concat(parts, "\n")) })
+          if payload.role == "user" then
+            prompt_item_at = prompt_item_at or #messages
+          else
+            prompt_item_at = nil
+          end
         end
       elseif payload.type == "function_call" or payload.type == "custom_tool_call" then
+        prompt_item_at = nil
         local id = payload.call_id or payload.id
         if id and payload.name then
           local input = payload.arguments or payload.input
@@ -346,8 +422,22 @@ function M.codex(text)
         end
       end
     elseif record.type == "event_msg" and type(payload) == "table" and payload.type == "user_message" then
+      turn_starts[#turn_starts + 1] = prompt_item_at or #messages + 1
+      prompt_item_at = nil
       push_message(messages, "user", { text_block(payload.message) })
       event_prompts[messages[#messages]] = true
+    elseif record.type == "event_msg" and type(payload) == "table" and payload.type == "thread_rolled_back" then
+      local turns = tonumber(payload.num_turns) or 0
+      if turns > 0 and #turn_starts > 0 then
+        local first = math.max(1, #turn_starts - turns + 1)
+        for i = #messages, turn_starts[first], -1 do
+          messages[i] = nil
+        end
+        for i = #turn_starts, first, -1 do
+          turn_starts[i] = nil
+        end
+      end
+      prompt_item_at = nil
     end
   end
   if item_prompts then
@@ -365,7 +455,10 @@ end
 -- oh-my-pi rollouts already use the canonical block shape under `message`.
 -- A tool result travels in a message whose `role` is `toolResult`, which
 -- makima has no role for: it becomes a user turn holding a tool_result block,
--- the same shape Claude Code writes.
+-- the same shape Claude Code writes. Other roles, such as `developer`, are
+-- oh-my-pi's own.
+local OMP_ROLES = { user = "user", assistant = "assistant", toolResult = "user" }
+
 function M.omp(text)
   local messages = {}
   local title
@@ -378,7 +471,7 @@ function M.omp(text)
       cwd = record.cwd
     elseif record.type == "title" and not title then
       title = record.title
-    elseif record.type == "message" and type(record.message) == "table" then
+    elseif record.type == "message" and type(record.message) == "table" and OMP_ROLES[record.message.role] then
       local message = record.message
       local role = message.role
       local blocks = {}
@@ -412,10 +505,119 @@ function M.omp(text)
           },
         }
       end
-      push_message(messages, role == "assistant" and "assistant" or "user", blocks)
+      push_message(messages, OMP_ROLES[role], blocks)
     end
   end
   return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
+end
+
+-- What Gemini CLI wrote as text: a string, or since v0.28 a list of parts.
+local function gemini_text(content)
+  if type(content) ~= "table" then
+    return content
+  end
+  local parts = {}
+  for _, part in ipairs(content) do
+    if type(part) == "table" and type(part.text) == "string" then
+      parts[#parts + 1] = part.text
+    end
+  end
+  return table.concat(parts)
+end
+
+-- The chat a Gemini CLI `.jsonl` log holds, as the CLI replays it: a first
+-- record and `$set` with what the chat is, a record for each message that a
+-- later one with its id replaces, `$patch` for changes to messages, and
+-- `$rewindTo`, which drops a message and all after it.
+local function gemini_log(text)
+  local chat, order, by_id = {}, {}, {}
+  local function put(message)
+    if by_id[message.id] == nil then
+      order[#order + 1] = message.id
+    end
+    by_id[message.id] = message
+  end
+  local function keep(ids)
+    order = {}
+    for _, id in ipairs(ids) do
+      if by_id[id] ~= nil then
+        order[#order + 1] = id
+      end
+    end
+  end
+  local function patch(change)
+    local message = type(change) == "table" and by_id[change.id]
+    if not message then
+      return
+    end
+    if change.content ~= nil then
+      message.content = change.content
+    end
+    for _, call_change in ipairs(type(change.toolCalls) == "table" and change.toolCalls or {}) do
+      for _, call in ipairs(type(message.toolCalls) == "table" and message.toolCalls or {}) do
+        if type(call_change) == "table" and call.id == call_change.id and call_change.result ~= nil then
+          call.result = call_change.result
+        end
+      end
+    end
+  end
+  for _, record in ipairs(decode_jsonl(text)) do
+    local changes = record["$patch"]
+    if type(record["$rewindTo"]) == "string" then
+      local kept = {}
+      for _, id in ipairs(order) do
+        if id == record["$rewindTo"] then
+          break
+        end
+        kept[#kept + 1] = id
+      end
+      keep(#kept < #order and kept or {})
+    elseif type(changes) == "table" then
+      patch(changes)
+      for _, change in ipairs(type(changes.updates) == "table" and changes.updates or {}) do
+        patch(change)
+      end
+      for _, id in ipairs(type(changes.removeIds) == "table" and changes.removeIds or {}) do
+        by_id[id] = nil
+      end
+      if type(changes.orderIds) == "table" then
+        local listed, rest = {}, {}
+        for _, id in ipairs(changes.orderIds) do
+          listed[id] = true
+        end
+        for _, id in ipairs(order) do
+          if not listed[id] then
+            rest[#rest + 1] = id
+          end
+        end
+        table.move(changes.orderIds, 1, #changes.orderIds, #rest + 1, rest)
+        keep(rest)
+      else
+        keep(order)
+      end
+    elseif type(record.id) == "string" then
+      put(record)
+    else
+      local set = type(record["$set"]) == "table" and record["$set"] or record
+      for key, value in pairs(set) do
+        if key == "messages" and type(value) == "table" then
+          order, by_id = {}, {}
+          for _, message in ipairs(value) do
+            if type(message) == "table" and type(message.id) == "string" then
+              put(message)
+            end
+          end
+        elseif key ~= "messages" then
+          chat[key] = value
+        end
+      end
+    end
+  end
+  chat.messages = {}
+  for _, id in ipairs(order) do
+    chat.messages[#chat.messages + 1] = by_id[id]
+  end
+  return chat
 end
 
 -- The text of a Gemini tool call's result: the `functionResponse` parts it
@@ -439,19 +641,21 @@ local function gemini_result(call)
   return #parts > 0 and table.concat(parts, "\n") or nil
 end
 
--- Gemini CLI chat snapshots: a flat `messages` array, role in `type`. A reply
--- holds its tool calls with their results.
+-- Gemini CLI chats: a flat `messages` array, role in `type`, which older
+-- versions wrote as one JSON document and v0.39 on as a `.jsonl` log. A reply
+-- holds its tool calls with their results. `info`, `warning` and `error`
+-- messages are the CLI's own.
 function M.gemini(text)
   local ok, data = pcall(makima.json.decode, text)
   if not ok or type(data) ~= "table" or type(data.messages) ~= "table" then
-    return { messages = {} }
+    data = gemini_log(text)
   end
   local messages = {}
   local span = {}
   note_time(span, data.startTime)
   note_time(span, data.lastUpdated)
   for _, message in ipairs(data.messages) do
-    if type(message) == "table" then
+    if type(message) == "table" and (message.type == "user" or message.type == "gemini") then
       note_time(span, message.timestamp)
       local blocks, results = {}, {}
       if message.type == "gemini" then
@@ -460,7 +664,7 @@ function M.gemini(text)
             blocks[#blocks + 1] = { type = "thinking", thinking = clip(thought.description) or "" }
           end
         end
-        blocks[#blocks + 1] = text_block(message.content)
+        blocks[#blocks + 1] = text_block(gemini_text(message.content))
         for _, call in ipairs(message.toolCalls or {}) do
           if type(call) == "table" and call.id and call.name then
             blocks[#blocks + 1] = { type = "tool_use", id = call.id, name = call.name, input = call.args or {} }
@@ -475,7 +679,7 @@ function M.gemini(text)
           end
         end
       else
-        blocks[1] = text_block(message.content)
+        blocks[1] = text_block(gemini_text(message.content))
       end
       push_message(messages, message.type == "gemini" and "assistant" or "user", blocks)
       push_message(messages, "user", results)
