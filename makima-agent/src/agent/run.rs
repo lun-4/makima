@@ -865,23 +865,30 @@ impl<'h> Agent<'h> {
     }
 
     /// A request that was sent cannot be taken back, so the cap stops the next
-    /// one. All agents of the run share it, and what they have in flight when
-    /// it is reached still lands on top.
-    fn check_budget(&self) -> Result<(), AgentError> {
-        let Some(max) = self.config.max_budget_usd else {
-            return Ok(());
-        };
-        let spent = match self.temporary_usage() {
-            Some(temporary) => temporary.run_cost(),
-            None => self.history.run_cost(),
-        };
-        if spent < max {
-            return Ok(());
+    /// attempt, a retry too. All agents of the run share it, and what they have
+    /// in flight when it is reached still lands on top.
+    fn spending_cap(&self) -> impl Fn() -> Result<(), AgentError> + Send + Sync + use<> {
+        let cap = self.config.max_budget_usd.map(|max| {
+            let journal = match self.temporary_usage() {
+                Some(temporary) => temporary.journal(),
+                None => self.history.journal().cloned(),
+            };
+            (max, journal)
+        });
+        let agent_id = self.agent_id;
+        move || {
+            let Some((max, journal)) = &cap else {
+                return Ok(());
+            };
+            let spent = journal.as_ref().map_or(0.0, |journal| journal.run_cost());
+            if spent < *max {
+                return Ok(());
+            }
+            warn!(spent, max, %agent_id, "spending cap reached");
+            Err(AgentError::Config {
+                message: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
+            })
         }
-        warn!(spent, max, agent_id = %self.agent_id, "spending cap reached");
-        Err(AgentError::Config {
-            message: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
-        })
     }
 
     fn is_suspended(&self) -> bool {
@@ -954,7 +961,7 @@ impl<'h> Agent<'h> {
                 }
                 TurnProgress::Done(DoneReason::EndTurn)
             } else {
-                self.check_budget()?;
+                self.spending_cap()()?;
                 self.turn().await?
             };
             match progress {
@@ -1110,6 +1117,7 @@ impl<'h> Agent<'h> {
         let delivery = RequestDeliveryTracker::new();
         let system = std::mem::take(&mut inputs.system);
         let call_ids = self.history.call_ids();
+        let spending_cap = self.spending_cap();
         let result = {
             let managed = self.managed_turn.as_ref();
             let request_tools = &mut inputs;
@@ -1137,6 +1145,7 @@ impl<'h> Agent<'h> {
                 self.session_id.as_ref(),
                 self.timeouts.retry,
                 &delivery,
+                &spending_cap,
             ));
             // Marked the moment the provider's server has the request, so a
             // cancelled or failed stream still leaves its lineage behind. The

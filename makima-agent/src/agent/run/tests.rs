@@ -1682,6 +1682,57 @@ fn spending_cap_counts_the_agents_own_requests() {
     });
 }
 
+/// Spends what the run may spend on the shared journal, as another agent
+/// would during the backoff, and fails so that its caller retries.
+struct ChargingProvider {
+    journal: Arc<SessionJournal>,
+    attempts: AtomicUsize,
+}
+
+impl Provider for ChargingProvider {
+    fn stream_message<'a>(
+        &'a self,
+        model: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.journal
+            .record_usage(&model.id, TokenUsage::default(), Some(BUDGET_USD));
+        Box::pin(async { Err(api_error(429, Some(RetryKind::RateLimit))) })
+    }
+}
+
+#[test]
+fn spending_cap_stops_a_retry() {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let mut history =
+            History::new(Vec::new()).with_journal(AgentId::generate(), Arc::clone(&journal));
+        let provider = Arc::new(ChargingProvider {
+            journal,
+            attempts: AtomicUsize::new(0),
+        });
+        let (mut agent, _events) = make_agent(Arc::clone(&provider) as _, &mut history);
+        agent.config.max_budget_usd = Some(BUDGET_USD);
+        agent.timeouts.retry.base_delay = Duration::ZERO;
+        agent.timeouts.retry.max_delay = Duration::ZERO;
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 1);
+        let TurnOutcome::Failed { failure, .. } = outcome else {
+            panic!("unexpected outcome {outcome:?}");
+        };
+        assert!(failure.user_message.contains(BUDGET_SPENT));
+    });
+}
+
 fn has_event(events: &[Envelope], predicate: impl Fn(&AgentEvent) -> bool) -> bool {
     events.iter().any(|e| predicate(&e.event))
 }

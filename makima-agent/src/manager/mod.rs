@@ -355,10 +355,10 @@ impl TemporaryUsage {
             .collect()
     }
 
-    pub(crate) fn run_cost(&self) -> f64 {
+    pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
         self.manager
             .upgrade()
-            .map_or(0.0, |manager| manager.journal.run_cost())
+            .map(|manager| Arc::clone(&manager.journal))
     }
 
     pub(crate) fn charge(
