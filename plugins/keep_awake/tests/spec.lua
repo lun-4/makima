@@ -3,8 +3,9 @@ local case, eq = th.case, th.eq
 
 local AGENT, CHILD = "a1", "a2"
 local SESSION, OTHER_SESSION = "s1", "s2"
+local START_DELAY_MS = 30000
 
-local sysname, options, handlers, timer, jobs, stopped, warnings
+local sysname, options, handlers, now, timer, jobs, stopped, warnings
 
 makima.uv.os_uname = function()
   return { sysname = sysname }
@@ -17,8 +18,8 @@ makima.api.create_autocmd = function(events, spec)
     handlers[event] = spec.callback
   end
 end
-makima.defer_fn = function(callback)
-  timer = { callback = callback }
+makima.defer_fn = function(callback, ms)
+  timer = { callback = callback, due = now + ms }
   function timer:stop()
     timer = nil
   end
@@ -37,7 +38,7 @@ end
 
 local function setup(system, display)
   sysname, options = system or "Linux", { display = display or false }
-  handlers, timer, jobs, stopped, warnings = {}, nil, {}, {}, {}
+  handlers, now, timer, jobs, stopped, warnings = {}, 0, nil, {}, {}, {}
   load_plugin()
 end
 
@@ -53,10 +54,17 @@ local function status(session, value)
   handlers.SessionStatusChanged({ data = { session_id = session, status = value } })
 end
 
+local function advance(ms)
+  now = now + ms
+  if timer and timer.due <= now then
+    local callback = timer.callback
+    timer = nil
+    callback()
+  end
+end
+
 local function wait_out_delay()
-  local callback = timer.callback
-  timer = nil
-  callback()
+  advance(START_DELAY_MS)
 end
 
 case("a_short_turn_starts_no_process", function()
@@ -65,6 +73,15 @@ case("a_short_turn_starts_no_process", function()
   idle(AGENT)
   eq(timer, nil)
   eq(#jobs, 0)
+end)
+
+case("the_process_starts_thirty_seconds_into_a_turn", function()
+  setup()
+  start(AGENT)
+  advance(START_DELAY_MS - 1)
+  eq(#jobs, 0)
+  advance(1)
+  eq(#jobs, 1)
 end)
 
 case("held_until_the_last_agent_is_idle", function()
@@ -137,6 +154,20 @@ case("display_is_asked_for_only_when_configured", function()
       local command = jobs[1].command
       eq(command[#command]:find(texts[index], 1, true) ~= nil, true, system)
     end
+  end
+end)
+
+case("the_process_ends_with_makima", function()
+  for system, text in pairs({
+    Linux = ' tail --pid="$PPID" ',
+    Darwin = ' -w "$PPID"',
+    Windows_NT = "Wait-Process -Id $makima",
+  }) do
+    setup(system)
+    start(AGENT)
+    wait_out_delay()
+    local command = jobs[1].command
+    eq(command[#command]:find(text, 1, true) ~= nil, true, system)
   end
 end)
 
