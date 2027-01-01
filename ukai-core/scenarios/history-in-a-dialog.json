@@ -19,6 +19,13 @@
     {"on": "thread", "expect": {"method": "_makima/state/set", "params": {"type": "remove_input_history", "id": 3}}, "as": "removed"},
     {"on": "thread", "answer": "removed", "result": {"type": "removed", "found": true}},
     {"see": {"thread": {"dialog": {"options": [{"label": "the second"}, {"label": "the first"}]}}}},
+    {"user": "remove", "option": "the second"},
+    {"on": "thread", "expect": {"method": "_makima/state/set", "params": {"type": "remove_input_history", "id": 2}}, "as": "refused"},
+    {"see": {"thread": {"dialog": {"options": [{"label": "the first"}]}}}},
+    {"on": "thread", "answer": "refused", "error": {"code": -32603, "message": "the store is away"}},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history", "limit": 100}}, "as": "again"},
+    {"on": "thread", "answer": "again", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second\nand more"}]}},
+    {"see": {"thread": {"dialog": {"options": [{"label": "the second"}, {"label": "the first"}]}}, "notices": [{"text": "the store is away"}]}},
     {"user": "choose", "option": "the first"},
     {"see": {"thread": {"dialog": null, "draft": {"text": "the first", "pictures": 0}}}},
     {"on": "thread", "say": [

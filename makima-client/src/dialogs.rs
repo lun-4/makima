@@ -102,6 +102,8 @@ pub(crate) enum Asked {
     Edited(String),
     /// The prompts that were sent.
     History,
+    /// One of them is to be deleted.
+    Removed,
     /// Only a failure is told.
     Told,
 }
@@ -794,6 +796,10 @@ impl Dialogs {
 
     pub(crate) fn show_history(&mut self) {
         self.open(Open::History(None));
+        self.ask_history();
+    }
+
+    fn ask_history(&mut self) {
         let limit = MOST_RECALLED;
         let listed = Call::new(STATE_GET, &HistoryOf::List { limit });
         self.todos.push(Do::Ask(listed, Asked::History));
@@ -822,7 +828,7 @@ impl Dialogs {
         let HistoryEntry { id, .. } = entries.remove(at);
         let is_empty = entries.is_empty();
         let removed = Call::new(STATE_SET, &HistoryOf::Remove { id });
-        self.todos.push(Do::Ask(removed, Asked::Told));
+        self.todos.push(Do::Ask(removed, Asked::Removed));
         self.id += 1;
         if is_empty {
             self.close();
@@ -876,6 +882,12 @@ impl Dialogs {
                     Asked::History => {
                         if matches!(self.open, Some(Open::History(_))) {
                             self.close();
+                        }
+                    }
+                    // The prompt is still there.
+                    Asked::Removed => {
+                        if matches!(self.open, Some(Open::History(_))) {
+                            self.ask_history();
                         }
                     }
                     Asked::Plan(_) | Asked::Told | Asked::Edited(_) => {}
@@ -945,7 +957,7 @@ impl Dialogs {
                 }
                 None => {}
             },
-            Asked::Told => {}
+            Asked::Removed | Asked::Told => {}
         }
         None
     }
