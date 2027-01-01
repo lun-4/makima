@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -44,11 +45,15 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
     val close = { answer(DialogAction.Close) }
     val listens = dialog.kind != DialogKind.PLAN || thread.answers == Answers.TAKEN
     BackHandler(onBack = close)
+    // A deletion gives the list another id, and the user stays where the deleted prompt was.
+    val scroll = key(dialog.kind) { rememberScrollState() }
     key(dialog.id) {
+        // The first tap on a delete button only arms it, as Ctrl+D does in the TUI.
+        var armed by remember { mutableStateOf<Int?>(null) }
         Column(Modifier.padding(horizontal = SIDE), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(dialog.title, style = Look.title)
             Column(
-                Modifier.heightIn(max = tallest * 1.5f).verticalScroll(rememberScrollState()),
+                Modifier.heightIn(max = tallest * 1.5f).verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (dialog.text.isNotBlank()) Markdown(dialog.text)
@@ -64,8 +69,15 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
                             }
                         }
                         if (dialog.removes) {
-                            IconAction(Icons.delete, "Delete: ${option.label}", enabled = enabled) {
-                                answer(DialogAction.Remove(index.toUInt()))
+                            val isArmed = armed == index
+                            IconAction(
+                                Icons.delete,
+                                if (isArmed) "Tap again to delete: ${option.label}" else "Delete: ${option.label}",
+                                tint = if (isArmed) colors.failed else colors.text,
+                                fill = if (isArmed) colors.failedTint else Color.Transparent,
+                                enabled = enabled,
+                            ) {
+                                if (isArmed) answer(DialogAction.Remove(index.toUInt())) else armed = index
                             }
                         }
                     }
