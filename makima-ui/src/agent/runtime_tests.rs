@@ -584,7 +584,7 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
             assert!(queue.is_empty());
             assert!(released.is_empty());
             for envelope in buffered {
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
             }
             assert_eq!(app.status, crate::components::Status::Idle);
 
@@ -790,7 +790,7 @@ fn ordinary_submission_paths_have_runtime_parity(child: bool) {
             );
             for envelope in events.drain() {
                 assert_eq!(envelope.presentation(), Some(submitted_run));
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
             }
             let chat = app.main_chat();
             for text in [INITIAL, FOLLOWUPS[0], FOLLOWUPS[1]] {
@@ -1188,7 +1188,7 @@ fn ui_submission_fires_one_turn_start() {
         .await;
         for envelope in events.drain() {
             assert_eq!(envelope.presentation(), Some(submitted_run));
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
+            crate::app::tests::hand_event(&mut app, envelope);
         }
         assert_eq!(app.run_id, submitted_run);
         host.drain_tasks_for_test();
