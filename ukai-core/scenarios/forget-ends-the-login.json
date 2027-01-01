@@ -1,5 +1,5 @@
 {
-  "about": "a browser that forgets its token ends its login on the daemon, which hangs up",
+  "about": "a browser that forgets its token ends its login on the daemon, and hangs up once that is done",
   "behaviour": ["enrol-10"],
   "steps": [
     {"include": "parts/lists.json"},
@@ -9,7 +9,9 @@
     {"wait": 250},
     {"include": "parts/lists.json"},
     {"user": "forget"},
-    {"on": "main", "expect": {"method": "_ukai/web/end_login", "params": {"login": null}}},
+    {"on": "main", "expect": {"method": "_ukai/web/end_login", "params": {"login": null}}, "as": "end"},
+    {"on": "main", "closed": false},
+    {"on": "main", "answer": "end", "result": null},
     {"on": "main", "closed": true},
     {"see": {"notices": []}}
   ]

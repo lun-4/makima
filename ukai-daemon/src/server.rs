@@ -754,14 +754,17 @@ async fn converse(
                             worker_protocol,
                         };
                         match shared.fleet.open(&machine, opening).await {
-                            Ok(pipe) => return Ok(Some((id, pipe))),
-                            Err(error) => Some(respond(Some(id), Err(error))),
+                            Ok(pipe) => return Ok(Some(Read::Channel(Box::new((id, pipe))))),
+                            Err(error) => Some(Answer::only(respond(Some(id), Err(error)))),
                         }
                     }
                     None => {
                         let (shared, is_owner) = (shared.clone(), guest.is_owner);
                         let (node, login) = (guest.node, guest.login.clone());
-                        smol::unblock(move || answer(&line, is_owner, node, login, &shared)).await
+                        smol::unblock(move || {
+                            answer(&line, is_owner, node, login.as_deref(), &shared)
+                        })
+                        .await
                     }
                 };
                 let Some(answer) = answer else {
@@ -770,19 +773,30 @@ async fn converse(
                 let Some(outbox) = listed.upgrade() else {
                     break;
                 };
-                if outbox.send_async(answer).await.is_err() {
+                if outbox.send_async(answer.line).await.is_err() {
                     break;
+                }
+                if answer.hangs_up {
+                    return Ok(Some(Read::HangUp));
                 }
             }
             Ok::<_, io::Error>(None)
         };
         let ended = async { write.as_mut().await.map(|()| None) };
-        let opened = read.or(ended).await;
+        let read = read.or(ended).await;
         if let Some(outbox) = listed.upgrade() {
             shared.clients.detach(&outbox);
         }
-        let Some(opened) = opened? else {
-            return Ok(());
+        let opened = match read? {
+            None => return Ok(()),
+            Some(Read::HangUp) => {
+                write.await?;
+                if let Some(login) = &guest.login {
+                    shared.clients.cut_login(login);
+                }
+                return Ok(());
+            }
+            Some(Read::Channel(opened)) => *opened,
         };
         // What was said before the channel comes before it.
         write.await?;
@@ -955,31 +969,69 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
     encode(response.map(Message::Response)).unwrap_or_default()
 }
 
+/// Why a connection stops reading requests while its client is there.
+enum Read {
+    /// It becomes a channel. The id is of the request that asked for it.
+    Channel(Box<(RequestId, Pipe)>),
+    /// [`Answer::hangs_up`].
+    HangUp,
+}
+
+/// What a connection writes for a request.
+struct Answer {
+    line: String,
+    /// The login of the connection ended. It hangs up once the line is written.
+    hangs_up: bool,
+}
+
+impl Answer {
+    fn only(line: String) -> Self {
+        Self {
+            line,
+            hangs_up: false,
+        }
+    }
+}
+
 /// `None` for what needs no answer.
 fn answer(
     line: &str,
     is_owner: bool,
     client: Option<NodeId>,
-    login: Option<String>,
+    login: Option<&str>,
     shared: &Shared,
-) -> Option<String> {
+) -> Option<Answer> {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) => request,
         Ok(Message::Notification(_) | Message::Response(_)) => return None,
         Err(error) => {
             let error = RpcError::new(INVALID_REQUEST, error.to_string());
-            return Some(respond(None, Err(error)));
+            return Some(Answer::only(respond(None, Err(error))));
         }
     };
+    let mut ends_own = false;
     let result = match parse(&request) {
         Ok(request) if request.is(Mark::OwnerOnly) && !is_owner => {
             Err(RequestError::OwnerOnly.into())
         }
-        Ok(request) => smol::block_on(perform(request, client, login.as_deref(), shared))
-            .map_err(RpcError::from),
+        Ok(request) => {
+            ends_own = is_own_end(&request, login);
+            smol::block_on(perform(request, client, login, shared)).map_err(RpcError::from)
+        }
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
-    Some(respond(Some(request.id), result))
+    Some(Answer {
+        hangs_up: ends_own && result.is_ok(),
+        line: respond(Some(request.id), result),
+    })
+}
+
+/// Whether {request} ends the login of the connection that asks, {own}.
+fn is_own_end(request: &Request, own: Option<&str>) -> bool {
+    let Request::EndBrowserLogin { login } = request else {
+        return false;
+    };
+    own.is_some() && (login.is_none() || login.as_deref() == own)
 }
 
 /// Does what a client asks, which may be another node. Blocks between its awaits too.
@@ -1135,7 +1187,10 @@ async fn perform(
             if !state.end_browser_login(login)? {
                 return Err(RequestError::UnknownLogin);
             }
-            clients.cut_login(login);
+            // The one that asks hears the answer first, and then hangs up on the others.
+            if Some(login) != own_login {
+                clients.cut_login(login);
+            }
             ask::EndBrowserLogin::written(())
         }
         Request::ListPlugins {} => {

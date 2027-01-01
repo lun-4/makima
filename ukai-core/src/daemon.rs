@@ -30,11 +30,20 @@ use crate::{
 
 /// How long a connection may take to show that it is alive after the device woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
+/// How long the daemon may take to end the login of a browser that forgets its token.
+const LOG_OUT_LIMIT: Duration = Duration::from_secs(10);
 const NEWS: &str = "an event of the daemon";
-pub(crate) const NOT_LOGGED_OUT: &str = "The daemon was not reached, so it still lets this browser \
-    in. End the login there with makima ukai web --logins and --log-out.";
+const NOT_REACHED: &str = "The daemon was not reached";
+const NOT_CONFIRMED: &str = "The daemon did not say that it ended the login";
 
-/// What an answer is about.
+/// What a request is about.
+#[derive(Clone, Copy)]
+enum Asked {
+    List(About),
+    LogOut,
+}
+
+/// A list.
 #[derive(Clone, Copy)]
 enum About {
     Nodes,
@@ -81,12 +90,18 @@ impl List {
     }
 }
 
+struct LoggingOut {
+    connection: Connection<Asked>,
+    by: Time,
+}
+
 pub(crate) struct Daemon {
     is_awake: bool,
     contact: Contact,
     shown_contact: Option<Contact>,
-    /// `None` is what nobody waits for.
-    connection: Option<Connection<Option<About>>>,
+    connection: Option<Connection<Asked>>,
+    /// Of a browser that forgot its token, until the daemon ended the login of it.
+    logging_out: Option<LoggingOut>,
     /// In the order of [`About`].
     lists: [List; About::ALL.len()],
     /// How many bytes of how many came so far, by project and machine.
@@ -105,6 +120,7 @@ impl Daemon {
             contact: Contact::Connecting,
             shown_contact: None,
             connection: None,
+            logging_out: None,
             lists: Default::default(),
             copies: BTreeMap::new(),
             warning: None,
@@ -152,18 +168,42 @@ impl Daemon {
         matches!(self.contact, Contact::Refused { .. })
     }
 
-    /// For a browser that the daemon served and that forgets its token now. The daemon hangs up.
+    /// For a browser that the daemon served and that forgets its token now. Its connection stays
+    /// until the daemon answers, and then the daemon hangs up.
     pub(crate) fn log_out(&mut self, turn: &mut Turn<'_>) {
         if !turn.known.is_served || turn.known.stored.token.is_none() {
             return;
         }
         let is_up = matches!(self.contact, Contact::Connected { .. });
-        match self.connection.as_mut().filter(|_| is_up) {
-            Some(connection) => {
-                let call = Call::new(END_LOGIN, &EndLoginOf { login: None });
-                connection.ask(turn, &call, None);
-            }
-            None => turn.out.notice(NOT_LOGGED_OUT.to_owned(), true),
+        let Some(mut connection) = self.connection.take_if(|_| is_up) else {
+            return still_let_in(turn, NOT_REACHED);
+        };
+        let call = Call::new(END_LOGIN, &EndLoginOf { login: None });
+        connection.ask(turn, &call, Asked::LogOut);
+        let by = turn.now.after(LOG_OUT_LIMIT);
+        self.logging_out = Some(LoggingOut { connection, by });
+    }
+
+    /// The login of a browser that forgot its token ended, or not.
+    fn logged_out(&mut self, turn: &mut Turn<'_>, answer: Result<(), String>) {
+        if let Some(LoggingOut { connection, .. }) = self.logging_out.take() {
+            turn.out.close(connection.stream);
+        }
+        if let Err(why) = answer {
+            still_let_in(turn, &why);
+        }
+    }
+
+    fn hear_logging_out(&mut self, turn: &mut Turn<'_>, heard: Heard<Asked>) {
+        if let Heard::Answer {
+            about: Asked::LogOut,
+            answer,
+        } = heard
+        {
+            let answer = answer.map(drop).map_err(|failure| {
+                format!("The daemon did not end the login ({})", failure.message)
+            });
+            self.logged_out(turn, answer);
         }
     }
 
@@ -206,7 +246,7 @@ impl Daemon {
             && self.lists[about as usize].wanted()
         {
             let call = Call::without_params(About::METHODS[about as usize]);
-            connection.ask(turn, &call, Some(about));
+            connection.ask(turn, &call, Asked::List(about));
         }
     }
 
@@ -216,7 +256,7 @@ impl Daemon {
         }
     }
 
-    fn hear(&mut self, turn: &mut Turn<'_>, heard: Heard<Option<About>>) {
+    fn hear(&mut self, turn: &mut Turn<'_>, heard: Heard<Asked>) {
         match heard {
             Heard::Welcome(welcome) => self.welcomed(turn, welcome),
             Heard::TurnedAway(error) => self.turned_away(turn, error),
@@ -232,10 +272,13 @@ impl Daemon {
                 }
             }
             Heard::Answer {
-                about: Some(about),
+                about: Asked::List(about),
                 answer,
             } => self.answered(turn, about, answer),
-            Heard::Answer { about: None, .. } => {}
+            Heard::Answer {
+                about: Asked::LogOut,
+                ..
+            } => {}
         }
     }
 
@@ -388,6 +431,15 @@ impl Daemon {
     }
 }
 
+/// A notice that the login of this browser still counts on the daemon, and {why}.
+fn still_let_in(turn: &mut Turn<'_>, why: &str) {
+    let text = format!(
+        "{why}, so it still lets this browser in. End the login there with makima ukai web \
+         --logins and --log-out, or the logins of all browsers with makima ukai web --log-out."
+    );
+    turn.out.notice(text, true);
+}
+
 impl Part for Daemon {
     fn moved(&mut self, turn: &mut Turn<'_>) {
         self.connection = None;
@@ -424,6 +476,14 @@ impl Part for Daemon {
     }
 
     fn received(&mut self, turn: &mut Turn<'_>, stream: StreamId, bytes: &[u8]) -> bool {
+        if let Some(logging_out) = &mut self.logging_out
+            && logging_out.connection.stream == stream
+        {
+            for heard in logging_out.connection.received(turn, bytes) {
+                self.hear_logging_out(turn, heard);
+            }
+            return true;
+        }
         let Some(connection) = self.connection.as_mut().filter(|it| it.stream == stream) else {
             return false;
         };
@@ -438,6 +498,12 @@ impl Part for Daemon {
     }
 
     fn closed(&mut self, turn: &mut Turn<'_>, stream: StreamId, reason: Option<&str>) -> bool {
+        let logging_out = self.logging_out.as_ref();
+        if logging_out.is_some_and(|it| it.connection.stream == stream) {
+            self.logging_out = None;
+            still_let_in(turn, NOT_CONFIRMED);
+            return true;
+        }
         let is_mine = self.is_mine(stream);
         if is_mine {
             self.connection = None;
@@ -447,14 +513,21 @@ impl Part for Daemon {
     }
 
     fn deadline(&self) -> Option<Time> {
-        self.try_at.into_iter().chain(self.alive_by).min()
+        let logging_out = self.logging_out.as_ref().map(|it| it.by);
+        let deadlines = [self.try_at, self.alive_by, logging_out];
+        deadlines.into_iter().flatten().min()
     }
 
     fn late(&mut self, turn: &mut Turn<'_>) {
-        if self.alive_by.is_some_and(|at| at <= turn.now) {
+        let now = turn.now;
+        let is_over = |at: Option<Time>| at.is_some_and(|at| at <= now);
+        if is_over(self.logging_out.as_ref().map(|it| it.by)) {
+            self.logged_out(turn, Err(NOT_CONFIRMED.to_owned()));
+        }
+        if is_over(self.alive_by) {
             let reason = turn.known.silence_of(turn.known.answering.as_deref());
             self.lost(turn, reason);
-        } else {
+        } else if is_over(self.try_at) {
             self.connect(turn);
         }
     }

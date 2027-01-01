@@ -1020,6 +1020,35 @@ fn shows_token(page: &Page, token: &str, protocol_version: u32) -> String {
     answer.as_str().unwrap().to_owned()
 }
 
+/// What the daemon says to a page that shows {token} and then ends its own login, until it hangs up.
+fn ends_own_login(page: &Page, token: &str) -> String {
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
+        protocol_version: UKAI_VERSION,
+        token: token.to_owned(),
+        client: "another page".to_owned(),
+        ignores_pushes: false,
+    } });
+    let end = json!({ "jsonrpc": "2.0", "id": 2, "method": "_ukai/web/end_login", "params": { "login": null } });
+    let said = page.eval(&format!(
+        "new Promise((done) => {{
+            const socket = new WebSocket(`ws://${{location.host}}/socket`);
+            const say = (line) => socket.send(new TextEncoder().encode(line + '\\n'));
+            const lines = [];
+            let read = Promise.resolve();
+            socket.onopen = () => say({});
+            socket.onmessage = (event) => {{
+                read = read.then(() => event.data.text()).then((text) => {{
+                    if (lines.push(text) === 1) say({});
+                }});
+            }};
+            socket.onclose = () => read.then(() => done(lines.join('\\n')));
+        }})",
+        json!(hello.to_string()),
+        json!(end.to_string()),
+    ));
+    said.as_str().unwrap().to_owned()
+}
+
 /// Only pages have it, and they come through the door for pages.
 #[test]
 fn the_token_of_a_browser_counts_only_for_the_page() {
@@ -1120,6 +1149,26 @@ fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
     assert_eq!(logins.len(), 1, "{logins:?}");
     assert_quiet(&other);
     drop((first, second));
+    desk.stop();
+}
+
+/// So a page that forgets can tell whether its login still counts.
+#[test]
+fn a_browser_hears_that_its_login_ended_before_the_daemon_hangs_up() {
+    let desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let token = page.eval(TOKEN_OF_PAGE);
+    let said = ends_own_login(&page, token.as_str().unwrap());
+    let mut said_lines = said
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let is_ended = |said: Value| said["id"] == 2 && said.get("result") == Some(&Value::Null);
+    assert!(said_lines.any(is_ended), "{said}");
+    page.wait_for_text(NOT_LOGGED_IN);
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    assert_eq!(logins, []);
+    drop(browser);
     desk.stop();
 }
 
