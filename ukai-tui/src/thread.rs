@@ -2145,7 +2145,10 @@ fn answered(ask: String, action: QuestionAction) -> Option<SessionAction> {
     let (answers, feedback) = match action {
         QuestionAction::Answered(answer) => {
             let answers = serde_json::from_value(answer["answers"].clone()).unwrap_or_default();
-            (Some(answers), answer["feedback"].as_str().map(str::to_owned))
+            (
+                Some(answers),
+                answer["feedback"].as_str().map(str::to_owned),
+            )
         }
         QuestionAction::Dismissed => (None, None),
         QuestionAction::Consumed | QuestionAction::Ignored => return None,
