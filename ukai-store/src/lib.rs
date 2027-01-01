@@ -666,6 +666,30 @@ mod tests {
     }
 
     #[test]
+    fn a_login_from_before_there_were_dates_still_counts_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ukai");
+        fs::create_dir(&root).unwrap();
+        let mut conn = Connection::open(root.join(UKAI_DB_FILE)).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+        conn.execute(
+            "INSERT INTO device_tokens VALUES (?1, ?2)",
+            params![token_hash(TOKEN), PHONE],
+        )
+        .unwrap();
+        drop(conn);
+        let store = UkaiStore::open(&root).unwrap();
+        assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
+        let expected = Login {
+            id: login_of(TOKEN),
+            since_ms: None,
+        };
+        assert_eq!(store.logins(PHONE).unwrap(), [expected]);
+        assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
+        assert_eq!(store.device_of(TOKEN).unwrap(), None);
+    }
+
+    #[test]
     fn everything_survives_a_restart() {
         let (dir, store) = store();
         let key = store.node_key().unwrap();
