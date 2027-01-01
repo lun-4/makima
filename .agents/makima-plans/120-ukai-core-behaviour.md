@@ -98,7 +98,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Asks
 
 - **asks-1** A permission shows tool and scopes. Each command is by itself, whatever lines it has, and the rest of a long line does not look like the next one. Letters that take no room, turn the order around or control a terminal are written out, as `<U+202E>`. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
-- **asks-2** Questions are read whatever their shape. They can be dismissed.
+- **asks-2** Questions are read whatever their shape. They can be dismissed. A message that the user writes goes with the answers, without the space around it, and not at all when it is blank or the questions were dismissed.
 - **asks-3** A refused login waits until the user says that it was renewed.
 - **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
 - **asks-5** Withdrawn: it goes without a word.
