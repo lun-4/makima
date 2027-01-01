@@ -755,7 +755,8 @@ fn ui_bridge_in_makima() {
         let top = rows(frame).into_iter().find(|row| row.starts_with("Main"));
         top.is_some_and(|row| !row.contains(|letter| ('\u{2801}'..='\u{28ff}').contains(&letter)))
     });
-    tui.type_keys(INTERRUPT);
+    // With nothing to cancel and nothing typed, one quits. Another would reach the terminal after
+    // makima gave it back, as a signal.
     tui.type_keys(INTERRUPT);
     assert!(tui.wait().success());
 }
