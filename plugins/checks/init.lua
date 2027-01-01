@@ -147,18 +147,15 @@ local function is_checked(path, cwd)
   return next(extensions) == nil or extensions[makima.fs.ext(path) or ""] ~= nil
 end
 
-local function session_cwd(session)
-  local view = makima.ui.session_view(session)
-  return view and view.cwd or makima.uv.cwd()
-end
-
 makima.api.create_autocmd("ToolDone", {
   callback = function(ev, ctx)
     local data = ev.data
     if data.is_error or not FILE_TOOLS[data.tool] or not data.input then
       return
     end
-    local cwd = session_cwd(data.session_id)
+    -- The agent's own directory, which its tools resolved the path against. An
+    -- ACP session has one of its own, whatever directory the server runs in.
+    local cwd = data.cwd
     if not cwd or not is_checked(data.input.path, cwd) then
       return
     end

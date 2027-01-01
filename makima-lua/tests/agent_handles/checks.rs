@@ -6,7 +6,9 @@ use crate::support::BUNDLE;
 const PROMPT: &str = "change the file";
 const WRITE_TOOL: &str = "write";
 const AWAIT_EXIT_TOOL: &str = "await_exit";
-const CHECK_COMMAND: &str = "echo 'broken in main.rs' >&2; exit 3";
+const EDITED_FILE: &str = "main.rs";
+const EDITED_TEXT: &str = "broken in main.rs";
+const CHECK_COMMAND: &str = "cat main.rs >&2; exit 3";
 const CHECK_OUTPUT: &str = "failed with exit code 3:\\nbroken in main.rs";
 const AWAIT_EXIT_LUA: &str = r#"
     local exited, resume = false, nil
@@ -29,11 +31,12 @@ const AWAIT_EXIT_LUA: &str = r#"
 "#;
 
 /// The edit is answered without its check, and the check's failure reaches the
-/// turn with the first request after the check exited.
+/// turn with the first request after the check exited. The check runs in the
+/// agent's directory, which is not the one of the process, as in ACP.
 #[test]
 fn a_failed_check_joins_the_turn_that_made_the_edit() {
     smol::block_on(async {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ToolRegistry::new());
         let mut host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         let mut plugins = PluginsConfig {
@@ -53,6 +56,7 @@ fn a_failed_check_joins_the_turn_that_made_the_edit() {
                 requests: requests_tx,
             }));
         context.registry = registry;
+        context.cwd = dir.path().to_path_buf();
         let config = support::effective_config(&context)
             .with_context(AgentContextSnapshot::new(context.cwd.clone()));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -83,7 +87,7 @@ fn a_failed_check_joins_the_turn_that_made_the_edit() {
             .unwrap();
         let next = async || bounded_at("request", requests.recv_async()).await.unwrap();
 
-        let edit = json!({ "path": dir.path().join("main.rs"), "content": "broken" });
+        let edit = json!({ "path": dir.path().join(EDITED_FILE), "content": EDITED_TEXT });
         next()
             .await
             .reply

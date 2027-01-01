@@ -1057,8 +1057,9 @@ had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
-`parent_tool_id` for a call that another call made, such as one in a `batch`
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id`, `tool`, `cwd` (the
+agent's working directory, against which its tools resolve relative paths),
+and `parent_tool_id` for a call that another call made, such as one in a `batch`
 (so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
 of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span

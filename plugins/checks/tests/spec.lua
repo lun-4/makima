@@ -2,6 +2,8 @@ local th = require("makima.test_helpers")
 local case, eq, has = th.case, th.eq, th.has
 
 local CWD = "/work"
+local SERVER_CWD = "/server"
+local SESSION_CWD = "/session"
 local AGENT, SESSION = "a1", "s1"
 local TURN, LATER_TURN = "t1", "t2"
 local FAILED = "error[E0308]"
@@ -16,8 +18,10 @@ end
 makima.api.create_autocmd = function(event, spec)
   handlers[event] = spec.callback
 end
-makima.ui.session_view = function()
-  return { cwd = CWD }
+-- Like ACP: no interactive view, and a server that runs somewhere else.
+makima.ui.session_view = function() end
+makima.uv.cwd = function()
+  return SERVER_CWD
 end
 makima.async.sleep = function(ms)
   sleeps = sleeps + 1
@@ -98,7 +102,8 @@ local function setup(extensions)
 end
 
 local function done(path, overrides)
-  local data = { tool = "edit", agent_id = AGENT, session_id = SESSION, input = { path = path or "/work/src/main.rs" } }
+  local data =
+    { tool = "edit", agent_id = AGENT, session_id = SESSION, cwd = CWD, input = { path = path or "/work/src/main.rs" } }
   for key, value in pairs(overrides or {}) do
     data[key] = value
   end
@@ -251,6 +256,17 @@ case("relative_paths_count_from_the_working_directory", function()
   exit_at(1, 1, 0)
   done("src/../lib.rs")
   eq(#jobs, 1)
+end)
+
+case("the_check_runs_in_the_directory_of_the_agent_and_not_of_the_process", function()
+  setup()
+  exit_at(1, 1, 0)
+  exit_at(2, 2, 0)
+  done("src/main.rs", { cwd = SESSION_CWD })
+  done("/session/src/main.rs", { cwd = SESSION_CWD })
+  eq(#jobs, 2)
+  eq(jobs[1].opts.cwd, SESSION_CWD)
+  eq(jobs[2].opts.cwd, SESSION_CWD)
 end)
 
 case("a_long_output_is_cut", function()
