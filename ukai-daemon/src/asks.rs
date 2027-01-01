@@ -12,13 +12,16 @@ use thiserror::Error;
 use ukai_directory::NodeId;
 use ukai_net::{ByteReader, ByteStream, ByteWriter};
 use ukai_plugins::contracts::{self, Happening};
-use ukai_protocol::{FAILED_CODE, NewThread, ThreadInfo, WENT_AWAY};
+use ukai_protocol::{FAILED_CODE, NewThread, ThreadInfo};
 
 use crate::mesh::{Mesh, MeshError};
 
 const MAX_LINE_BYTES: u64 = 64 << 20;
 const BUFFER_BYTES: usize = 64 << 10;
 const LINE_END: u8 = b'\n';
+/// How a failure begins after which the other machine may have done what was asked: the link broke
+/// after the request went out.
+const WENT_AWAY: &str = "the other machine went away";
 
 /// The first line of a stream between nodes. Its JSON is a promise to nodes of other versions.
 #[derive(Debug, Deserialize, Serialize)]

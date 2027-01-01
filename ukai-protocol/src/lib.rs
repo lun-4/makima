@@ -31,9 +31,6 @@ pub const NOT_TAKEN_CODE: i64 = -32003;
 /// What was asked was not done, for certain: a message did not reach its thread. After any other failure of a
 /// request that went out, it may have been.
 pub const NOT_SENT_CODE: i64 = -32005;
-/// How a failure begins after which another machine may have done what was asked: the link broke after the
-/// request went out.
-pub const WENT_AWAY: &str = "the other machine went away";
 /// How the question before a copy is removed begins when the machine with it cannot say what only the copy
 /// has, also when its ukai is older and cannot look.
 pub const WORK_NOT_KNOWN: &str = "What is only in this copy is not known";
