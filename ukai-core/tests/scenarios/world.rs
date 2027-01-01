@@ -122,26 +122,19 @@ impl World {
         }
     }
 
-    /// Takes a message off the stream with this name. The first one names a new stream. What the
-    /// client wrote last before it closed one is found on the last that had the name.
+    /// Takes a message off the stream with this name. The first one names a new stream.
     pub fn expect(&mut self, name: &str, is_it: impl Fn(&Value) -> bool) -> Option<Value> {
+        let is_open = |stream: &&mut Stream| !stream.is_over;
         let is_named = |stream: &Stream| stream.name.as_deref() == Some(name);
         let has_name = self.streams.iter().any(|it| !it.is_over && is_named(it));
-        let open = self.streams.iter().position(|stream| {
-            !stream.is_over
-                && if has_name {
-                    is_named(stream)
-                } else {
-                    stream.name.is_none() && stream.sent.iter().any(&is_it)
-                }
-        });
-        let closed = || {
-            let last = self.streams.iter().rposition(is_named)?;
-            let has_it = !has_name && self.streams[last].sent.iter().any(&is_it);
-            has_it.then_some(last)
-        };
-        let found = open.or_else(closed)?;
-        let stream = &mut self.streams[found];
+        let mut streams = self.streams.iter_mut().filter(is_open);
+        let stream = streams.find(|stream| {
+            if has_name {
+                is_named(stream)
+            } else {
+                stream.name.is_none() && stream.sent.iter().any(&is_it)
+            }
+        })?;
         let at = stream.sent.iter().position(is_it)?;
         stream.name = Some(name.to_owned());
         Some(stream.sent.remove(at))
