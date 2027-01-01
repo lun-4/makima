@@ -90,16 +90,16 @@ In the TUI, every compaction gets a row in the agent's chat: `Compacting context
 `/context` opens a window with the parts of the context of the agent on screen: what every request begins with, your messages, replies, thinking, and the results of each tool. The largest single results come below, since one big `read` is often what to blame.
 
 ```
-  61k of 200k tokens, 31%
+  ~61k of 200k tokens, 31%
 
   ████████████░░░░░░░░░░░░░░░░░░░░░░░░░░
 
-  ■ Results of read                      ~34k   56%
-  ■ System prompt, instructions, tools   ~14k   23%
-  ■ Results of bash                      ~8.0k  13%
+  ■ Results of read                          ~34k   56%
+  ■ System prompt, tools, estimate error     ~14k   23%
+  ■ Results of bash                         ~8.0k   13%
 ```
 
-The total is what the provider counted for the last request. The parts are estimates from their length, and what is left over is the first part of every request. When that one is large, look at your instruction files and MCP servers. When it is the results, `/compact` helps.
+The total is the size the status bar shows. It is the count of the provider for the last request where there is one, with an estimate of what came after it, and an estimate alone after `/compact`. The parts are estimates from their length, and what is left over is the first part of every request (the system prompt, your instruction files and the tools) together with the error of the estimates. When that one is large, look at your instruction files and MCP servers. When it is the results, `/compact` helps.
 
 ### Who decides what
 

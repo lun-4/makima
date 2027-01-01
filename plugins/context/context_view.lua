@@ -37,13 +37,18 @@ local function color(index)
   return COLORS[index] or OTHER_COLOR
 end
 
--- The window as one bar. The ends of the parts are rounded and not their
--- lengths, so the bar is as long as the sum of them.
-local function bar(parts, whole, width)
-  local spans, sum, drawn = { { PADDING } }, 0, 0
+-- The window as one bar, filled as far as the header says. The estimates of the
+-- parts need not add up to the total, so each gets its share of what is filled.
+-- The ends of the parts are rounded and not their lengths, so the bar is as long
+-- as the sum of them.
+local function bar(parts, filled, width)
+  local spans, whole, sum, drawn = { { PADDING } }, 0, 0, 0
+  for _, part in ipairs(parts) do
+    whole = whole + part.tokens
+  end
   for index, part in ipairs(parts) do
     sum = sum + part.tokens
-    local stop = math.min(math.floor(sum / whole * width + 0.5), width)
+    local stop = math.min(math.floor(sum / whole * filled * width + 0.5), width)
     if stop > drawn then
       spans[#spans + 1] = { string.rep(USED, stop - drawn), { fg = color(index) } }
       drawn = stop
@@ -66,17 +71,17 @@ function M.rows(context, parts, largest, width)
   end
   local was_sent = context.size > 0
   local size = was_sent and context.size or sum
-  local head = (was_sent and "" or "~") .. M.tokens(size)
-  local whole = math.max(size, sum, 1)
+  local head = "~" .. M.tokens(size)
+  local filled = 1
   if context.window > 0 then
     head = head .. " of " .. M.tokens(context.window) .. " tokens, " .. percent(size, context.window)
-    whole = math.max(whole, context.window)
+    filled = math.min(size / context.window, 1)
   else
     head = head .. " tokens"
   end
   add({ head, "bold" })
   rows[#rows + 1] = {}
-  rows[#rows + 1] = bar(parts, whole, math.max(width - 2 * #PADDING, 1))
+  rows[#rows + 1] = bar(parts, filled, math.max(width - 2 * #PADDING, 1))
   rows[#rows + 1] = {}
 
   local label_width = 0

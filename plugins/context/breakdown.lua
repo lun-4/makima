@@ -1,9 +1,11 @@
 -- What the parts of a conversation take of the context window.
 --
--- The provider counts a request as a whole, and nobody counts its parts. So the
--- parts of the conversation are estimated from their length, and what is left of
--- the count is what every request begins with: the system prompt, the
--- instruction files and the definitions of the tools.
+-- The total is the size of the context as the status bar shows it: a count of
+-- the provider, an estimate, or a count with an estimate of what came after it.
+-- Nobody counts the parts, so they are estimated from their length, and what is
+-- left of the total is what every request begins with (the system prompt, the
+-- instruction files and the definitions of the tools) and the error of the
+-- estimates.
 
 local M = {}
 
@@ -12,7 +14,7 @@ local BYTES_PER_TOKEN = 4
 local IMAGE_TOKENS = 1500
 local LARGEST_COUNT = 5
 
-M.FIXED = "System prompt, instructions, tools"
+M.FIXED = "System prompt, tools, estimate error"
 local MESSAGES = "Your messages"
 local REPLIES = "Replies"
 local THINKING = "Thinking"
@@ -36,8 +38,8 @@ local function summary(input)
 end
 
 -- Returns `parts`, a list of { label, tokens } with the largest first, and
--- `largest`, the largest tool results as { tool, summary, tokens }. {size} is what
--- the provider counted for the last request, nil or 0 before the first one.
+-- `largest`, the largest tool results as { tool, summary, tokens }. {size} is the
+-- size of the context that the status bar shows, nil or 0 before the first request.
 function M.of(messages, size)
   local bytes, calls, largest, images = {}, {}, {}, 0
   local function add(label, count)
