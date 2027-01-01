@@ -7,7 +7,10 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     process,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -223,15 +226,24 @@ pub(crate) struct Clients {
     /// The newest per thread, while no client shows them.
     kept: Mutex<Vec<Push>>,
     devices: Mutex<Vec<Connected>>,
+    connections: AtomicU64,
 }
 
 /// A connection of a device with a token.
 struct Connected {
+    id: u64,
     node: NodeId,
     /// Of a browser.
     login: Option<String>,
     /// Dropping it ends the connection.
     open: flume::Sender<()>,
+}
+
+/// Of a device with a token.
+struct Connection {
+    id: u64,
+    /// Closes once the device or its login is cut.
+    revoked: flume::Receiver<()>,
 }
 
 /// A client that hears events.
@@ -284,14 +296,19 @@ impl Clients {
         self.broadcast(&Event::ThreadsChanged);
     }
 
-    /// The receiver closes once the device is revoked.
-    fn device(&self, node: NodeId, login: Option<&str>) -> flume::Receiver<()> {
-        let (open, closed) = flume::bounded(0);
+    fn device(&self, node: NodeId, login: Option<&str>) -> Connection {
+        let (open, revoked) = flume::bounded(0);
+        let id = self.connections.fetch_add(1, Ordering::Relaxed);
         let mut devices = self.devices.lock_unpoisoned();
         devices.retain(|device| !device.open.is_disconnected());
         let login = login.map(str::to_owned);
-        devices.push(Connected { node, login, open });
-        closed
+        devices.push(Connected {
+            id,
+            node,
+            login,
+            open,
+        });
+        Connection { id, revoked }
     }
 
     fn cut_device(&self, node: NodeId) {
@@ -300,10 +317,11 @@ impl Clients {
             .retain(|device| device.node != node);
     }
 
-    fn cut_login(&self, login: &str) {
+    /// All but the connection {keep}.
+    fn cut_login(&self, login: &str, keep: Option<u64>) {
         self.devices
             .lock_unpoisoned()
-            .retain(|device| device.login.as_deref() != Some(login));
+            .retain(|device| device.login.as_deref() != Some(login) || Some(device.id) == keep);
     }
 
     fn is_online(&self, login: &str) -> bool {
@@ -760,11 +778,9 @@ async fn converse(
                     }
                     None => {
                         let (shared, is_owner) = (shared.clone(), guest.is_owner);
-                        let (node, login) = (guest.node, guest.login.clone());
-                        smol::unblock(move || {
-                            answer(&line, is_owner, node, login.as_deref(), &shared)
-                        })
-                        .await
+                        let (node, own) = (guest.node, guest.login.clone());
+                        smol::unblock(move || answer(&line, is_owner, node, own.as_ref(), &shared))
+                            .await
                     }
                 };
                 let Some(answer) = answer else {
@@ -789,13 +805,7 @@ async fn converse(
         }
         let opened = match read? {
             None => return Ok(()),
-            Some(Read::HangUp) => {
-                write.await?;
-                if let Some(login) = &guest.login {
-                    shared.clients.cut_login(login);
-                }
-                return Ok(());
-            }
+            Some(Read::HangUp) => return write.await,
             Some(Read::Channel(opened)) => *opened,
         };
         // What was said before the channel comes before it.
@@ -852,8 +862,15 @@ struct Guest {
     ignores_pushes: bool,
     /// Of one that has a token of its own. Closes when that is revoked.
     device: Option<flume::Receiver<()>>,
-    /// Of a browser.
-    login: Option<String>,
+    login: Option<OwnLogin>,
+}
+
+/// The login of a browser's connection.
+#[derive(Clone)]
+struct OwnLogin {
+    id: String,
+    /// [`Connection::id`].
+    connection: u64,
 }
 
 /// Exchanges a login code for a token that lasts.
@@ -876,7 +893,7 @@ fn let_device_in(
     clients: &Clients,
     login: Option<&str>,
     trusted_device: impl Fn() -> Result<Option<NodeId>, StateError>,
-) -> Result<Option<(NodeId, flume::Receiver<()>)>, StateError> {
+) -> Result<Option<(NodeId, Connection)>, StateError> {
     let Some(node) = trusted_device()? else {
         return Ok(None);
     };
@@ -945,12 +962,16 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
         node: shared.state.node.to_string(),
         device_token,
     };
+    let login = login.zip(device.as_ref()).map(|(id, device)| OwnLogin {
+        id,
+        connection: device.id,
+    });
     let guest = Guest {
         name: hello.client,
         is_owner,
         node: Some(node).filter(|node| *node != shared.state.node),
         ignores_pushes: hello.ignores_pushes,
-        device,
+        device: device.map(|device| device.revoked),
         login,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
@@ -959,13 +980,25 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
 /// Ends the login that a browser had before it used a login code, when it is one of this machine.
 fn end_replaced(token: &str, shared: &Shared) {
     let login = login_of(token);
-    match shared.state.end_browser_login(&login) {
-        Ok(true) => shared.clients.cut_login(&login),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::error!(%error, login, "a login that a browser replaced was not ended")
-        }
+    if let Err(error) = end_login(&shared.state, &shared.clients, &login, None) {
+        tracing::error!(%error, login, "a login that a browser replaced was not ended");
     }
+}
+
+/// Ends {login} and at once cuts its connections, all but {asking}, which hangs up once it answered.
+///
+/// `false` if there was no such login.
+fn end_login(
+    state: &State,
+    clients: &Clients,
+    login: &str,
+    asking: Option<&OwnLogin>,
+) -> Result<bool, StateError> {
+    let ended = state.end_browser_login(login)?;
+    if ended {
+        clients.cut_login(login, asking.map(|asking| asking.connection));
+    }
+    Ok(ended)
 }
 
 fn refuse(id: Option<RequestId>, refusal: &Refusal) -> String {
@@ -1013,7 +1046,7 @@ fn answer(
     line: &str,
     is_owner: bool,
     client: Option<NodeId>,
-    login: Option<&str>,
+    own: Option<&OwnLogin>,
     shared: &Shared,
 ) -> Option<Answer> {
     let request = match Message::decode(line) {
@@ -1030,8 +1063,8 @@ fn answer(
             Err(RequestError::OwnerOnly.into())
         }
         Ok(request) => {
-            ends_own = is_own_end(&request, login);
-            smol::block_on(perform(request, client, login, shared)).map_err(RpcError::from)
+            ends_own = is_own_end(&request, own.map(|own| own.id.as_str()));
+            smol::block_on(perform(request, client, own, shared)).map_err(RpcError::from)
         }
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
@@ -1053,7 +1086,7 @@ fn is_own_end(request: &Request, own: Option<&str>) -> bool {
 async fn perform(
     request: Request,
     client: Option<NodeId>,
-    own_login: Option<&str>,
+    own: Option<&OwnLogin>,
     shared: &Shared,
 ) -> Result<Value, RequestError> {
     let Shared {
@@ -1197,14 +1230,10 @@ async fn perform(
         Request::EndBrowserLogin { login } => {
             let login = login
                 .as_deref()
-                .or(own_login)
+                .or(own.map(|own| own.id.as_str()))
                 .ok_or(RequestError::NoLogin)?;
-            if !state.end_browser_login(login)? {
+            if !end_login(state, clients, login, own)? {
                 return Err(RequestError::UnknownLogin);
-            }
-            // The one that asks hears the answer first, and then hangs up on the others.
-            if Some(login) != own_login {
-                clients.cut_login(login);
             }
             ask::EndBrowserLogin::written(())
         }
@@ -1246,14 +1275,15 @@ impl<R: Asks<T>, T: Serialize> Written<T> for R {}
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, sync::Arc};
 
     use serde_json::{from_value, json};
     use ukai_directory::NodeId;
     use ukai_protocol::{Hello, StartedThread};
 
     use super::{
-        Clients, KEPT_PUSHES, NotTaken, Push, RequestError, RpcError, ThreadError, let_device_in,
+        Clients, KEPT_PUSHES, NotTaken, OwnLogin, Push, RequestError, RpcError, State, ThreadError,
+        UkaiStore, end_login, generate_token, let_device_in, login_of,
     };
 
     fn push(title: &str, thread: &str) -> Push {
@@ -1281,24 +1311,40 @@ mod tests {
         assert!(let_in.unwrap().is_none());
 
         let connection = let_device_in(&clients, None, || Ok(Some(phone))).unwrap();
-        assert!(!connection.unwrap().1.is_disconnected());
+        assert!(!connection.unwrap().1.revoked.is_disconnected());
     }
 
+    /// Whatever becomes of the answer to the one that asks, as another copy of the browser could
+    /// go on without its login.
     #[test]
-    fn ending_a_login_cuts_only_its_browser() {
-        const GONE: &str = "gone";
-        const STAYS: &str = "stays";
-        let clients = Clients::default();
-        let desk = NodeId::try_from("07".repeat(32)).unwrap();
-        let (gone, stays) = (
-            clients.device(desk, Some(GONE)),
-            clients.device(desk, Some(STAYS)),
+    fn ending_a_login_cuts_its_other_connections_at_once_and_no_other_login() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State::load(
+            UkaiStore::open(root.path()).unwrap(),
+            "desk",
+            Arc::new(|| 1),
         );
-        clients.cut_login(GONE);
-        assert!(gone.is_disconnected());
-        assert!(!stays.is_disconnected());
-        assert!(!clients.is_online(GONE));
-        assert!(clients.is_online(STAYS));
+        let state = state.unwrap();
+        let clients = Clients::default();
+        let [gone, stays] = [generate_token(), generate_token()].map(|token| {
+            assert!(state.add_device_token(&token, state.node).unwrap());
+            login_of(&token)
+        });
+        let asking = clients.device(state.node, Some(&gone));
+        let copy = clients.device(state.node, Some(&gone));
+        let other = clients.device(state.node, Some(&stays));
+        let own = OwnLogin {
+            id: gone.clone(),
+            connection: asking.id,
+        };
+        assert!(end_login(&state, &clients, &gone, Some(&own)).unwrap());
+        assert!(copy.revoked.is_disconnected());
+        assert!(!asking.revoked.is_disconnected());
+        assert!(!other.revoked.is_disconnected());
+        drop(asking);
+        assert!(!clients.is_online(&gone));
+        assert!(clients.is_online(&stays));
+        assert!(!end_login(&state, &clients, &gone, None).unwrap());
     }
 
     fn attach(clients: &Clients, ignores_pushes: bool) -> flume::Receiver<String> {
