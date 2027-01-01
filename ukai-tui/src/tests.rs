@@ -1996,9 +1996,9 @@ fn a_revocation_asks_what_happens_to_the_others() {
     assert!(shown.contains("Revoke desk?"), "{shown}");
     assert!(shown.contains("Keep tablet") && shown.contains("Keep camera"));
     assert!(shown.contains(REVOKED_THREADS_GO_ON), "{shown}");
-    for sentence in KEPT_ENROLL_AGAIN.split_inclusive(". ") {
-        assert!(shown.contains(sentence.trim_end()), "{shown}");
-    }
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let inside = words(&shown.replace('│', " "));
+    assert!(inside.contains(KEPT_ENROLL_AGAIN), "{shown}");
     screen.key(KeyCode::Down);
     screen.keys(" ");
     let key = "camera".to_owned();
