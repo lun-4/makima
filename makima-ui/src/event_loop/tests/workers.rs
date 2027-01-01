@@ -698,6 +698,7 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
                 .count()
         };
         assert_eq!(posts(&runtime.app), 0);
+        catch_up(runtime);
         runtime.app.hear_saved();
 
         for _ in 0..2 {

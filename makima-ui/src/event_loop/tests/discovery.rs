@@ -1,5 +1,5 @@
 use super::{
-    RuntimeHarness, limit_models, pump_until, run_command, run_event_loop,
+    RuntimeHarness, limit_models, next_worker_notice, pump_until, run_command, run_event_loop,
     with_event_loop_providers, with_event_loop_runtime_providers,
 };
 use crate::components::picker::Picker;
@@ -10,6 +10,7 @@ use crossterm::event::{Event, KeyCode};
 use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_config::PermissionsConfig;
 use makima_domain::ModelPolicy;
+use makima_lua::UiAction;
 use makima_lua::orchestration::ModelCatalog;
 use makima_lua::provider_usage::ProviderSlot;
 use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
@@ -119,6 +120,7 @@ fn open(event_loop: &mut EventLoop<'_>, model: &str) {
 
 /// Has the app take in what its worker says of the models by now.
 fn show_models(event_loop: &mut EventLoop<'_>) {
+    event_loop.settle_calls();
     event_loop.hear_unshown();
     let app = &mut event_loop.sessions[0].app;
     let _ = app.poll_models();
@@ -264,12 +266,12 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         assert_picker_usable(event_loop);
 
         release_tx.send(()).unwrap();
-        pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.notices().iter().any(|notice| {
-                notice.text.starts_with(&format!("{DISPLAY_NAME}:"))
-                    && notice.text.contains(FAILURE_MESSAGE)
-            })
-        });
+        let failed = next_worker_notice(event_loop);
+        event_loop.render_in(0, UiAction::WorkerNotice(failed));
+        assert!(event_loop.sessions[0].app.notices().iter().any(|notice| {
+            notice.text.starts_with(&format!("{DISPLAY_NAME}:"))
+                && notice.text.contains(FAILURE_MESSAGE)
+        }));
         show_models(event_loop);
         assert_eq!(event_loop.ctx.catalog.listed(), models);
         assert_picker_usable(event_loop);

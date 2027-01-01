@@ -364,7 +364,7 @@ fn a_redraw_leaves_a_running_subagent_at_work() {
     let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
     app.submit_prompt(queued_msg("go on"));
     received_input(&input_rx);
-    app.take_turn();
+    app.hear_until_now();
     let child = app.selected_agent_id().unwrap();
     let root = bind_test_session_root(&mut app);
     register_restored_child(&mut app, child, root, TASK_ID, "research");

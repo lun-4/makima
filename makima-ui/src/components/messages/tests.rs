@@ -852,6 +852,7 @@ fn settled_splash_one_shot_stays_pending_until_completion_is_polled() {
         probe.try_finish_splash_frame(Some(splash_frame(80, 20))),
         Some((80, 20))
     );
+    panel.await_splash_reply(HANG_GUARD);
     assert_eq!(panel.tick(), Dirty::YES, "{OWED}");
     assert_eq!(panel.cadence(), Cadence::IDLE);
 }
@@ -871,6 +872,7 @@ fn settled_splash_resize_forces_fresh_request() {
         probe.try_finish_splash_frame(Some(splash_frame(80, 20))),
         Some((80, 20))
     );
+    panel.await_splash_reply(HANG_GUARD);
     assert_eq!(panel.tick(), Dirty::YES, "{OWED}");
     assert_eq!(panel.cadence(), Cadence::IDLE);
 
@@ -881,6 +883,7 @@ fn settled_splash_resize_forces_fresh_request() {
         probe.try_finish_splash_frame(Some(splash_frame(100, 25))),
         Some((100, 25))
     );
+    panel.await_splash_reply(HANG_GUARD);
     assert_eq!(panel.tick(), Dirty::YES, "{OWED}");
     assert_eq!(
         panel

@@ -281,7 +281,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     &envelope.event,
                     AgentEvent::TextDelta { text } if text == RESPONSE
                 );
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
                 if streamed {
                     break;
                 }
@@ -335,7 +335,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                 && matches!(&envelope.event, AgentEvent::TurnOutcome(_));
             let streamed = envelope.presentation() == Some(successor_presentation)
                 && matches!(&envelope.event, AgentEvent::TextDelta { .. });
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
+            crate::app::tests::hand_event(&mut app, envelope);
             if streamed {
                 break;
             }
@@ -413,7 +413,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     let Ok(envelope) = events.recv_async().await else {
                         break;
                     };
-                    app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                    crate::app::tests::hand_event(&mut app, envelope);
                 }
             },
             || {
@@ -492,7 +492,7 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 let envelope = events.recv_async().await.unwrap();
                 assert_eq!(envelope.presentation(), Some(FIRST_RUN));
                 let streaming = matches!(envelope.event, AgentEvent::TextDelta { .. });
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
                 if streaming {
                     break;
                 }
@@ -611,7 +611,7 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 let envelope = events.recv_async().await.unwrap();
                 let streaming = envelope.presentation() == Some(future_presentation)
                     && matches!(envelope.event, AgentEvent::TextDelta { .. });
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
                 if streaming {
                     break;
                 }
@@ -1165,7 +1165,7 @@ fn ui_submission_fires_one_turn_start() {
             .unwrap();
             assert_eq!(envelope.presentation(), Some(submitted_run));
             let streamed = matches!(&envelope.event, AgentEvent::TextDelta { .. });
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
+            crate::app::tests::hand_event(&mut app, envelope);
             if streamed {
                 break;
             }
@@ -1442,7 +1442,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
                     let envelope = events.recv_async().await.unwrap();
                     let settled = envelope.subagent.is_some()
                         && matches!(envelope.event, AgentEvent::CompactionDone { .. });
-                    app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                    crate::app::tests::hand_event(&mut app, envelope);
                     if settled {
                         break;
                     }
@@ -1581,7 +1581,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                 loop {
                     let envelope = events.recv_async().await.unwrap();
                     let streamed = matches!(envelope.event, AgentEvent::TextDelta { .. });
-                    app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                    crate::app::tests::hand_event(&mut app, envelope);
                     if streamed { break; }
                 }
             }
@@ -1612,7 +1612,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
                 assert_eq!(envelope.presentation(), Some(RUN_ID));
                 bubbles += usize::from(matches!(envelope.event, AgentEvent::QueueItemConsumed { .. }));
                 let streamed = matches!(envelope.event, AgentEvent::TextDelta { .. });
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
                 if streamed { break; }
             }
             assert_eq!(bubbles, 0);
@@ -1622,7 +1622,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             loop {
                 let envelope = events.recv_async().await.unwrap();
                 let terminal = matches!(envelope.event, AgentEvent::TurnOutcome(_));
-                app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                crate::app::tests::hand_event(&mut app, envelope);
                 if terminal { break; }
             }
             crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
@@ -1974,7 +1974,7 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
                 AgentEvent::CompactionDone { status, .. } => Some(*status),
                 _ => None,
             };
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
+            crate::app::tests::hand_event(&mut app, envelope);
             assert_eq!(app.run_id, presentation);
             if let Some(status) = settled {
                 break status;

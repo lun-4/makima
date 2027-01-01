@@ -484,6 +484,7 @@ fn replace_over_draft(event_loop: &mut EventLoop<'_>, draft: Submission, recalle
     event_loop.request_replacement(0, SessionReplacementKind::Reset);
     pump_until(event_loop, |event_loop| {
         event_loop.sessions[0].id() != ended
+            && session_lock::held(&event_loop.ctx.storage, &ended).is_none()
     });
 }
 

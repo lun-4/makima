@@ -42,8 +42,8 @@ use test_case::test_case;
 use super::super::EventLoop;
 use super::super::lock::LOCK_LOST_MSG;
 use super::super::tests::{
-    connect, open_client, preparer, pump_until, set_preparer, show_client, shutdown_manager,
-    sync_preparer, with_event_loop,
+    catch_up, connect, open_client, preparer, pump_until, set_preparer, show_client,
+    shutdown_manager, sync_preparer, with_event_loop,
 };
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -783,6 +783,7 @@ fn managed_child_approval(
                 mode_def: Some(host.event_handle().mode_registry().current(&mode)),
             }))
             .unwrap();
+            event_loop.settle_calls();
             event_loop.sessions[index].follow_config();
             event_loop.sync_orchestration();
             stage_with_picker(event_loop, index);
@@ -1010,6 +1011,7 @@ fn managed_child_approval(
                 lose_lease(event_loop, index);
             } else if escape {
                 event_loop.sessions[index].end_plan_approval();
+                event_loop.settle_calls();
             } else {
                 expire.send(()).unwrap();
             }
@@ -1253,6 +1255,7 @@ fn press(event_loop: &mut EventLoop<'_>, key_event: KeyEvent) {
 
 /// Reopening the form resets its selection to the first row.
 fn choose_form_row(event_loop: &mut EventLoop<'_>, index: usize, row: usize, parallel: bool) {
+    event_loop.settle_calls();
     event_loop.set_focused(index);
     event_loop.sync_orchestration();
     if event_loop.sessions[index].app.plan_form.is_visible() {
@@ -1594,8 +1597,10 @@ fn disable_fast() -> ConfigPatch {
 fn checkpoint(event_loop: &mut EventLoop<'_>, index: usize) {
     let runtime = &mut event_loop.sessions[index];
     runtime.app.persist_input();
+    catch_up(runtime);
     let journal = runtime.handles.manager_and_root().0.journal();
     smol::block_on(journal.flush()).unwrap();
+    catch_up(runtime);
     runtime.app.hear_saved();
 }
 
@@ -2184,6 +2189,7 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         let relative = PathBuf::from(RELATIVE_PLAN_FILE);
         let absolute = cwd.join(&relative);
         fs::rename(original_path, &absolute).unwrap();
+        catch_up(&event_loop.sessions[index]);
         let app = &mut event_loop.sessions[index].app;
         app.hear_saved();
         assert_eq!(app.saved().cwd(), cwd.to_string_lossy());
@@ -2460,6 +2466,7 @@ fn cancel_before_ready_preserves_plan(fresh: bool) {
         preparation.entered();
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
+        event_loop.settle_calls();
         preparation.release();
         settle(event_loop, index);
         let _ = event_loop.tick();

@@ -925,13 +925,12 @@ fn root_cancel_preserves_subagent_auth_retry() {
     assert_eq!(app.pending_auth.len(), 2);
 
     cancel_app(&mut app);
-    assert!(root.is_empty());
-    drop(root);
-    deliver_news(&mut app);
+    assert_eq!(answer_of(&app, &root), None);
+    give_up(&mut app, root);
 
     assert_eq!(app.pending_auth.front(), Some(&shown_key(&answer)));
     app.press_enter();
-    assert_eq!(answer.try_recv().unwrap(), "");
+    assert_eq!(answer_of(&app, &answer).unwrap(), "");
     assert!(app.pending_auth.is_empty());
 }
 
@@ -952,8 +951,8 @@ fn expired_subagent_auth_retry_does_not_fall_back() {
     app.press_enter();
 
     assert!(app.pending_auth.is_empty());
-    assert!(root.is_empty());
-    assert!(next.is_empty());
+    assert_eq!(answer_of(&app, &root), None);
+    assert_eq!(answer_of(&app, &next), None);
 }
 
 #[test]
@@ -1142,6 +1141,7 @@ fn escape_cancels_standalone_compaction() {
         .push_compact(actor.reserve_presentation(app.run_id), None)
         .unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.hear_until_now();
     app.update(Msg::Key(key(KeyCode::Esc)));
     app.update(Msg::Key(key(KeyCode::Esc)));
     let (settled_tx, settled) = flume::bounded(1);
@@ -1277,7 +1277,7 @@ fn dormant_child_submission_requests_wake() {
     manager
         .detach_incarnation(&target.incarnation().unwrap())
         .unwrap();
-    app.take_turn();
+    app.hear_until_now();
 
     let actions = app.handle_submit(Submission {
         text: INPUT.into(),
@@ -1452,8 +1452,8 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
-    drop((child, auth));
-    deliver_news(&mut app);
+    give_up(&mut app, child);
+    give_up(&mut app, auth);
 
     app.pause();
     assert!(app.permission_active());
@@ -1464,7 +1464,7 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     app.update(Msg::Key(key(KeyCode::Char('y'))));
     assert!(!app.permission_active());
     assert_eq!(
-        root.try_recv().unwrap(),
+        answer_of(&app, &root).unwrap(),
         PermissionAnswer::AllowOnce.encode()
     );
 }

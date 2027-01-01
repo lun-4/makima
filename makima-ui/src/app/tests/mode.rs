@@ -210,7 +210,7 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     assert!(!app.model_picker.is_open());
     assert!(app.permission_active());
     assert!(app.permission_prompt.is_open());
-    assert!(answer.is_empty());
+    assert_eq!(answer_of(&app, &answer), None);
     assert!(matches!(
         app.permission_prompt.handle_key(key(KeyCode::Enter)),
         Some(PermissionAnswer::AllowAlwaysLocal)
@@ -355,6 +355,7 @@ fn focused_plan_state_is_isolated() {
         Some(PathBuf::from("child-plan.md"))
     );
     makima_agent::plan_state::set_written(&target, Path::new("child-plan.md"), true).unwrap();
+    app.hear_until_now();
     app.plan_form.on_plan_ready();
     app.plan_approval_pending = true;
     app.update(Msg::Paste("not a draft".into()));

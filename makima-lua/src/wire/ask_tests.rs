@@ -1,5 +1,5 @@
 //! Asks from the agent's event to the answer it waits for, over the loopback,
-//! over the direct link that fixtures use, and between several clients.
+//! and between several clients.
 
 use std::sync::Arc;
 
@@ -18,7 +18,6 @@ use test_case::test_case;
 
 use super::asks::Asks;
 use super::input_tests::{Lines, in_time, request};
-use super::session::SessionClient;
 use super::typed_client::{SessionNews, TypedClient};
 use super::*;
 use crate::test_support::hostless_handle;
@@ -147,19 +146,13 @@ fn answers() -> Value {
 
 struct Host {
     port: LuaPort,
-    _loopback: Option<(Loopback, flume::Sender<UiAction>)>,
+    _loopback: (Loopback, flume::Sender<UiAction>),
 }
 
 impl Host {
-    fn new(wire: bool) -> Self {
+    fn new() -> Self {
         let (tx, _) = flume::unbounded();
         let events = hostless_handle(tx.clone(), tx);
-        if !wire {
-            return Self {
-                port: LuaPort::direct(events),
-                _loopback: None,
-            };
-        }
         let (host, actions) = flume::unbounded();
         let loopback = Loopback::spawn(HostEnd {
             events,
@@ -168,7 +161,7 @@ impl Host {
         .unwrap();
         Self {
             port: loopback.port(),
-            _loopback: Some((loopback, host)),
+            _loopback: (loopback, host),
         }
     }
 }
@@ -202,14 +195,11 @@ fn payload(pending: &PendingAnswer) -> String {
     in_time(pending.recv()).unwrap()
 }
 
-#[test_case(false, Kind::Permission; "direct_permission")]
-#[test_case(false, Kind::Question; "direct_question")]
-#[test_case(false, Kind::Login; "direct_login")]
-#[test_case(true, Kind::Permission; "loopback_permission")]
-#[test_case(true, Kind::Question; "loopback_question")]
-#[test_case(true, Kind::Login; "loopback_login")]
-fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
-    let (host, session) = (Host::new(wire), Session::new());
+#[test_case(Kind::Permission; "permission")]
+#[test_case(Kind::Question; "question")]
+#[test_case(Kind::Login; "login")]
+fn an_ask_reaches_the_client_and_its_answer_the_agent(kind: Kind) {
+    let (host, session) = (Host::new(), Session::new());
     let client = session.open(&host.port);
     session.send(AgentEvent::Nudge, None);
     let pending = session.ask(kind);
@@ -246,10 +236,9 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
     assert_eq!(payload(&pending), kind.payload());
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn every_permission_answer_crosses(wire: bool) {
-    let (host, session) = (Host::new(wire), Session::new());
+#[test]
+fn every_permission_answer_crosses() {
+    let (host, session) = (Host::new(), Session::new());
     let client = session.open(&host.port);
     for answer in [
         PermissionAnswer::AllowOnce,
@@ -276,7 +265,7 @@ fn every_permission_answer_crosses(wire: bool) {
 #[test_case(json!({ "answers": [["a"]], "feedback": "not yet\nplan first" }); "feedback")]
 #[test_case(json!({ "dismissed": true }); "dismissed")]
 fn a_question_gets_the_answer_as_it_was_given(answer: Value) {
-    let (host, session) = (Host::new(true), Session::new());
+    let (host, session) = (Host::new(), Session::new());
     let client = session.open(&host.port);
     let pending = session.ask(Kind::Question);
     client.answer(next_asked(&client).key, AskAnswer::Answers(answer.clone()));
@@ -285,7 +274,7 @@ fn a_question_gets_the_answer_as_it_was_given(answer: Value) {
 
 #[test]
 fn an_ask_names_the_subagent_that_waits() {
-    let (host, session) = (Host::new(true), Session::new());
+    let (host, session) = (Host::new(), Session::new());
     let client = session.open(&host.port);
     let agent_id = AgentId::generate();
     let pending = session.router.register(agent_id);
@@ -303,10 +292,9 @@ fn an_ask_names_the_subagent_that_waits() {
     assert_eq!((subagent.agent_id, &*subagent.name), (agent_id, CHILD));
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn an_ask_nobody_waits_for_is_withdrawn(wire: bool) {
-    let (host, session) = (Host::new(wire), Session::new());
+#[test]
+fn an_ask_nobody_waits_for_is_withdrawn() {
+    let (host, session) = (Host::new(), Session::new());
     let client = session.open(&host.port);
     let pending = session.ask(Kind::Permission);
     let shown = next_asked(&client).key;
@@ -328,7 +316,7 @@ fn an_ask_nobody_waits_for_is_withdrawn(wire: bool) {
 #[test_case(true, false; "asked_while_nobody_was_there")]
 #[test_case(false, true; "taken_over_by_another_client")]
 fn an_open_ask_waits_for_the_next_client(leaves: bool, asked_first: bool) {
-    let (host, session) = (Host::new(true), Session::new());
+    let (host, session) = (Host::new(), Session::new());
     let mut first = Some(session.open(&host.port));
     let pending = if asked_first {
         let pending = session.ask(Kind::Question);
@@ -355,7 +343,7 @@ fn an_open_ask_waits_for_the_next_client(leaves: bool, asked_first: bool) {
 
 #[test]
 fn an_ask_that_a_client_cannot_show_stays_open() {
-    let (host, session) = (Host::new(true), Session::new());
+    let (host, session) = (Host::new(), Session::new());
     let first = session.open(&host.port);
     let pending = session.ask(Kind::Question);
     let shown = next_asked(&first).key;
@@ -369,27 +357,38 @@ fn an_ask_that_a_client_cannot_show_stays_open() {
     assert_eq!(payload(&pending), answers().to_string());
 }
 
-/// Two clients of one worker. The laptop's link looks after the asks.
+/// Two clients of one worker.
 struct Pair {
     session: Session,
     laptop: TypedClient,
     phone: TypedClient,
+    _frontends: [Frontend; 2],
+    _worker: (ServedWorker, flume::Sender<UiAction>),
 }
 
 impl Pair {
     fn new() -> Self {
-        let (session, hub) = (Session::new(), Asks::default());
-        let connect = |client, name| {
-            let source = session.source();
-            let link = SessionClient::direct_as(client, name, &hub, SESSION.into(), source);
-            TypedClient::from(smol::block_on(link).unwrap())
+        let session = Session::new();
+        let (tx, _) = flume::unbounded();
+        let (sessions, (host, actions)) = (SessionHost::default(), flume::unbounded());
+        let end = HostEnd {
+            events: hostless_handle(tx.clone(), tx),
+            ..HostEnd::from(actions)
         };
-        let laptop = connect(LAPTOP, LAPTOP_NAME);
-        let phone = connect(PHONE, PHONE_NAME);
+        let worker = ServedWorker::start(end.with_sessions(sessions.clone())).unwrap();
+        sessions.serve(SESSION.into(), session.source());
+        let frontends = [LAPTOP_NAME, PHONE_NAME]
+            .map(|name| Frontend::dial(worker.address().clone(), name, None).unwrap());
+        let [laptop, phone] = frontends.each_ref().map(|frontend| {
+            let port = frontend.port();
+            TypedClient::from(smol::block_on(port.subscribe(SESSION.into())).unwrap())
+        });
         Self {
             session,
             laptop,
             phone,
+            _frontends: frontends,
+            _worker: (worker, host),
         }
     }
 }
@@ -398,10 +397,13 @@ impl Pair {
 #[test_case(Kind::Question; "question")]
 #[test_case(Kind::Login; "login")]
 fn the_first_client_to_answer_wins_and_the_other_hears_who_it_was(kind: Kind) {
+    // Locals drop in reverse, so the worker goes last.
     let Pair {
-        session,
-        laptop,
+        _worker,
+        _frontends,
         phone,
+        laptop,
+        session,
     } = Pair::new();
     let pending = session.ask(kind);
     let shown = next_asked(&laptop).key;
@@ -419,10 +421,13 @@ fn the_first_client_to_answer_wins_and_the_other_hears_who_it_was(kind: Kind) {
 /// The phone answers before it heard that the laptop did.
 #[test]
 fn a_late_answer_changes_nothing_and_is_told() {
+    // Locals drop in reverse, so the worker goes last.
     let Pair {
-        session,
-        laptop,
+        _worker,
+        _frontends,
         phone,
+        laptop,
+        session,
     } = Pair::new();
     let pending = session.ask(Kind::Permission);
     let shown = next_asked(&laptop).key;
@@ -440,10 +445,13 @@ fn a_late_answer_changes_nothing_and_is_told() {
 
 #[test]
 fn a_withdrawn_ask_closes_on_every_client() {
+    // Locals drop in reverse, so the worker goes last.
     let Pair {
-        session,
-        laptop,
+        _worker,
+        _frontends,
         phone,
+        laptop,
+        session,
     } = Pair::new();
     let pending = session.ask(Kind::Question);
     let shown = next_asked(&laptop).key;

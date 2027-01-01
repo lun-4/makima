@@ -7,7 +7,7 @@ use makima_agent::AgentActorHandle;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
-use makima_agent::actor::{ActorCheckpoint, ActorEvent};
+use makima_agent::actor::ActorCheckpoint;
 use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
 use makima_lua::{OpenParams, OpenReason, OpenSession, Passed};
@@ -389,6 +389,8 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 None
             };
             let session = manager.journal().session_id().unwrap();
+            // The worker would run the notification as soon as the root is free.
+            let held = actor.prepare_idle().unwrap();
             SessionMailbox::notify(session, OBJECTIVE.into(), true).unwrap();
             admit(&wake);
             assert_eq!(
@@ -397,6 +399,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 "a waking notification goes first"
             );
             SessionMailbox::open(session).unwrap().drain();
+            drop(held);
             admit(&wake);
             let continuation = request();
             assert!(
@@ -709,6 +712,7 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
         assert_eq!(mentions(&working, GOAL_FOLLOW_UP), 1);
         let follow_up = actor.snapshot().active_turn.unwrap();
 
+        event_loop.settle_calls();
         let sent = event_loop.submit_text(0, GOAL_MESSAGE.into());
         assert_eq!(sent.unwrap(), "queued");
         let waiting = actor.pending_submissions();
@@ -772,38 +776,36 @@ fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
     with_event_loop(|event_loop| {
         let (_input_tx, input_rx) = flume::unbounded();
         event_loop.input = InputReader::from_receiver(input_rx);
-        let (actor_tx, actor_rx) = flume::unbounded();
+        event_loop.settle_calls();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
         let runtime = &mut event_loop.sessions[0];
-        runtime
-            .handles
-            .events
-            .replace_actor_events_for_test(actor_rx);
-        while runtime.app.hear_lines() {}
         let (_, root) = runtime.handles.manager_and_root();
-        let identity = ActorWorkIdentity::new(
-            root,
-            ActorWorkKind::Control { operation_id: 0 },
-            runtime.app.run_id,
-        );
+        let work = serde_json::json!({ "agent": root, "kind": { "type": "control", "operation": 0 },
+            "presentation": runtime.app.run_id });
+        let settled = serde_json::json!({
+            "session_id": runtime.id(),
+            "event": { "type": "queue_settled" },
+            "work": work,
+        });
+        let settled = Passed::Event(Box::new(serde_json::from_value(settled).unwrap()));
+        let events = runtime.handles.events.clone();
         runtime.notifications.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(
             Notification::error_completion(),
         ));
-        let settled = ActorEvent::Idle {
-            agent_id: root,
-            settled: Some(identity),
-        };
         let wake = if waiting {
             smol::block_on(async {
                 let sources = event_loop.wake_sources();
                 let mut wake = Box::pin(event_loop.wait_for_wake(&sources));
                 assert!(poll_once(&mut wake).await.is_none());
-                actor_tx.send(settled).unwrap();
+                events.pass_for_test(settled);
                 bounded_session_op(async { Ok(wake.await.1) }, PUMP_TIMEOUT)
                     .await
                     .unwrap()
             })
         } else {
-            actor_tx.send(settled).unwrap();
+            events.pass_for_test(settled);
             event_loop.next_wake(Duration::ZERO).unwrap()
         };
         assert!(matches!(&wake, Wake::Line(0, _)));
@@ -938,6 +940,7 @@ fn message_an_agent_did_not_get_stays_in_its_chat(woken: bool) {
         manager
             .detach_incarnation(&child.incarnation().unwrap())
             .unwrap();
+        event_loop.settle_calls();
         event_loop.hear_unshown();
         event_loop.handle_input(Event::Paste(CHILD_TEXT.into()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -1012,6 +1015,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let app = &mut event_loop.sessions[0].app;
             app.input_box.set_input(REWIND_DRAFT.into());
             app.persist_input();
+            event_loop.settle_calls();
             event_loop.sync_orchestration();
             select_child_chat(event_loop, child.id(), CHILD_NAME);
             let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -1064,6 +1068,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             }
             app.input_box.set_input(EDITED_PROMPT.into());
             app.persist_input();
+            catch_up(rt);
             smol::block_on(rt.checkpoint.drain()).unwrap();
             let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
             assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
@@ -1094,6 +1099,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
                 .unwrap();
             rt.app.input_box.set_input(REWIND_DRAFT.into());
             rt.app.persist_input();
+            catch_up(rt);
             rt.app.hear_saved();
             rt.app.sync_focused_queue();
             rt.app.queue.set_focus();
@@ -1614,8 +1620,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let host = event_loop.ctx.host().clone();
             host.await_provider_for_test(session, waiter);
             // Only that is rendered, as the session's own events are read below.
-            let warned = poll_until(PUMP_TIMEOUT, || host.try_notice_for_test());
-            let warned = smol::block_on(warned).unwrap();
+            let warned = next_worker_notice(event_loop);
             event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(warned));
             assert_eq!(
                 event_loop.sessions[0].app.notices().last(),
@@ -1659,6 +1664,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
 
             let mut switched = None;
             let mut completed = None;
+            catch_up(&event_loop.sessions[0]);
             let app = &mut event_loop.sessions[0].app;
             loop {
                 app.hear_lines();

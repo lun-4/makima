@@ -428,7 +428,6 @@ impl TypedClient {
             displayed,
             reply,
         ));
-        self.settle(&answer);
         // A notification has no response that could fail, so wait for one
         // that comes after the outcome.
         let fence = move || {
@@ -493,13 +492,7 @@ impl TypedClient {
     ) -> Result<T, Unanswered<T>> {
         let (reply, answer) = flume::bounded(1);
         self.call(call(reply));
-        self.settle(&answer);
         let gone = || Err(WORKER_GONE.into());
         wait(answer, PATIENCE, move |answer| read(answer?), gone)
-    }
-
-    fn settle<T>(&self, answer: &flume::Receiver<T>) {
-        let is_settled = || !answer.is_empty() || answer.is_disconnected();
-        self.settle_link(&is_settled);
     }
 }

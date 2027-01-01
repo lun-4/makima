@@ -170,6 +170,12 @@ impl App {
         outbox.is_some_and(|outbox| outbox.session.has_commands())
     }
 
+    /// Whether a stop of {agent} waits for its answer.
+    pub(crate) fn is_stopping(&self, agent: AgentId) -> bool {
+        let outbox = self.queue.outbox.as_ref();
+        outbox.is_some_and(|outbox| outbox.session.is_stopping(&agent.to_string()))
+    }
+
     /// The agent of a chat.
     pub(crate) fn agent_in(&self, chat: Option<AgentId>) -> AgentId {
         chat.or(self.chats[0].agent_id).expect("the root is known")

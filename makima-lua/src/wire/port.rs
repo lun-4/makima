@@ -1,15 +1,10 @@
 //! What a frontend calls on its plugin host. Every call crosses the worker
 //! protocol in the order it was made.
 
-#[cfg(debug_assertions)]
-mod direct;
-
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use futures::future::BoxFuture;
 use makima_agent::AgentId;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
@@ -69,7 +64,7 @@ static NEXT_SPLASH: AtomicU64 = AtomicU64::new(1);
 /// one that answers a value waits for [`PATIENCE`] at most.
 #[derive(Clone)]
 pub struct LuaPort {
-    route: Arc<dyn Route>,
+    route: Arc<WireRoute>,
     pub(super) open_saves: OpenSaves,
     /// The live host, for fixtures that stand in for it.
     #[cfg(debug_assertions)]
@@ -77,30 +72,20 @@ pub struct LuaPort {
     /// Where fixtures put the sessions they made themselves.
     #[cfg(debug_assertions)]
     sessions: SessionHost,
+    /// What the worker of a fixture lives on.
+    #[cfg(debug_assertions)]
+    _keeps: Option<Arc<dyn Send + Sync>>,
 }
 
-/// The way to the host. Tests have one without a worker, see [`direct`].
-trait Route: Send + Sync {
-    /// False when nobody is left to take {message}.
-    fn send(&self, message: PortMessage) -> bool;
-    fn is_closed(&self) -> bool;
-    fn modes(&self) -> Arc<ModeList>;
-    fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>>;
-    fn show_splash(&self, show: SplashShow) -> Option<SplashFeed>;
-
-    /// How long a caller waits, which draws.
-    fn patience(&self) -> Duration {
-        PATIENCE
-    }
-}
-
+/// The way to the host.
 struct WireRoute {
     queue: Arc<CallQueue>,
     /// What the worker sent.
     modes: Arc<Published<ModeList>>,
 }
 
-impl Route for WireRoute {
+impl WireRoute {
+    /// False when nobody is left to take {message}.
     fn send(&self, message: PortMessage) -> bool {
         self.queue.send(message)
     }
@@ -113,10 +98,9 @@ impl Route for WireRoute {
         self.modes.load_full()
     }
 
-    fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>> {
+    async fn subscribe(&self, session_id: String) -> Result<SessionClient, String> {
         let subscription = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
-        let queue = Arc::clone(&self.queue);
-        Box::pin(SessionClient::over_wire(queue, session_id, subscription))
+        SessionClient::over_wire(Arc::clone(&self.queue), session_id, subscription).await
     }
 
     fn show_splash(&self, show: SplashShow) -> Option<SplashFeed> {
@@ -172,6 +156,8 @@ impl CallInbox {
             shared: EventHandle::disconnected_for_test(),
             #[cfg(debug_assertions)]
             sessions: SessionHost::default(),
+            #[cfg(debug_assertions)]
+            _keeps: None,
         }
     }
 
@@ -229,6 +215,15 @@ impl LuaPort {
         Self {
             shared,
             sessions,
+            ..self
+        }
+    }
+
+    /// The same port, which keeps {worker} for as long as a clone of it lives.
+    #[cfg(debug_assertions)]
+    pub(crate) fn keeping(self, worker: impl Send + 'static) -> Self {
+        Self {
+            _keeps: Some(Arc::new(Mutex::new(worker))),
             ..self
         }
     }
@@ -416,7 +411,7 @@ impl LuaPort {
         match answer {
             Some(answer) => {
                 let gone = move || Ok(nothing.clone());
-                wait(answer, self.route.patience(), Ok, gone)
+                wait(answer, PATIENCE, Ok, gone)
             }
             None => Ok(nothing),
         }
@@ -443,7 +438,7 @@ impl LuaPort {
         }
         wait(
             answer,
-            self.route.patience(),
+            PATIENCE,
             |expanded| expanded,
             move || Ok(text.clone()),
         )

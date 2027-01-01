@@ -164,6 +164,12 @@ impl HostEnd {
 }
 
 impl HostEnd {
+    /// A host without surfaces, whose plugins are {events}.
+    #[cfg(debug_assertions)]
+    pub(crate) fn of_plugins(actions: flume::Receiver<UiAction>, events: EventHandle) -> Self {
+        Self::new(actions, &Surfaces::empty(), events)
+    }
+
     /// Has the worker open its sessions through {sessions}.
     pub fn with_sessions(mut self, sessions: SessionHost) -> Self {
         self.pushed.extend(pushed_by_host(&sessions));

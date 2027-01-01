@@ -863,6 +863,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             if close_before_open {
                 let target = live_agent(event_loop, 0).unwrap();
                 target.close_subtree().unwrap();
+                event_loop.settle_calls();
                 event_loop.sync_orchestration();
             }
             event_loop.sessions[0].app.active_chat = 0;
@@ -878,6 +879,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             if close_before_open {
                 let target = live_agent(event_loop, 0).unwrap();
                 target.manager().actor(target.id()).unwrap().close();
+                event_loop.settle_calls();
                 event_loop.sync_orchestration();
                 assert!(event_loop.sessions[0].app.selected_activation().is_none());
             }
@@ -959,6 +961,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 }))),
         )
         .unwrap();
+        event_loop.settle_calls();
         select_child_chat(event_loop, child, CHILD_CHAT);
         let root_model = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(root_model, model_id(CHILD_MODEL));

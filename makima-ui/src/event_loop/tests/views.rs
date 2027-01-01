@@ -2,7 +2,7 @@ use super::*;
 use crate::components::keybindings::key;
 use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
-use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_event_handle};
+use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_port_on};
 use makima_lua::{AGENT_VIEW_CHANGED, BarSpanKind, SESSION_VIEW_CHANGED};
 use makima_storage::trusted_folders::CanonicalFolder;
 use serde_json::Value;
@@ -155,6 +155,7 @@ pub(super) fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
         |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
     ))
     .unwrap();
+    event_loop.settle_calls();
     event_loop.sync_orchestration();
     select_child_chat(event_loop, child.id(), CHILD_NAME);
     child.id()
@@ -163,8 +164,7 @@ pub(super) fn spawn_child_chat(event_loop: &mut EventLoop<'_>) -> AgentId {
 /// Moves the loop onto a probed handle, so the view events it fires can be
 /// read back.
 fn probe_events(event_loop: &mut EventLoop<'_>) -> RequestProbe {
-    let (events, probe) = probed_event_handle();
-    let handle = port_on(&event_loop.ctx, events);
+    let (handle, probe) = probed_port_on(event_loop.ctx.host().clone());
     event_loop.ctx.lua_event_handle = handle.clone();
     open_on(event_loop, 0, &handle);
     probe
@@ -189,6 +189,7 @@ fn view_events(probe: &RequestProbe) -> Vec<(String, Value)> {
 /// Publishes as if every runtime had just updated, and answers the view
 /// events that fired.
 fn publish(event_loop: &mut EventLoop<'_>, probe: &RequestProbe) -> Vec<(String, Value)> {
+    event_loop.settle_calls();
     event_loop.hear_unshown();
     event_loop.mark_views_dirty();
     event_loop.publish_views();
@@ -229,6 +230,7 @@ fn late_plugin_seeds_from_view_lists() {
         |event_loop, host| {
             spawn_child_chat(event_loop);
             event_loop.publish_views();
+            event_loop.settle_calls();
             host.drain_tasks_for_test();
             host.load_source(LATE_PLUGIN, VIEW_MIRROR).unwrap();
 
@@ -249,6 +251,7 @@ fn view_event_handler_reads_matching_snapshot() {
         |event_loop, host| {
             event_loop.mark_views_dirty();
             event_loop.publish_views();
+            event_loop.settle_calls();
             host.drain_tasks_for_test();
             let first = bar_texts(host, VIEW_CHECKER);
             assert_eq!(first.len(), 2, "{first:?}");
@@ -260,9 +263,11 @@ fn view_event_handler_reads_matching_snapshot() {
             let runtime = &mut event_loop.sessions[0];
             runtime.app.chats[0].cost = Some(CHAT_COST);
             runtime.handles.session.permissions.set_yolo(YOLO_ON);
+            event_loop.settle_calls();
             event_loop.hear_unshown();
             event_loop.mark_views_dirty();
             event_loop.publish_views();
+            event_loop.settle_calls();
             host.drain_tasks_for_test();
             let changed = bar_texts(host, VIEW_CHECKER);
             assert_eq!(

@@ -28,6 +28,7 @@ const NARROWEST: u16 = 10;
 const GIT_DIR: &str = ".git";
 const HEAD_FILE: &str = "HEAD";
 const BRANCH: &str = "golden";
+const BRANCH_ITEM: &str = "branch";
 /// Wider than the `min_width` of its bar item.
 const LONG_BRANCH: &str = "philpax.452-task-breadcrumb";
 const PROMPT_LINE: &str = "bill this turn\n";
@@ -256,10 +257,29 @@ fn full_order(event_loop: &mut EventLoop<'_>) {
 
 /// Publishes the views and waits for the plugins to answer them.
 pub(super) fn publish(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+    event_loop.settle_calls();
     event_loop.hear_unshown();
     event_loop.mark_views_dirty();
     event_loop.publish_views();
+    event_loop.settle_calls();
     host.drain_tasks_for_test();
+}
+
+/// Waits for the branch that the worker reads off the loop, once it follows the session's folder.
+fn wait_for_branch(event_loop: &mut EventLoop<'_>, host: &PluginHost) {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    loop {
+        host.drain_tasks_for_test();
+        let (top, _) = shown_items(&mut event_loop.sessions[0].app, WIDE, HEIGHT);
+        if names(&top).contains(&BRANCH_ITEM) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker never read the branch"
+        );
+        std::thread::yield_now();
+    }
 }
 
 pub(super) fn load_builtins(harness: &mut RuntimeHarness, names: &[&str]) {
@@ -289,6 +309,7 @@ fn with_full_order(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost)) {
         |event_loop, host| {
             full_order(event_loop);
             publish(event_loop, host);
+            wait_for_branch(event_loop, host);
             test(event_loop, host);
         },
     );
@@ -538,6 +559,7 @@ fn bars_new_layout_order_wide() {
                 unreachable!("only bar items are picked");
             };
             click(app, rect);
+            settle(&app.lua_event_handle);
             host.drain_tasks_for_test();
             let action = loop {
                 if let UiAction::Builtin { action, anchor, .. } = actions
@@ -663,6 +685,7 @@ fn tabs_that_come_to_the_front_ask_for_the_quota_once() {
                 event_loop.set_focused(tab);
                 publish(event_loop, host);
                 event_loop.emit_focus_change();
+                event_loop.settle_calls();
                 host.drain_tasks_for_test();
             }
             assert_eq!(asked.load(Ordering::Relaxed), 1);
@@ -699,6 +722,7 @@ fn click_segment(event_loop: &mut EventLoop<'_>, host: &PluginHost, name: &str) 
         .find(|(.., text)| text == name)
         .unwrap_or_else(|| panic!("no segment {name}: {}", row(&buffer, 0)));
     click(app, rect);
+    event_loop.settle_calls();
     host.drain_tasks_for_test();
     let action = host
         .ui_action_rx()
@@ -788,6 +812,7 @@ fn nested_path_gives_way_in_order() {
             let chat = app.agent_chat_index[&child];
             app.chats[chat].name = "n".repeat(NAME_WIDTH);
             publish(event_loop, host);
+            wait_for_branch(event_loop, host);
             let app = &mut event_loop.sessions[0].app;
             let (top, _) = shown_items(app, WIDE, HEIGHT);
             assert_eq!(
