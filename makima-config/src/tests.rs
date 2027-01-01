@@ -93,9 +93,11 @@ fn shell_deserialize(value: &str, expected: Shell) {
     assert_eq!(raw.into_config().unwrap().agent.shell, expected);
 }
 
-#[test]
-fn shell_rejects_a_bare_program_name() {
-    let error = toml::from_str::<RawConfig>("[agent]\nshell = \"pwsh\"\n").unwrap_err();
+#[test_case("pwsh" ; "pwsh")]
+#[test_case("bash.exe" ; "wsl_launcher")]
+fn shell_rejects_a_bare_program_name(value: &str) {
+    let error =
+        toml::from_str::<RawConfig>(&format!("[agent]\nshell = '{value}'\n")).unwrap_err();
     assert!(error.to_string().contains(SHELL_ERR), "{error}");
 }
 

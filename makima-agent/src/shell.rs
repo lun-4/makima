@@ -62,8 +62,7 @@ pub fn command(shell: impl Into<ResolvedShell>, script: &str) -> Command {
     command
 }
 
-/// What a shell reads, which decides its arguments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Syntax {
     Bash,
     #[cfg(windows)]
