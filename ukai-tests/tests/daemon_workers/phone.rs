@@ -27,6 +27,7 @@ const RANDOM: &str = "/dev/urandom";
 const VOID: &str = "into the void";
 const NOT_CONNECTED: &str = "not connected";
 const FEEDBACK: &str = "the right one, as always";
+const PICKED: &str = "Pick: right";
 
 fn behind(relay: &TestRelay) -> Machine {
     with_relay(Home::new(), relay)
@@ -554,7 +555,9 @@ fn a_phone_works_with_a_thread() {
     assert_eq!(app.open.count("the first half, "), 1);
     assert_eq!(app.open.live, Live::default());
 
-    turn.call("question", &a_question());
+    let mut question = a_question();
+    question["questions"][0]["multiSelect"] = json!(true);
+    turn.call("question", &question);
     let Asked::Question {
         id: ask, questions, ..
     } = app.wait_ask()
@@ -562,6 +565,7 @@ fn a_phone_works_with_a_thread() {
         panic!("{:?}", app.open.asks);
     };
     assert_eq!(questions[0].text, QUESTION_TEXT);
+    assert!(questions[0].takes_many);
     let options = questions[0].options.iter();
     let labels: Vec<&str> = options.map(|it| it.label.as_str()).collect();
     assert_eq!(labels, ["left", "right"]);
@@ -573,7 +577,7 @@ fn a_phone_works_with_a_thread() {
         feedback,
     });
     let turn = laptop.home.provider.next_turn();
-    assert!(turn.request.contains("right") && turn.request.contains(FEEDBACK));
+    assert!(turn.request.contains(PICKED) && turn.request.contains(FEEDBACK));
     app.wait_no_ask();
 
     // Somebody else is faster.

@@ -630,6 +630,7 @@ fn a_long_command_is_read_on_the_way_to_allow() {
 #[test]
 fn an_own_answer_is_one_answer_and_whole() {
     const OWN: &str = "document.querySelectorAll('.ask fieldset input')";
+    const FEEDBACK: &str = "both were wrong";
     let mut desk = Machine::new();
     start_threads(&mut desk, &[PROMPT]);
     let browser = Browser::start();
@@ -661,9 +662,12 @@ fn an_own_answer_is_one_answer_and_whole() {
     page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))");
     page.eval("document.querySelectorAll('.ask .option')[0].click()");
     page.wait_until(&format!("{OWN}[0]?.value === ''"));
+    page.eval("document.querySelector('.ask textarea').focus()");
+    page.write(FEEDBACK);
     page.click("Answer");
     let request = desk.home.provider.next_turn().request;
     assert!(request.contains("half") && !request.contains("neither"));
+    assert!(request.contains(FEEDBACK), "{request}");
     assert_quiet(&page);
     drop(browser);
     desk.stop();
