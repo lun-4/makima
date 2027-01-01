@@ -2,6 +2,7 @@ use super::tool_search::{
     MAX_SEARCH_LOADS, SEARCH_HEADER_MODEL, SEARCH_NO_MATCH, SEARCH_OVERFLOW_PREFIX,
 };
 use super::*;
+#[cfg(unix)]
 use crate::test_util::HANG_GUARD;
 use async_lock::{Barrier, Mutex as AsyncMutex};
 use config::{RawServerConfig, RawStdioFields, RawTransport};
