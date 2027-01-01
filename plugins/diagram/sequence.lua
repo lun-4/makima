@@ -2,10 +2,12 @@
 -- arrow below the other.
 
 local canvas = require("diagram_canvas")
-local plain = require("flowchart_parser").plain
+local flowchart_parser = require("flowchart_parser")
 local text_lines = require("makima.lines")
 
 local M = {}
+
+local plain, unreadable = flowchart_parser.plain, flowchart_parser.unreadable
 
 local MIN_GAP = 4
 local MAX_STEPS = 300
@@ -16,8 +18,18 @@ local TEXT_STYLE = "italic"
 local FRAME_STYLE = "dim"
 -- How far an arrow from a participant to itself goes out.
 local SELF_WIDTH = 4
+local FRAME_TEXT_AT = 3
 
-local IGNORED = { autonumber = true, activate = true, deactivate = true, title = true, links = true, link = true }
+local IGNORED = {
+  autonumber = true,
+  activate = true,
+  deactivate = true,
+  title = true,
+  links = true,
+  link = true,
+  accTitle = true,
+  accDescr = true,
+}
 local FRAMES = {
   loop = true,
   alt = true,
@@ -109,16 +121,17 @@ local function parse(lines)
       found.label = plain(label or found.label)
     elseif (keyword == "Note" or keyword == "note") and rest:match("^%s") then
       local side, ids, text = read_note(rest)
-      if ids then
-        local first, last = ids:match("^(.-),(.*)$")
-        local from = actor(first or ids)
-        steps[#steps + 1] = {
-          note = plain(text),
-          side = side,
-          from = from,
-          to = last and actor(last) or from,
-        }
+      if not ids then
+        return nil, unreadable(line)
       end
+      local first, last = ids:match("^(.-),(.*)$")
+      local from = actor(first or ids)
+      steps[#steps + 1] = {
+        note = plain(text),
+        side = side,
+        from = from,
+        to = last and actor(last) or from,
+      }
     elseif FRAMES[keyword] and (rest == "" or rest:match("^%s")) then
       steps[#steps + 1] = { frame = keyword == "rect" and "" or keyword .. rest }
     elseif line == "end" then
@@ -127,6 +140,8 @@ local function parse(lines)
       local from, target = line:sub(1, at - 1), line:sub(at + #arrow[1])
       local to, text = target:match("^(.-):(.*)$")
       steps[#steps + 1] = { arrow = arrow, from = actor(from), to = actor(to or target), text = plain(text or "") }
+    elseif not IGNORED[keyword] then
+      return nil, unreadable(line)
     end
     if #steps > MAX_STEPS or #actors > MAX_ACTORS then
       return nil, TOO_LARGE
@@ -255,15 +270,22 @@ function M.draw(_, lines)
   for _, step in ipairs(steps) do
     step.y = y
     if step.arrow then
-      step.rows = size_of(step.text)
+      local width
+      step.rows, width = size_of(step.text)
       local text_rows = step.text == "" and 0 or #step.rows
-      y = y + (step.from == step.to and math.max(text_rows, 1) + 2 or text_rows + 1)
+      if step.from == step.to then
+        y = y + math.max(text_rows, 1) + 2
+        right = math.max(right, step.from.x + SELF_WIDTH + 1 + width)
+      else
+        y = y + text_rows + 1
+      end
     elseif step.note then
       step.rows = size_of(step.note)
       y = y + #step.rows + 2
       right = math.max(right, step.x + step.width - 1)
     else
       y = y + 1
+      right = math.max(right, FRAME_TEXT_AT + makima.ui.display_width(step.frame) + 1)
     end
   end
   for _, actor in ipairs(actors) do
@@ -286,7 +308,7 @@ function M.draw(_, lines)
         out:text(x, at, "╌", FRAME_STYLE)
       end
       if step.frame ~= "" then
-        out:text(3, at, " " .. step.frame .. " ", FRAME_STYLE)
+        out:text(FRAME_TEXT_AT, at, " " .. step.frame .. " ", FRAME_STYLE)
       end
     elseif step.from == step.to then
       local x = step.from.x

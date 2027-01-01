@@ -266,6 +266,7 @@ end)
 -- backtracks or a table for each cell of a huge canvas would.
 local QUICK_SECS = 1
 local TOO_LARGE = "too large"
+local UNREADABLE = "cannot be drawn"
 
 local function quickly(name, fn)
   case(name, function()
@@ -282,6 +283,12 @@ local function too_large(source)
   has(err, TOO_LARGE)
 end
 
+local function unreadable(source)
+  local drawn, err = picture(source)
+  eq(drawn, nil)
+  has(err, UNREADABLE)
+end
+
 quickly("spaces_around_a_participant_without_alias_are_read_at_once", function()
   local spaces = string.rep(" ", 20000)
   local drawn = picture("sequenceDiagram\nparticipant" .. spaces .. "Alice" .. spaces .. "\nAlice->>Bob: hi")
@@ -293,15 +300,12 @@ end)
 
 quickly("spaces_in_a_note_without_text_are_read_at_once", function()
   local spaces = string.rep(" ", 20000)
-  local drawn =
-    picture("sequenceDiagram\nA->>B: x\nNote over" .. spaces .. "A" .. spaces .. "B\nNote right of A:  here")
-  has(drawn, "│ here │")
-  eq(drawn:find("over", 1, true), nil)
+  unreadable("sequenceDiagram\nA->>B: x\nNote over" .. spaces .. "A" .. spaces .. "B\nNote right of A:  here")
 end)
 
 quickly("spaces_after_the_text_of_an_arrow_are_read_at_once", function()
   local spaces = string.rep(" ", 20000)
-  has(picture("flowchart TD\nA -- " .. spaces .. "B\nA --> C"), " C ")
+  unreadable("flowchart TD\nA -- " .. spaces .. "B\nA --> C")
 end)
 
 quickly("one_grouped_statement_with_too_many_edges_is_not_drawn", function()
@@ -333,6 +337,12 @@ quickly("a_diagram_of_only_declarations_is_bounded_too", function()
   has(picture("sequenceDiagram\nparticipant A\nactor B"), "│ B │")
 end)
 
+quickly("a_wide_self_message_or_frame_is_not_drawn", function()
+  local text = string.rep("x", 1500)
+  too_large("sequenceDiagram\nA->>A: " .. text)
+  too_large("sequenceDiagram\nloop " .. text .. "\nA->>B: x\nend")
+end)
+
 quickly("a_huge_source_is_not_read", function()
   too_large("flowchart TD\n" .. string.rep("A --> B\n", 20000))
 end)
@@ -357,6 +367,32 @@ case("a_semicolon_in_a_text_ends_no_statement", function()
   has(drawn, "a; b")
   eq(select(2, drawn:gsub("┌", "")) + select(2, drawn:gsub("╭", "")), 4, drawn)
   eq(select(2, drawn:gsub("▼", "")), 3, drawn)
+end)
+
+case("an_ampersand_before_a_semicolon_joins_nodes", function()
+  local drawn = picture("flowchart TD\nA-->B&C; C-->D")
+  has(drawn, " D ")
+  eq(select(2, drawn:gsub("▼", "")), 3, drawn)
+  drawn = picture('flowchart TD\nA["a &amp; b"] -->|x &lt; y| B')
+  has(drawn, "a & b")
+  has(drawn, "x < y")
+end)
+
+case("a_statement_that_cannot_be_read_is_not_drawn", function()
+  for _, statement in ipairs({ "A@{ shape: rect } --> B", "A --> B C", "A -->", "A --> B; C[open" }) do
+    unreadable("flowchart TD\n" .. statement)
+  end
+  unreadable("sequenceDiagram\nA->>B: x\nbox Aqua Group")
+end)
+
+case("directives_between_semicolons_are_left_out", function()
+  eq(
+    picture(
+      "flowchart TD\nA --> B; style B fill:#f00; classDef hot fill:#f00,color:#fff; class A hot; "
+        .. "linkStyle 0 stroke:#f00; click A callback"
+    ),
+    picture("flowchart TD\nA --> B")
+  )
 end)
 
 local PAN_WIDTH = 40

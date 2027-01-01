@@ -22,12 +22,24 @@ local SHAPES = {
   { "{", "}", "question" },
   { ">", "]", "box" },
 }
--- Statements about looks, or about how nodes belong together.
-local IGNORED = { classDef = true, class = true, style = true, linkStyle = true, click = true, direction = true }
+-- Statements about looks, about how nodes belong together, or for screen readers.
+local IGNORED = {
+  classDef = true,
+  class = true,
+  style = true,
+  linkStyle = true,
+  click = true,
+  direction = true,
+  accTitle = true,
+  accDescr = true,
+}
 local ENTITIES = { quot = '"', amp = "&", lt = "<", gt = ">", nbsp = " " }
 local MAX_NODES = 100
 local MAX_EDGES = 150
 local TOO_LARGE = "it is too large to draw"
+local UNREADABLE = "it has a statement that cannot be drawn: "
+-- How much of such a statement the error shows.
+local MAX_QUOTED = 60
 -- Where a `;` is part of a text and ends no statement.
 local OPENINGS = { [string.byte("[")] = 1, [string.byte("(")] = 1, [string.byte("{")] = 1 }
 local CLOSINGS = { [string.byte("]")] = 1, [string.byte(")")] = 1, [string.byte("}")] = 1 }
@@ -42,6 +54,12 @@ local function plain(label)
   return trim(label)
 end
 M.plain = plain
+
+-- Why a chart with {statement} is not drawn: without it, it would be incomplete.
+function M.unreadable(statement)
+  local cut = makima.ui.truncate_text(statement, MAX_QUOTED)
+  return UNREADABLE .. cut.head .. (cut.tail == "" and "" or "…")
+end
 
 -- An id at {at}. It may have a dash or a dot in it, but one that is followed by
 -- another begins an arrow.
@@ -170,21 +188,24 @@ function Reader:group(text, at)
   end
 end
 
+-- Whether all of {text} was read.
 function Reader:statement(text)
   local from, at = self:group(text, 1)
   while from do
     local link, stop = read_link(text, at)
     if not link then
-      return
+      break
     end
     local to
     to, at = self:group(text, stop)
-    if self.full or #self.edges + #from * #(to or {}) > MAX_EDGES then
+    if not to then
+      return false
+    elseif #self.edges + #from * #to > MAX_EDGES then
       self.full = true
-      return
+      return false
     end
     for _, source in ipairs(from) do
-      for _, target in ipairs(to or {}) do
+      for _, target in ipairs(to) do
         local edge = table.clone(link)
         edge.from, edge.to = source, target
         self.edges[#self.edges + 1] = edge
@@ -192,6 +213,7 @@ function Reader:statement(text)
     end
     from = to
   end
+  return not text:find("%S", at)
 end
 
 -- The statements of {line}, which a `;` ends outside of texts and shapes.
@@ -222,24 +244,28 @@ end
 -- { nodes, edges }, or nil and an error.
 function M.parse(lines)
   local reader = setmetatable({ nodes = {}, edges = {}, by_id = {}, titles = {} }, Reader)
-  -- An arrow can lead to a subgraph, by its id. That gets a box with its title.
+  local found = {}
   for _, line in ipairs(lines) do
-    local id, rest = line:match("^subgraph%s+([%w_%-]+)%s*(.*)$")
+    for _, statement in ipairs(statements(line)) do
+      found[#found + 1] = trim(statement)
+    end
+  end
+  -- An arrow can lead to a subgraph, by its id. That gets a box with its title.
+  for _, statement in ipairs(found) do
+    local id, rest = statement:match("^subgraph%s+([%w_%-]+)%s*(.*)$")
     local _, title = read_shape(rest or "", 1)
     if title then
       reader.titles[id] = title
     end
   end
-  for _, line in ipairs(lines) do
-    local keyword = line:match("^%a+")
-    if not IGNORED[keyword] and keyword ~= "subgraph" and line ~= "end" then
-      -- An entity like `&amp;` ends in a semicolon too.
-      line = line:gsub("([&#]%w+);", "%1\0")
-      for _, statement in ipairs(statements(line)) do
-        reader:statement((statement:gsub("%z", ";")))
-        if reader.full then
-          return nil, TOO_LARGE
-        end
+  for _, statement in ipairs(found) do
+    local keyword = statement:match("^[%w_]+")
+    if not IGNORED[keyword] and keyword ~= "subgraph" and statement ~= "end" then
+      local read = reader:statement(statement)
+      if reader.full then
+        return nil, TOO_LARGE
+      elseif not read then
+        return nil, M.unreadable(statement)
       end
     end
   end
