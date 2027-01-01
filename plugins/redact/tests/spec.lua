@@ -101,10 +101,14 @@ case("a_secret_cannot_change_a_command", function()
 end)
 
 local DOLLAR_PASSWORD = "v9Kp$7NzQ2mR"
+-- Long and random enough for a field of JSON or a query.
+local DOLLAR_TOKEN = DOLLAR_PASSWORD .. "8aBd"
 
 for _, c in ipairs({
   { "single_quoted", "DB_PASSWORD='" .. DOLLAR_PASSWORD .. "'" },
   { "url", "postgres://app:" .. DOLLAR_PASSWORD .. "@db/main" },
+  { "json", '{"password":"' .. DOLLAR_TOKEN .. '"}' },
+  { "url_query", "https://host.example/path?token=" .. DOLLAR_TOKEN .. "&page=2" },
 }) do
   case("a_value_with_a_dollar_is_a_secret_too_" .. c[1], function()
     local shown, secrets = hidden(c[2])

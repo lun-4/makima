@@ -37,7 +37,7 @@ Once makima knows a secret, it hides every copy of it in the output of every too
 The model can still work with what it cannot see. It copies the placeholder, and the real value takes its place:
 
 - **In files**, with `write`, `edit` and the other edit tools. So it can edit a `.env` without breaking it.
-- **In `bash`**, right before the command starts. The permission prompt, the chat, the session file and the [`/automode`](/docs/permissions/) classifier have only the placeholder.
+- **In `bash`**, after you allowed the command and right before it starts. The permission prompt, the chat and the [`/automode`](/docs/permissions/) classifier have only the placeholder.
 
 Every other tool gets the placeholder as it is. A search or an MCP server would send the secret to somebody else.
 
@@ -51,7 +51,7 @@ shell:    curl -H "Authorization: Bearer sk-ant-REDACTED" ...
 
 A command that would get a value with characters like `$`, `&` or a quote does not run, because the value could change what the command does. The model reads why, and can let the command take the secret from its file or its variable. Private key blocks are never put back.
 
-The secrets are only in memory. After a restart or `/reload`, an old placeholder is unknown, and a call that uses one fails and tells the model to read the secret again.
+The table that maps placeholders back to secrets is only in memory. After a restart or `/reload`, an old placeholder is unknown, and a call that uses one fails and tells the model to read the secret again.
 
 ## Limits
 
@@ -60,5 +60,6 @@ This protects against secrets that end up in a request by accident. It is no wal
 - A command can print a secret in another form, for example as base64 or in reverse.
 - A command that you allow has the real value, and can send it anywhere. Read commands with a placeholder before you allow them.
 - What you type or paste yourself, the output of your own `!` commands, instruction files such as `AGENTS.md`, and images are not redacted.
+- Saved sessions can still hold secrets in plain text: what you typed or pasted, and whatever the plugin did not recognize as a secret.
 - While a tool runs, the chat shows its output as it is. It is replaced when the call ends.
 - makima learns the tools of an MCP server when they are first called. If that very first answer is faster than the plugin, it gets through.

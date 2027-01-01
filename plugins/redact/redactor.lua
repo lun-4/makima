@@ -69,9 +69,12 @@ local VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\]+"
 -- begins.
 local QUERY_VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\&#]+"
 local QUERY_START = "[?&]"
--- Outside single quotes, a value that expands something is a reference to a
--- secret and not the secret itself: `$TOKEN`, `${TOKEN}`, `$(pass show x)`.
+-- In an assignment of a shell, and outside single quotes, a value that expands
+-- something is a reference to a secret and not the secret itself: `$TOKEN`,
+-- `${TOKEN}`, `$(pass show x)`. JSON, YAML, code and the query of a URL expand
+-- nothing, so there a dollar is part of the secret.
 local EXPANSION = "%$[%w_{(]"
+local SHELL_SEPARATOR = "="
 local LITERAL_QUOTE = "'"
 
 local KEY_BLOCK_BEGIN = "%-%-%-%-%-BEGIN [%u%d ]-PRIVATE KEY%-%-%-%-%-"
@@ -184,10 +187,13 @@ function Redactor:learn_assignments(text)
     -- assignment: `https://host?token=...`.
     at = stop + 1
     if M.is_secret_name(name) then
-      local in_query = separator == "=" and quote == "" and text:sub(start - 1, start - 1):match(QUERY_START)
+      local in_query = separator == SHELL_SEPARATOR
+        and quote == ""
+        and text:sub(start - 1, start - 1):match(QUERY_START)
       local value = text:match(in_query and QUERY_VALUE_CHARS or VALUE_CHARS, at)
-      local in_code = separator ~= "=" or name:find("%l") ~= nil
-      local expands = value and quote ~= LITERAL_QUOTE and text:sub(at, at + #value):find(EXPANSION)
+      local in_code = separator ~= SHELL_SEPARATOR or name:find("%l") ~= nil
+      local in_shell = separator == SHELL_SEPARATOR and not in_query and quote ~= LITERAL_QUOTE
+      local expands = value and in_shell and text:sub(at, at + #value):find(EXPANSION)
       if value and not expands and is_random(value, in_code) then
         self:learn(name, value)
       end
