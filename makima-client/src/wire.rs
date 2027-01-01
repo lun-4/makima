@@ -53,6 +53,17 @@ impl<'json, T: FromJson<'json>> FromJson<'json> for Maybe<T> {
     }
 }
 
+/// A field that only the conversations show. Another shape costs only them.
+pub(crate) type Shown<T> = Option<Maybe<T>>;
+
+/// What a [`Shown`] field is, or nothing if it has another shape.
+pub(crate) fn shown<T>(field: Shown<T>) -> Option<Option<T>> {
+    match field {
+        None => Some(None),
+        Some(Maybe(it)) => it.map(Some),
+    }
+}
+
 record! {
     /// Of `makima_protocol::subscribe::JournalEvent`.
     #[derive(Debug, Eq, PartialEq)]
@@ -129,15 +140,14 @@ tagged! {
     pub(crate) enum CallOp by "op" {
         "opened" => Opened {
             parent: Option<String>,
-            // Only the conversations need it.
-            tool: Option<String>,
-            summary: String = default,
+            tool: Shown<String>,
+            summary: Shown<String>,
             children: Maybe<String> = default,
         },
         "ended" => Ended {
-            is_error: bool = default,
-            annotation: Option<String>,
-            usage: Option<String>,
+            is_error: Shown<bool>,
+            annotation: Shown<String>,
+            usage: Shown<String>,
             output: Maybe<OutputLines> = default,
         },
     }

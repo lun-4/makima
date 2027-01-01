@@ -24,7 +24,7 @@ use crate::{
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
         JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
-        Record, Thinking, TurnAsk, TurnOutcome, cost_of,
+        Record, Thinking, TurnAsk, TurnOutcome, cost_of, shown,
     },
 };
 
@@ -1395,16 +1395,20 @@ impl Journal {
                 change.calls.push(call);
             }
             Record::Call { id, op } => match op.it {
-                Maybe(None) | Maybe(Some(CallOp::Opened { tool: None, .. })) => unreadable(out),
+                Maybe(None) => unreadable(out),
                 Maybe(Some(CallOp::Opened {
                     parent,
-                    tool: Some(tool),
+                    tool,
                     summary,
                     children,
                 })) => {
+                    let (Some(Some(tool)), Some(summary)) = (shown(tool), shown(summary)) else {
+                        return unreadable(out);
+                    };
                     if children.0.as_deref() == Some(MADE_IS_RESULT) {
                         self.showing_made.insert(id.clone());
                     }
+                    let summary = summary.unwrap_or_default();
                     self.open_call(id, parent, (tool, summary), change);
                 }
                 Maybe(Some(CallOp::Ended {
@@ -1413,6 +1417,11 @@ impl Journal {
                     usage,
                     output,
                 })) => {
+                    let (Some(is_error), Some(annotation), Some(usage)) =
+                        (shown(is_error), shown(annotation), shown(usage))
+                    else {
+                        return unreadable(out);
+                    };
                     let end = End {
                         annotation,
                         usage,
@@ -1420,7 +1429,7 @@ impl Journal {
                     };
                     self.ends.insert(id.clone(), end);
                     if let Some(made) = self.made.get_mut(&id) {
-                        made.has_failed = Some(is_error);
+                        made.has_failed = Some(is_error.unwrap_or_default());
                         change.calls.push(made.by.clone());
                     }
                     self.ended.insert(id.clone());
@@ -2229,6 +2238,21 @@ mod tests {
         let of_a_call = message("1", "user", json!([outcome, picture]));
         let of_the_user = message("2", "user", json!([picture]));
         assert_eq!(words(&journal([of_a_call, of_the_user]), ROOT), ["user:+1"]);
+    }
+
+    /// What only the conversations show cannot keep the rest of the session from being read.
+    #[test_case(json!("3 tokens"), Some(Some("3 tokens")) ; "as_it_is_written")]
+    #[test_case(json!({ "tokens": 3 }), None ; "in_another_shape")]
+    fn the_usage_of_a_call_is_shown(usage: Value, expected: Option<Option<&str>>) {
+        let call = |op: Value| json!({ "t": "call", "id": "c", "d": op });
+        let journal = journal([
+            call(json!({ "op": "opened", "tool": SHELL })),
+            call(json!({ "op": "ended", "usage": usage })),
+            text("1", ASSISTANT, "after"),
+        ]);
+        let shown = journal.end("c").map(|end| end.usage.as_deref());
+        assert_eq!(shown, expected);
+        assert_eq!(words(&journal, ROOT), ["agent:after"]);
     }
 
     #[test]

@@ -724,6 +724,22 @@ mod tests {
         assert_eq!(saved.made_by("own").count(), 0);
     }
 
+    /// Only the conversations show it, and it is kept as it was written.
+    #[test]
+    fn an_end_with_a_usage_of_another_shape_is_kept() {
+        let call = |op: Value| json!({ "t": "call", "id": "c", "d": op });
+        let ended = json!({ "op": "ended", "usage": { "tokens": 42 } });
+        let records = [
+            agent(ROOT, None),
+            call(json!({ "op": "opened", "tool": "bash" })),
+            call(ended.clone()),
+        ];
+        let saved = read(&records);
+        assert!(!saved.is_unread());
+        let end = saved.call("c").unwrap().end.as_ref().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(end.text()).unwrap(), ended);
+    }
+
     #[test]
     fn a_call_that_runs_again_has_nothing_of_its_first_run() {
         let opened = |id: &str, parent: Option<&str>| json!({ "t": "call", "id": id, "d": { "op": "opened", "parent": parent, "tool": "" } });
