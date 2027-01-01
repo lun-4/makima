@@ -256,7 +256,7 @@ export function Revoking() {
   const shell = useShell();
   const revocation = useView(({ revocation }) => revocation);
   if (!revocation) return null;
-  const { name, fates, goes_on, after_keeping, is_asking } = revocation;
+  const { name, fates, goes_on, is_asking } = revocation;
   const close = () => shell.act({ revoke: "close" });
   return (
     <Dialog title={`Revoke ${name}?`} close={close}>
@@ -279,7 +279,6 @@ export function Revoking() {
               </label>
             ))}
           </div>
-          {after_keeping && <p>{after_keeping}</p>}
         </>
       )}
       <Decide close={close} yes="Revoke" go={() => shell.act({ revoke: "confirm" })} bad disabled={is_asking} />

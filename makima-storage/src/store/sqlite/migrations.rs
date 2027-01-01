@@ -349,9 +349,8 @@ mod tests {
         let mut conn = open(path, Role::Write).unwrap();
         prepare_file(&conn).unwrap();
         let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
-        let steps = MIGRATIONS[..version as usize].iter();
-        for run in steps.filter_map(|migration| migration.run) {
-            run(&tx).unwrap();
+        for migration in &MIGRATIONS[..version as usize] {
+            (migration.run)(&tx).unwrap();
         }
         tx.execute_batch(rows).unwrap();
         tx.pragma_update(None, "user_version", version).unwrap();

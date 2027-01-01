@@ -346,9 +346,6 @@ impl Revoking {
         }
         let mut foot: Vec<Line> = REVOKE_HELP.iter().copied().map(Line::raw).collect();
         foot.push(Line::raw(format!("  {}", self.shown.goes_on)));
-        let after_keeping = self.shown.after_keeping.iter();
-        let sentences = after_keeping.flat_map(|text| text.split_inclusive(". "));
-        foot.extend(sentences.map(|sentence| Line::raw(format!("  {}", sentence.trim_end()))));
         foot.push(match self.shown.is_asking {
             true => Line::raw(REVOKE_ASKING),
             false => hint_line(REVOKE_HINT),

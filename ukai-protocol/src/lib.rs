@@ -297,10 +297,6 @@ impl Invitation {
 /// What every client says before a node is revoked: its threads run on machines that are still trusted.
 pub const REVOKED_THREADS_GO_ON: &str = "Threads that it started go on until stopped.";
 
-/// What every client says once the user keeps a machine that the revoked one leads to. One that came
-/// in only through it trusts nobody else afterwards, and cannot tell who kept it.
-pub const KEPT_ENROLL_AGAIN: &str = "A machine that you keep and that came in only through this one shows as offline. Enroll it again: `makima ukai invite` here, `makima ukai enroll <TICKET>` there.";
-
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RevocationImpact {
