@@ -30,6 +30,9 @@ pub const ENROLLED_MSG: &str = "enrolled; `makima ukai nodes` lists your machine
 pub const REVOKED_MSG: &str = "revoked; it is shut out of every machine that hears of this";
 pub const REVOKE_PROMPT: &str = "revoke it for good? [y/N] ";
 pub const NOT_REVOKED_ERR: &str = "nothing was revoked";
+/// Before a machine that is known only through the revoked one, whichever of the two let in the
+/// other.
+const ONLY_THROUGH_IT: &str = "only it leads to";
 pub const COPY_PROMPT: &str = "copy it? [y/N] ";
 pub const NOT_COPIED_ERR: &str = "nothing was copied; `--yes` copies without asking";
 const OTHER_PROJECT_ERR: &str = "the message names another project than --project";
@@ -541,9 +544,9 @@ fn impact_lines(
         let fate = if keep.contains(id) {
             "stays"
         } else {
-            "is revoked too (--keep to spare it)"
+            "is revoked too, for good (--keep to spare it)"
         };
-        format!("  it let in {}: {fate}", named(id))
+        format!("  {ONLY_THROUGH_IT} {}: {fate}", named(id))
     }));
     lines.extend(impact.revoked.iter().map(|id| {
         let fate = if decline.contains(id) {
@@ -856,7 +859,7 @@ mod tests {
     #[test]
     fn a_name_adds_no_line_to_what_is_confirmed() {
         let nodes = [
-            named("a", "one\n  it let in b  two: stays"),
+            named("a", "one\n  only it leads to b  two: stays"),
             named("b", "two"),
         ];
         let impact = RevocationImpact {
@@ -865,6 +868,7 @@ mod tests {
         };
         let lines = impact_lines("a", &impact, &[], &[], &nodes);
         assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with(&format!("  {ONLY_THROUGH_IT} b  two:")));
         assert_eq!(lines[2], REVOKED_THREADS_GO_ON);
         assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
         assert!(!node_line(&nodes[0]).contains('\n'));

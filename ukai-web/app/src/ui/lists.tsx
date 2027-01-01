@@ -264,8 +264,8 @@ export function Revoking() {
       {fates.length > 0 && (
         <>
           <p>
-            What came in through it goes with it, and what was revoked by those that go stays out, unless you say
-            something else.
+            Machines that only it leads to go with it for good, and what was revoked by those that go stays out,
+            unless you say something else.
           </p>
           <div className="checks">
             {fates.map(({ key, label, is_kept }) => (
