@@ -14,15 +14,16 @@ use makima_agent::tools::{HookStage, fields_are_whole};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::expand_tilde;
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Value};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::PluginRegistry;
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::dispatch::{DepthGuard, call_swallowing};
-use crate::api::util::lua_serde::to_lua;
+use crate::api::util::lua_serde::{from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::plugin_permissions::{Permission, PluginPermissions};
 use crate::runtime::{LUA_MEMORY_LIMIT, LUA_TRACEBACK_MARKER, RUNTIME_ERROR_PREFIX};
 
 /// Slot names the host fires itself. A plugin declaring one would shadow a
@@ -61,6 +62,8 @@ const BAD_PREV: &str = "gave prev a value that no layer can read: it must be a t
 pub(crate) struct SlotLayer {
     pub plugin: Arc<str>,
     pub func: Function,
+    /// What the plugin held when it set the layer.
+    pub granted: PluginPermissions,
 }
 
 /// `owner: None` means orphan fillers: `set_slot` ran before the owner's
@@ -69,6 +72,8 @@ pub(crate) struct SlotLayer {
 pub(crate) struct SlotEntry {
     pub owner: Option<Arc<str>>,
     pub default: Option<Function>,
+    /// What a layer has to hold to run, as its owner declared.
+    pub requires: Option<Permission>,
     pub layers: Vec<SlotLayer>,
 }
 
@@ -115,6 +120,7 @@ impl SlotStore {
                 if let Some(default) = default {
                     live.owner = Some(Arc::from(plugin));
                     live.default = Some(default);
+                    live.requires = entry.requires;
                 }
                 live.layers.extend(layers);
             }
@@ -149,6 +155,7 @@ impl PluginRegistry for SlotStore {
             if entry.owner.as_deref() == Some(plugin) {
                 entry.owner = None;
                 entry.default = None;
+                entry.requires = None;
             }
         }
         self.slots
@@ -211,8 +218,14 @@ fn slot_snapshot(
     plugin: Option<&str>,
     name: &str,
 ) -> Option<(Option<Function>, Arc<[SlotLayer]>)> {
-    let snapshot =
-        |entry: &SlotEntry| Some((entry.default.clone(), entry.layers.as_slice().into()));
+    let snapshot = |entry: &SlotEntry| {
+        let layers = entry.layers.iter().filter(|layer| {
+            entry
+                .requires
+                .is_none_or(|required| layer.granted.is_allowed(required))
+        });
+        Some((entry.default.clone(), layers.cloned().collect()))
+    };
     if plugin.is_some_and(|plugin| crate::runtime::loading_plugin_is(lua, plugin))
         && let Some(pending) = lua.app_data_ref::<PendingSlotStore>()
     {
@@ -790,6 +803,14 @@ pub(crate) async fn invoke_slot_from_host(
     func.call_async(args).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclareOpts {
+    requires: Option<String>,
+}
+
+from_lua_serde!(DeclareOpts);
+
 /// Create a named extension point owned by your plugin. You provide a
 /// {default} function, and other plugins can wrap it with layers using
 /// `set_slot`. The returned callable runs the full chain: outermost
@@ -797,6 +818,10 @@ pub(crate) async fn invoke_slot_from_host(
 ///
 /// Throws if another plugin already owns a slot with the same {name}, or
 /// if {name} starts with `"tool."`, which the host fires itself.
+///
+/// A layer can make the slot do anything its default could. When that takes a
+/// permission, name it in {opts}.`requires`: the layers of plugins that do not
+/// hold it are left out, and the chain runs as if they were not there.
 ///
 /// The chain is async: the default and every layer may park (`makima.fs.*`,
 /// `makima.fn.jobwait`, `makima.agent.call_tool`, ...), and so does the
@@ -807,6 +832,7 @@ pub(crate) async fn invoke_slot_from_host(
 ///
 /// @param name string Unique slot name, e.g. `"myplugin.render"`.
 /// @param default function Default implementation, called when no layers wrap it.
+/// @param opts table? `{ requires? }`, the permission a layer must hold, named as in `plugin.toml` (`"run"`).
 /// @return (function) Callable that dispatches through all layers.
 /// @example
 /// local render = makima.api.declare_slot("myplugin.render", function(text)
@@ -819,8 +845,17 @@ fn declare_slot(
     #[ctx] plugin: Arc<str>,
     name: String,
     default: Function,
+    opts: Option<DeclareOpts>,
 ) -> LuaResult<Function> {
     crate::runtime::deny_delegated_registration(lua)?;
+    let requires = match opts.and_then(|opts| opts.requires) {
+        Some(key) => Some(Permission::from_key(&key).ok_or_else(|| {
+            mlua::Error::runtime(format!(
+                "slot '{name}': `requires` names no permission: '{key}'"
+            ))
+        })?),
+        None => None,
+    };
     if name.starts_with(HOST_PREFIX) {
         return Err(mlua::Error::runtime(format!(
             "slot '{name}' is host owned: '{HOST_PREFIX}' names are fired by makima itself, \
@@ -836,6 +871,7 @@ fn declare_slot(
         }
         entry.owner = Some(Arc::clone(&plugin));
         entry.default = Some(default);
+        entry.requires = requires;
         Ok(())
     })?;
     make_callable(lua, Some(plugin), name)
@@ -877,6 +913,7 @@ fn declare_slot(
 fn set_slot(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
+    #[ctx] granted: PluginPermissions,
     name: String,
     wrapper: Function,
 ) -> LuaResult<Pair<bool>> {
@@ -893,6 +930,7 @@ fn set_slot(
             store.slots.entry(name).or_default().layers.push(SlotLayer {
                 plugin: Arc::clone(&plugin),
                 func: wrapper,
+                granted,
             });
             Ok(())
         })
@@ -942,8 +980,8 @@ fn get_slots(lua: &Lua) -> LuaResult<Value> {
 }
 
 lua_table! {
-    extend "makima.api" => pub(crate) fn add_slot_methods(plugin: Arc<str>), DOCS [
-        declare_slot(plugin), set_slot(plugin), get_slots,
+    extend "makima.api" => pub(crate) fn add_slot_methods(plugin: Arc<str>, granted: PluginPermissions), DOCS [
+        declare_slot(plugin), set_slot(plugin, granted), get_slots,
     ]
 }
 
@@ -965,11 +1003,13 @@ mod tests {
         SlotEntry {
             owner: Some(Arc::from(owner)),
             default: Some(noop(lua)),
+            requires: None,
             layers: layers
                 .iter()
                 .map(|p| SlotLayer {
                     plugin: Arc::from(*p),
                     func: noop(lua),
+                    granted: PluginPermissions::trusted(),
                 })
                 .collect(),
         }
@@ -1039,6 +1079,7 @@ mod tests {
         let source = format!("return function() {body} end");
         let layer = SlotLayer {
             plugin: Arc::from("a"),
+            granted: PluginPermissions::trusted(),
             func: lua.load(source).set_name("a").eval().unwrap(),
         };
         let error = layer.func.call::<()>(()).unwrap_err();
@@ -1063,6 +1104,7 @@ mod tests {
         for name in ["a", "=(loadstring)", &"long/".repeat(100)] {
             let layer = SlotLayer {
                 plugin: Arc::from("a"),
+                granted: PluginPermissions::trusted(),
                 func: lua
                     .load(format!("return function() {body} end"))
                     .set_name(name)
@@ -1081,6 +1123,7 @@ mod tests {
         let lua = Lua::new();
         let layer = SlotLayer {
             plugin: Arc::from("a"),
+            granted: PluginPermissions::trusted(),
             func: lua
                 .load("return function(size) return ('x'):rep(size) end")
                 .eval()

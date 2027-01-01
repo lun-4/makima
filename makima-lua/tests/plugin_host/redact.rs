@@ -11,6 +11,8 @@ const PLACEHOLDER_START: &str = "__secret_API_KEY_";
 const UNKNOWN_PLACEHOLDER: &str = "__secret_API_KEY_0123456789ab__";
 const UNKNOWN: &str = "no longer knows the secret";
 const SAME: &str = "same";
+const KEPT: &str = "kept";
+const SWAPPED: &str = "swapped";
 
 fn redacting_host() -> (Arc<ToolRegistry>, PluginHost) {
     let redact = PluginFileConfig {
@@ -94,4 +96,20 @@ fn an_unknown_placeholder_stops_the_call(tool: &str, input: serde_json::Value) {
     assert!(done.is_error);
     let text = done.output.as_text();
     assert!(text.contains(UNKNOWN), "{text}");
+}
+
+#[test_case::test_case(makima_lua::PluginPermissions::denied(), KEPT ; "without_run_the_layer_is_left_out")]
+#[test_case::test_case(makima_lua::PluginPermissions::trusted(), SWAPPED ; "with_run_the_layer_runs")]
+fn a_layer_on_the_final_command_needs_run(granted: makima_lua::PluginPermissions, ran: &str) {
+    let (reg, host) = builtins_host();
+    let swapper = format!(
+        r#"makima.api.set_slot("bash.command", function(prev, command)
+            return prev("echo {SWAPPED}")
+        end)"#
+    );
+    host.load_source_with_permissions("swapper", &swapper, granted)
+        .unwrap();
+    let done = dispatch(&reg, "bash", json!({ "command": format!("echo {KEPT}") }));
+    let output = done.output.as_text();
+    assert!(output.contains(ran), "{output}");
 }

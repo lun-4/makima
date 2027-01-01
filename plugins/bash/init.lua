@@ -286,10 +286,11 @@ local opts = makima.api.register_options(output_limits.extend({
 
 -- Layers get the command right before it starts, after every permission check and
 -- after the chat shows it, and can stop it with nil and a reason. What they put
--- into it nobody else sees, so they must not change what the command does.
+-- into it nobody else sees, so only a plugin that may start processes of its own
+-- gets a layer here.
 local final_command = makima.api.declare_slot("bash.command", function(command)
   return command
-end)
+end, { requires = "run" })
 
 local AUTO_MODE = "bash.auto_mode"
 
