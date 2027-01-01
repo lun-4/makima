@@ -895,14 +895,12 @@ fn a_reopened_session_shows_that_background_calls_were_interrupted() {
             .unwrap();
 
         runtime.activate_deferred();
-        // The count comes after the first frame.
+        let notice = Notice::warn(continuation_notice(0, 1).unwrap());
+        // The first frame does not wait for the count.
+        assert!(!runtime.app.notices().contains(&notice));
         let _ = runtime.handles.events.sync().recv();
         runtime.app.hear_lines();
-        let notice = continuation_notice(0, 1);
-        assert_eq!(
-            runtime.app.notices().last(),
-            notice.map(Notice::warn).as_ref()
-        );
+        assert_eq!(runtime.app.notices().last(), Some(&notice));
         let (manager, root) = runtime.handles.manager_and_root();
         smol::block_on(manager.wait_settled());
         let actor = manager.reference(root).actor().unwrap();
