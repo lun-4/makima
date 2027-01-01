@@ -174,8 +174,8 @@ impl Daemon {
         if !turn.known.is_served || turn.known.stored.token.is_none() {
             return;
         }
-        let is_up = matches!(self.contact, Contact::Connected { .. });
-        let Some(mut connection) = self.connection.take_if(|_| is_up) else {
+        let welcomed = self.connection.take_if(|it| it.is_welcomed());
+        let Some(mut connection) = welcomed else {
             return still_let_in(turn, NOT_REACHED);
         };
         let call = Call::new(END_LOGIN, &EndLoginOf { login: None });
