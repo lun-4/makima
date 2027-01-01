@@ -35,11 +35,12 @@ Pass a prompt with `-p` / `--prompt`, or pipe it on stdin. With both, stdin foll
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
 | `--session-id`, `--fork-session` | no | no | yes |
 | `--max-turns` | no | yes | yes |
+| `--max-budget-usd` | no | yes | yes |
 | `--background-timeout` | no | yes | yes |
 | `--permission-mode` | no | no | yes |
 | `--include-partial-messages` | no | no | yes |
 
-ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo acp` covers every ACP session. `--max-turns` does not apply there: an ACP server outlives one run. `--background-timeout` does. See [ACP](/docs/acp/).
+ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo acp` covers every ACP session. `--max-turns` and `--max-budget-usd` do not apply there: an ACP server outlives one run. `--background-timeout` does. See [ACP](/docs/acp/).
 
 ### Shared flags (detail)
 
@@ -68,6 +69,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--session-id <ID>` | Session id for SDK mode. Continues that session, or starts it when it is not saved yet |
 | `--fork-session` | Load a session's history under a new id (SDK) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
+| `--max-budget-usd <USD>` | Cap what a run spends (`--print` and SDK). See [Headless](/docs/headless/#capping-the-cost) |
 | `--background-timeout <SECS>` | Seconds a headless run waits for background calls while no agent runs a turn; `0` waits without a limit. See [Headless](/docs/headless/#waiting-for-background-calls) |
 | `--system-prompt <TEXT>` | Replace the system prompt entirely |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt |

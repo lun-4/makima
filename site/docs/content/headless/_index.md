@@ -143,6 +143,14 @@ No turn starts for them, so the run ends with the reply it already has. A saved 
 
 `--background-timeout <SECS>` sets the limit for one run, and `0` waits as long as the calls run. Without a limit, a call that never ends keeps Makima running until something ends the process. In one-shot `--print`, an idle agent gets no further turn in which it could stop the call itself.
 
+### Capping the cost
+
+`--max-budget-usd 2` stops a run that has spent two US dollars. The main agent, its subagents and compactions share the cap. Before each request, and each retry of one, Makima checks what they spent so far. Once that reaches the cap, no new request is sent: if the run still needs one, it fails and says so. A run whose last request took it over the cap ends normally.
+
+- A request that is already on its way still finishes, so a run can end a little above the cap. With many subagents at work, that is one request for each.
+- A session that you continue starts at zero again: the cap is for this run, not for the session.
+- A model without a known price, such as a local one or one on a subscription, counts as free: its requests add nothing. Once the others reach the cap, it stops sending too, as every agent of the run does.
+
 ### Quick example
 
 ```bash

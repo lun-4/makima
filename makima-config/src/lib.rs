@@ -1233,6 +1233,10 @@ pub struct AgentConfig {
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
+    /// US dollars all agents of a run may spend together.
+    #[config(skip, default = "None")]
+    pub max_budget_usd: Option<f64>,
+
     #[config(skip, default = "Vec::new()")]
     pub allowed_tools: Vec<String>,
 

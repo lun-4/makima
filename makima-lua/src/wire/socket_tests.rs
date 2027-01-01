@@ -734,6 +734,8 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     let cable = Cable::to(address.port);
     let phone = cable.connect(&address, PHONE);
     let client = follow(&phone, SESSION);
+    let laptop = served.connect(LAPTOP);
+    let witness = follow(&laptop, SESSION);
     let pending = agents.ask();
     let asked = next_asked(&client);
     let withdrawn = agents.ask();
@@ -746,6 +748,9 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     }
     cable.cut();
     drop(withdrawn);
+    // The worker notices that in its own time. Before it does, it would ask the
+    // phone again, which then hears of the withdrawal only after it resumed.
+    while !matches!(next_ask(&witness), AskNews::Withdrawn(key) if key == gone.key) {}
     if !on_its_way {
         client.answer(asked.key, allow());
     }

@@ -45,6 +45,7 @@ use makima_storage::store::{SqliteStore, StoreError};
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
 const TEST_THINKING_BUDGET: u32 = 8192;
+const BUDGET_USD: f64 = 2.0;
 const ROOT_CONTEXT_PATH: &str = "/actor-context/project/AGENTS.md";
 const ROOT_CONTEXT_LABEL: &str = "root instructions";
 const INHERITED_CONTEXT: &str = "inherited root context";
@@ -1620,6 +1621,116 @@ async fn run_agent(provider: Arc<MockProvider>, max_turns: Option<u32>) -> (u32,
         } => (num_turns, reason),
         other => panic!("expected completed outcome, got {other:?}"),
     }
+}
+
+/// The next request after the cap is reached is not sent, whichever agent of
+/// the session reached it. What an earlier run spent does not count.
+#[test_case(0.0, 0.0, true ; "nothing_spent")]
+#[test_case(BUDGET_USD, 0.0, true ; "spent_by_an_earlier_run")]
+#[test_case(0.0, BUDGET_USD / 2.0, true ; "below_the_cap")]
+#[test_case(0.0, BUDGET_USD, false ; "spent_by_another_agent")]
+fn spending_cap_stops_the_next_request(earlier: f64, now: f64, sent: bool) {
+    smol::block_on(async {
+        let root = AgentId::generate();
+        let model = default_model().id;
+        let mut session = StoredSession::new(model.clone(), TEST_CWD);
+        session.bind_root_id(root).unwrap();
+        session.add_model_usage(&model, TokenUsage::default().billed(Some(earlier)));
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.record_usage(&model, TokenUsage::default(), Some(now));
+        let mut history = History::new(Vec::new()).with_journal(root, journal);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+        agent.config.max_budget_usd = Some(BUDGET_USD);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(provider.requests.len(), usize::from(sent));
+        match outcome {
+            TurnOutcome::Completed { .. } => assert!(sent),
+            TurnOutcome::Failed { failure, .. } => {
+                assert!(!sent);
+                assert!(failure.user_message.contains(BUDGET_SPENT));
+                assert!(!failure.retryable);
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    });
+}
+
+/// A turn stops between its own requests too, and what it spent is reported.
+#[test]
+fn spending_cap_counts_the_agents_own_requests() {
+    smol::block_on(async {
+        let mut history =
+            History::new(Vec::new()).with_journal(AgentId::generate(), Arc::default());
+        let expensive = StreamResponse {
+            usage: TokenUsage {
+                input: 1_000_000,
+                ..Default::default()
+            },
+            ..text_response(StopReason::MaxTokens)
+        };
+        let provider = MockProvider::replying(vec![expensive, text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+        Arc::make_mut(&mut agent.model).pricing.input = BUDGET_USD;
+        agent.config.max_budget_usd = Some(BUDGET_USD);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(provider.requests.len(), 1);
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(outcome.cost(), Some(BUDGET_USD));
+    });
+}
+
+/// Spends what the run may spend on the shared journal, as another agent
+/// would during the backoff, and fails so that its caller retries.
+struct ChargingProvider {
+    journal: Arc<SessionJournal>,
+    attempts: AtomicUsize,
+}
+
+impl Provider for ChargingProvider {
+    fn stream_message<'a>(
+        &'a self,
+        model: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.journal
+            .record_usage(&model.id, TokenUsage::default(), Some(BUDGET_USD));
+        Box::pin(async { Err(api_error(429, Some(RetryKind::RateLimit))) })
+    }
+}
+
+#[test]
+fn spending_cap_stops_a_retry() {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let mut history =
+            History::new(Vec::new()).with_journal(AgentId::generate(), Arc::clone(&journal));
+        let provider = Arc::new(ChargingProvider {
+            journal,
+            attempts: AtomicUsize::new(0),
+        });
+        let (mut agent, _events) = make_agent(Arc::clone(&provider) as _, &mut history);
+        agent.config.max_budget_usd = Some(BUDGET_USD);
+        agent.timeouts.retry.base_delay = Duration::ZERO;
+        agent.timeouts.retry.max_delay = Duration::ZERO;
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 1);
+        let TurnOutcome::Failed { failure, .. } = outcome else {
+            panic!("unexpected outcome {outcome:?}");
+        };
+        assert!(failure.user_message.contains(BUDGET_SPENT));
+    });
 }
 
 fn has_event(events: &[Envelope], predicate: impl Fn(&AgentEvent) -> bool) -> bool {
@@ -4931,4 +5042,13 @@ fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
             }
         }
     });
+}
+
+#[test_case(0.0000474, "0.0000474" ; "below_a_hundredth_of_a_cent")]
+#[test_case(0.00001, "0.0000100" ; "exact_power_of_ten")]
+#[test_case(0.001234, "0.00123" ; "below_a_tenth_of_a_cent")]
+#[test_case(2.0, "2.0000" ; "whole_dollars")]
+#[test_case(0.0, "0.0000" ; "nothing")]
+fn format_dollars_keeps_small_amounts_above_zero(amount: f64, expected: &str) {
+    assert_eq!(format_dollars(amount), expected);
 }
