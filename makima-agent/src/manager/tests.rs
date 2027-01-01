@@ -4,7 +4,7 @@ use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -3058,12 +3058,12 @@ impl Future for SuspendDuringPollFuture {
             let (cancel, _) = crate::ReasonedCancelToken::new();
             self.context.lease.inner.suspend(u64::MAX, cancel).unwrap();
             let limiter = Arc::clone(&self.context.lease.inner.capacity.turns);
-            let mut acquire = Box::pin(limiter.acquire(0));
+            let mut acquire = pin!(limiter.acquire(0));
             self.checked
                 .send(acquire.as_mut().poll(context).is_pending())
                 .unwrap();
         }
-        let mut cancelled = Box::pin(self.cancel.cancelled());
+        let mut cancelled = pin!(self.cancel.cancelled());
         let Poll::Ready(reason) = cancelled.as_mut().poll(context) else {
             return Poll::Pending;
         };

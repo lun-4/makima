@@ -1045,10 +1045,12 @@ fn last_setup(host: &RestartHost) -> Option<u64> {
     let records = records
         .iter()
         .map(|it| serde_json::from_str::<Value>(it).unwrap());
-    let setups = records.filter(|it| {
+    let mut setups = records.filter(|it| {
         it["t"] == "state" && it["d"]["agent"] == root && it["d"]["change"]["kind"] == "config"
     });
-    setups.last().and_then(|it| it["d"]["generation"].as_u64())
+    setups
+        .next_back()
+        .and_then(|it| it["d"]["generation"].as_u64())
 }
 
 /// Model discovery refines details a config does not record, so the root's
