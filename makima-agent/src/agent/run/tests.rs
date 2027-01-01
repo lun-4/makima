@@ -5043,3 +5043,12 @@ fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
         }
     });
 }
+
+#[test_case(0.0000474, "0.0000474" ; "below_a_hundredth_of_a_cent")]
+#[test_case(0.00001, "0.0000100" ; "exact_power_of_ten")]
+#[test_case(0.001234, "0.00123" ; "below_a_tenth_of_a_cent")]
+#[test_case(2.0, "2.0000" ; "whole_dollars")]
+#[test_case(0.0, "0.0000" ; "nothing")]
+fn format_dollars_keeps_small_amounts_above_zero(amount: f64, expected: &str) {
+    assert_eq!(format_dollars(amount), expected);
+}

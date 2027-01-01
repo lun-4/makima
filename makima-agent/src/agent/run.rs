@@ -61,6 +61,8 @@ const COMPLETION_RECOVERY_EXHAUSTED: &str =
 const INSTRUCTION_BUDGET_EXHAUSTED: &str =
     "The request budget was exhausted before all accepted instructions reached the provider.";
 pub const BUDGET_SPENT: &str = "the run reached its spending cap";
+const MIN_DOLLAR_DECIMALS: i32 = 4;
+const DOLLAR_SIGNIFICANT_DIGITS: i32 = 3;
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
 const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
@@ -886,7 +888,7 @@ impl<'h> Agent<'h> {
             }
             warn!(spent, max, %agent_id, "spending cap reached");
             Err(AgentError::Aborted {
-                reason: format!("{BUDGET_SPENT}: ${spent:.4} of ${max}"),
+                reason: format!("{BUDGET_SPENT}: ${} of ${max}", format_dollars(spent)),
             })
         }
     }
@@ -1943,6 +1945,18 @@ fn consume_presented_inputs(
         return Err(AgentError::Channel);
     }
     Ok(())
+}
+
+/// Shows at least [`MIN_DOLLAR_DECIMALS`] decimals, and more for small amounts, so that one
+/// above zero never reads as zero.
+fn format_dollars(amount: f64) -> String {
+    let first_digit = if amount > 0.0 {
+        (-amount.log10()).ceil() as i32
+    } else {
+        0
+    };
+    let decimals = (first_digit + DOLLAR_SIGNIFICANT_DIGITS - 1).max(MIN_DOLLAR_DECIMALS) as usize;
+    format!("{amount:.decimals$}")
 }
 
 #[cfg(test)]
