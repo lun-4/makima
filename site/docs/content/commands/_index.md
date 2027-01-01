@@ -96,7 +96,7 @@ With no model typed yet, `/model` lists the models you used before at the top of
 
 Sessions run concurrently. `/new` ends the session in its tab and starts a fresh one there, unless the ukai daemon runs the old one: that goes on. To keep the old one working, open the new one with `Ctrl+N` in `/sessions`. That list shows the live status of each (working, needs input, idle), so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here, but one that the ukai daemon of this machine runs opens as a tab of its thread. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
 
-`/rc` hands the session to the ukai daemon of this machine, where it goes on after you quit makima. See [Hand a session to the daemon](/docs/cli/#hand-a-session-to-the-daemon-with-rc).
+`/rc` hands the session to the ukai daemon of this machine, where it goes on after you quit makima. See [Hand a session to the daemon](/docs/ukai/#hand-a-session-to-the-daemon-with-rc).
 
 All open sessions run in the one process of makima, and share its plugins and MCP servers. They end with it: when you quit or close the terminal, running turns are cancelled, and the sessions are saved and free to resume.
 
