@@ -143,6 +143,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         session.push_message(answer(text));
     }
     session.save(&StateDir::from_path(PathBuf::from(state)))?;
-    println!("{} {written}", session.id());
+    println!("{} {written}", session.id);
     Ok(())
 }
