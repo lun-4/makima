@@ -45,6 +45,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/automode` | Toggle bash auto mode (classifier gates every bash command) | none |  | all |
 | `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
+| `/context` | Show what fills the context window | none |  | TUI only |
 | `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
 | `/history` | Browse and reuse earlier prompts | none |  | TUI only |
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
