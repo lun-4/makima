@@ -660,13 +660,65 @@ makima.api.register_command({
     page.wait_for_text(ANSWER);
     send(&page, "/panel");
     page.wait_for_text("a row of the panel");
-    let is_above_the_field = "document.querySelector('.panel + .composer') !== null \
+    let is_above_the_field = "document.querySelector('.panels + .composer') !== null \
         && document.querySelector('[role=dialog]') === null";
     assert_eq!(page.eval(is_above_the_field), true);
     send(&page, "go on");
     desk.home.provider.next_turn().finish("done");
     page.wait_for_text("done");
     assert_eq!(page.eval(is_above_the_field), true);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// However many rows the panels have, on a low screen too, the conversation keeps room, the field stays on
+/// screen and keeps the keys.
+#[test]
+fn a_tall_panel_leaves_room_for_the_conversation_and_the_field() {
+    const TALL_PANEL: &str = r#"
+makima.api.register_command({
+  name = "panel", tui_only = true, description = "Opens a tall panel",
+  handler = function()
+    local buf = makima.ui.buf()
+    for row = 1, 24 do
+      buf:line({ { "row " .. row .. " of the panel" } })
+    end
+    makima.ui.open_win(buf, { split = "panel", height = 26, title = " Panel ", focus = false })
+  end,
+})
+"#;
+    const FIELD: &str = "document.querySelector('[aria-label=Message]')";
+    const LEAST_CONVERSATION_PX: f64 = 60.0;
+    let mut desk = Machine::new();
+    desk.home.set_init(TALL_PANEL);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Low);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    page.click("Message");
+    page.write("/panel");
+    page.press("Enter");
+    page.wait_for_text("row 24 of the panel");
+    let conversation =
+        page.eval("document.querySelector('.conversation').getBoundingClientRect().height");
+    assert!(
+        conversation.as_f64().unwrap() >= LEAST_CONVERSATION_PX,
+        "the conversation has {conversation}px"
+    );
+    let is_field_seen = format!(
+        "(() => {{ const field = {FIELD}.closest('.composer').getBoundingClientRect(); \
+        return field.top >= 0 && field.bottom <= innerHeight; }})()"
+    );
+    assert_eq!(page.eval(&is_field_seen), true);
+    let scrolls = "(() => { const panels = document.querySelector('.panels'); \
+        return panels.scrollHeight > panels.clientHeight; })()";
+    assert_eq!(page.eval(scrolls), true);
+    assert_eq!(
+        page.eval(&format!("document.activeElement === {FIELD}")),
+        true
+    );
     assert_quiet(&page);
     drop(browser);
     desk.stop();

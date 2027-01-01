@@ -262,8 +262,9 @@ export function Windows({ here }: { here: Here }) {
 /** Above the field, where they take neither the keys nor the conversation. */
 export function Panels({ here }: { here: Here }) {
   const shown = surfaces(here.thread, "window").filter(([, { config }]) => config.visible && config.split === "panel");
+  if (!shown.length) return null;
   const sorted = shown.toSorted(([, one], [, other]) => one.config.order - other.config.order);
-  return sorted.map(([win, { config, buffer }]) => (
+  const panels = sorted.map(([win, { config, buffer }]) => (
     <section key={win} className="panel" aria-label={config.title.trim() || "Plugin panel"}>
       {config.title.trim() && <h2>{config.title.trim()}</h2>}
       <div className="grid" style={{ maxHeight: "abs" in config.height ? `${config.height.abs}lh` : `${config.height.percent}dvh` }}>
@@ -285,6 +286,7 @@ export function Panels({ here }: { here: Here }) {
       )}
     </section>
   ));
+  return <div className="panels">{panels}</div>;
 }
 
 function Span({ span: { kind, style, bold, dim } }: { span: BarSpan }) {

@@ -44,6 +44,8 @@ const PICTURES_ENV: &str = "MAKIMA_TEST_PICTURES";
 pub enum Screen {
     Desktop,
     Phone,
+    /// A window with little height, as a browser of a phone on its side has.
+    Low,
 }
 
 fn program() -> PathBuf {
@@ -153,6 +155,7 @@ impl Browser {
         let (width, height, mobile) = match screen {
             Screen::Desktop => (1280, 800, false),
             Screen::Phone => (390, 844, true),
+            Screen::Low => (844, 390, false),
         };
         let metrics = json!({
             "width": width, "height": height, "mobile": mobile,

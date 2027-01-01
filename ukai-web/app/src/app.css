@@ -434,7 +434,7 @@ label.line {
 
 .conversation {
   flex: 1;
-  min-height: 0;
+  min-height: min(5rem, 20dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -554,6 +554,15 @@ td {
 .writer {
   color: var(--dim);
   font-size: 0.85rem;
+}
+
+/* However many rows they have, the conversation and the field keep their room. */
+.panels {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 30dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .panel {
