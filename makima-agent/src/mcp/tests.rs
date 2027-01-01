@@ -8,7 +8,7 @@ use config::{RawServerConfig, RawStdioFields, RawTransport};
 use makima_config::GatedFile;
 use makima_config::locations::PROJECT_DIR;
 use makima_providers::Role;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use test_case::test_case;
 
 const BROKEN_MCP_TOML: &str = "[mcp.srv\n";
@@ -194,6 +194,7 @@ struct FakeTransport {
     call_entered_rx: flume::Receiver<()>,
     call_gate: AsyncMutex<()>,
     ends_with: Option<Arc<Barrier>>,
+    has_ended: AtomicBool,
 }
 
 impl FakeTransport {
@@ -210,6 +211,7 @@ impl FakeTransport {
             call_entered_rx,
             call_gate: AsyncMutex::new(()),
             ends_with,
+            has_ended: AtomicBool::new(false),
         })
     }
 
@@ -247,6 +249,7 @@ impl McpTransport for FakeTransport {
             if let Some(told) = &self.ends_with {
                 told.wait().await;
             }
+            self.has_ended.store(true, Ordering::SeqCst);
         })
     }
     fn server_name(&self) -> &Arc<str> {
@@ -294,17 +297,39 @@ fn setup(entries: Vec<ServerEntry>) -> (McpManagerInner, McpSession) {
     setup_with_defer(entries, 0)
 }
 
-fn setup_with_defer(
-    entries: Vec<ServerEntry>,
-    defer_tools: usize,
-) -> (McpManagerInner, McpSession) {
-    let inner = McpManagerInner {
+fn inner_of(entries: Vec<ServerEntry>) -> McpManagerInner {
+    McpManagerInner {
         entries,
         generation: 0,
         command_context: None,
         command_producer: None,
         changed: Arc::default(),
+    }
+}
+
+/// A manager that runs with {entries}, as [`start_with_config`] runs one with the servers of a config.
+fn running(entries: Vec<ServerEntry>) -> McpHandle {
+    let inner = inner_of(entries);
+    let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
+    publish(&inner, &published);
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(0);
+    let handle = McpHandle {
+        cmd_tx,
+        published: Arc::clone(&published),
+        changed: Arc::clone(&inner.changed),
+        defer_tools: 0,
+        ready_rx: Arc::new(ArcSwap::from_pointee(ready_rx)),
     };
+    smol::spawn(run(inner, published, cmd_rx, ready_tx)).detach();
+    handle
+}
+
+fn setup_with_defer(
+    entries: Vec<ServerEntry>,
+    defer_tools: usize,
+) -> (McpManagerInner, McpSession) {
+    let inner = inner_of(entries);
     let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
     publish(&inner, &published);
     let handle = McpHandle {
@@ -747,18 +772,17 @@ fn ready_settles_every_server_status() {
 #[test]
 fn servers_are_all_told_to_end_at_once() {
     let told = Arc::new(Barrier::new(2));
-    let transports: Vec<Arc<dyn McpTransport>> = (0..2)
-        .map(|_| FakeTransport::ending_with(Some(Arc::clone(&told))) as _)
-        .collect();
-    let ended = async {
-        shutdown_transports(transports).await;
-        true
-    };
-    let hangs = async {
-        smol::Timer::after(HANG_GUARD).await;
-        false
-    };
-    assert!(smol::block_on(futures_lite::future::or(ended, hangs)));
+    let transports = [(); 2].map(|()| FakeTransport::ending_with(Some(Arc::clone(&told))));
+    let servers = ["first", "second"]
+        .into_iter()
+        .zip(&transports)
+        .map(|(name, transport)| fake_entry(name, Arc::clone(transport) as _));
+    smol::block_on(running(servers.collect()).rest());
+    assert!(
+        transports
+            .iter()
+            .all(|it| it.has_ended.load(Ordering::SeqCst))
+    );
 }
 
 #[test]

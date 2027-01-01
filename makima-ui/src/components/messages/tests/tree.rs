@@ -26,7 +26,7 @@ fn under(parent: &str, id: &str) -> CallRef {
     }
 }
 
-fn start_outer(panel: &mut MessagesPanel, children: ChildCalls) {
+fn start_outer(panel: &mut Shown, children: ChildCalls) {
     panel.tool_start(ToolStartEvent {
         children: Some(children),
         summary: OUTER_TOOL.into(),
@@ -35,7 +35,7 @@ fn start_outer(panel: &mut MessagesPanel, children: ChildCalls) {
     });
 }
 
-fn panel_with_outer(children: ChildCalls) -> MessagesPanel {
+fn panel_with_outer(children: ChildCalls) -> Shown {
     let mut panel = panel_with_tools(&[]);
     start_outer(&mut panel, children);
     panel
@@ -43,7 +43,7 @@ fn panel_with_outer(children: ChildCalls) -> MessagesPanel {
 
 /// A panel whose requests to the plugins can be read, and which asks for them.
 /// Its session has saved the calls {saved}.
-fn probed_panel(children: ChildCalls, saved: &[&str]) -> (MessagesPanel, RequestProbe) {
+fn probed_panel(children: ChildCalls, saved: &[&str]) -> (Shown, RequestProbe) {
     let (port, probe) = probed_port();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
@@ -63,17 +63,17 @@ fn probed_panel(children: ChildCalls, saved: &[&str]) -> (MessagesPanel, Request
     let (_stream, raw) = flume::unbounded();
     let source = SessionSource::new(root, &SessionEventPump::new(raw));
     port.sessions_for_test().serve(OUTER.into(), source);
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         port,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(test_event_sender().into()));
     start_outer(&mut panel, children);
     (panel, probe)
 }
 
-fn start_call(panel: &mut MessagesPanel, parent: &str, id: &str) {
+fn start_call(panel: &mut Shown, parent: &str, id: &str) {
     panel.tool_start(ToolStartEvent {
         call: under(parent, id),
         raw_input: Some(json!({ "command": id })),
@@ -81,7 +81,7 @@ fn start_call(panel: &mut MessagesPanel, parent: &str, id: &str) {
     });
 }
 
-fn end_call(panel: &mut MessagesPanel, id: &str, output: &str, is_error: bool) {
+fn end_call(panel: &mut Shown, id: &str, output: &str, is_error: bool) {
     panel.tool_done(ToolDoneEvent {
         output: ToolOutput::Plain(output.to_owned().into()),
         is_error,
@@ -89,14 +89,14 @@ fn end_call(panel: &mut MessagesPanel, id: &str, output: &str, is_error: bool) {
     });
 }
 
-fn add_call(panel: &mut MessagesPanel, parent: &str, id: &str, output: &str) {
+fn add_call(panel: &mut Shown, parent: &str, id: &str, output: &str) {
     start_call(panel, parent, id);
     end_call(panel, id, output, false);
 }
 
 /// A finished script that made [`SCRIPT_CALLS`] calls, of which the first
 /// failed.
-fn panel_with_script() -> MessagesPanel {
+fn panel_with_script() -> Shown {
     let mut panel = panel_with_outer(ChildCalls::Steps);
     for index in 0..SCRIPT_CALLS {
         let id = step_id(index);
@@ -235,7 +235,7 @@ fn search_finds_and_opens_a_folded_step() {
 fn leaving_the_search_returns_to_what_was_read(scrolled: i32, read: &str) {
     let mut panel = panel_with_script();
     let below: Vec<_> = (0..200).map(|line| format!("line {line}")).collect();
-    panel.push(DisplayMessage::new(DisplayRole::Error, below.join("\n")));
+    panel.add(failure(below.join("\n")));
     screen(&mut panel);
     panel.scroll(scrolled);
     let before = row_of(&screen(&mut panel), read);
@@ -264,14 +264,14 @@ fn search_opens_every_list_on_the_way() {
 
 #[test]
 fn copied_calls_leave_the_indent_out() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             copy_markdown: false,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     start_outer(&mut panel, ChildCalls::Result);
     add_call(&mut panel, OUTER, "one", "first\nsecond");
     let shown = screen(&mut panel);
@@ -285,7 +285,7 @@ fn copied_calls_leave_the_indent_out() {
 }
 
 /// Eight calls, each with one long line that wraps on a narrow screen.
-fn panel_with_wrapping_calls() -> MessagesPanel {
+fn panel_with_wrapping_calls() -> Shown {
     let mut panel = panel_with_outer(ChildCalls::Result);
     for index in 0..8 {
         add_call(&mut panel, OUTER, &step_id(index), &"word ".repeat(10));
@@ -316,7 +316,7 @@ fn resize_inside_a_call_keeps_its_row_on_top() {
 fn a_call_that_arrives_above_does_not_move_the_view() {
     let mut panel = panel_with_wrapping_calls();
     let below: Vec<_> = (0..20).map(|line| format!("line {line}")).collect();
-    panel.push(DisplayMessage::new(DisplayRole::Error, below.join("\n")));
+    panel.add(failure(below.join("\n")));
     render(&mut panel, VIEW.width, SHORT_VIEW);
     panel.scroll(5);
     let top = top_line(&mut panel, VIEW.width);
@@ -380,24 +380,11 @@ fn a_step_is_drawn_by_its_tool_once_it_is_opened() {
     click_on(&mut panel, "one");
     assert_eq!(probe.try_recv(), Some(("restore", vec![])), "its body");
 
-    panel.tool_snapshot("one", rendered_snapshot(), Some(panel.theme_generation));
+    let theme_generation = panel.theme_generation;
+    panel.tool_snapshot("one", rendered_snapshot(), Some(theme_generation));
     click_on(&mut panel, "one");
     click_on(&mut panel, "one");
     assert_eq!(probe.try_recv(), None, "it is drawn already");
-}
-
-#[test]
-fn a_call_that_runs_again_drops_what_its_last_run_showed() {
-    let mut panel = panel_with_outer(ChildCalls::Result);
-    add_call(&mut panel, OUTER, "first_run", "");
-    end_call(&mut panel, OUTER, OUTER_OUTPUT, true);
-
-    start_outer(&mut panel, ChildCalls::Result);
-    add_call(&mut panel, OUTER, "second_run", "");
-    let shown = screen(&mut panel);
-    assert!(!shown.contains("first_run"), "{shown}");
-    assert!(shown.contains("second_run"), "{shown}");
-    assert_eq!(panel.message_count(), 1);
 }
 
 #[test]
@@ -412,13 +399,13 @@ fn a_nested_call_leaves_the_streaming_reply_alone() {
 
 #[test_case(true, ToolStatus::InProgress ; "in_the_background")]
 #[test_case(false, ToolStatus::Error ; "in_its_turn")]
-fn a_stream_retry_ends_the_calls_of_the_turn(background: bool, expected: ToolStatus) {
+fn a_cancel_ends_the_calls_of_the_turn(background: bool, expected: ToolStatus) {
     let mut panel = panel_with_outer(ChildCalls::Result);
     start_call(&mut panel, OUTER, "one");
     if background {
         panel.mark_backgrounded(OUTER);
     }
-    panel.stream_reset();
+    panel.cancel_in_progress();
     for id in [OUTER, "one"] {
         let call = panel.find_call(id).unwrap();
         assert_eq!(call.role.tool_status(), Some(expected), "{id}");
@@ -541,7 +528,7 @@ fn task_markdown_table_fits_at_every_depth(tool: &str) {
 fn nested_rows_open_and_copy_past_u16_rows() {
     let rows = vec!["row"; TALL_ROWS].join("\n");
     let mut panel = panel_with_tools(&[]);
-    panel.push(DisplayMessage::new(DisplayRole::Error, rows));
+    panel.add(failure(rows));
     start_outer(&mut panel, ChildCalls::Steps);
     add_call(&mut panel, OUTER, "one", "first\nsecond");
     screen(&mut panel);

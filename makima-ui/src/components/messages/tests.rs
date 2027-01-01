@@ -5,6 +5,7 @@ use crate::BUNDLE;
 use crate::components::ToolRole;
 use crate::components::event_rows::format_child_result_notice;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
+use crate::components::talk::Talk;
 use crate::components::tool_display::CHIP_SEPARATOR;
 use crate::components::tool_display::{chip_prefix, label_prefix};
 use crate::markdown::PAINTED;
@@ -20,12 +21,17 @@ use makima_agent::{
     AgentEvent, AgentLimits, AgentManagerHandle, GrepFileEntry, GrepMatchGroup, SnapshotLine,
     SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
+use makima_client::CallNews;
+use makima_client::view::{Item, Live, MadeCall, ToolState};
+use makima_config::ClockFormat;
+use makima_domain::calls::ChildCalls;
 use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD};
 use makima_lua::{PluginHost, RestoreItem, SessionSource};
 use makima_providers::{ContentBlock, Message, Role};
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 use test_case::test_case;
 use unicode_width::UnicodeWidthStr;
@@ -55,12 +61,12 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
     }
 }
 
-fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(
+fn panel_with_tools(ids: &[(&str, &'static str)]) -> Shown {
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     for &(id, tool) in ids {
         panel.tool_start(start(id, tool));
     }
@@ -82,7 +88,7 @@ fn done(id: &str) -> ToolDoneEvent {
 }
 
 fn finish_with_live_buf(
-    panel: &mut MessagesPanel,
+    panel: &mut Shown,
     id: &str,
     text: &str,
     is_error: bool,
@@ -106,7 +112,7 @@ fn finish_with_live_buf(
 
 /// Runs a call that a session of the host has saved, so the host can draw the
 /// body again.
-fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent) {
+fn finish(panel: &mut Shown, start: ToolStartEvent, done: ToolDoneEvent) {
     let input = start.raw_input.clone().expect(NO_INPUT);
     let history = vec![
         Message {
@@ -145,92 +151,203 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
     panel.tool_done(done);
 }
 
-/// What a chat does, without a session: rows take the place of rows, and a tool adds what it draws.
-impl MessagesPanel {
-    pub(super) fn thinking_delta(&mut self, text: &str) {
-        self.streaming_thinking.push(text);
-    }
+/// A conversation as a chat shows it: the rows are those of the items of its session, and events bring in
+/// what tools draw.
+struct Shown {
+    talk: Talk,
+    items: Vec<Item>,
+}
 
-    pub(super) fn text_delta(&mut self, text: &str) {
-        self.end_thinking_block();
-        self.streaming_text.push(text);
-    }
+impl Deref for Shown {
+    type Target = MessagesPanel;
 
-    /// Its row comes, and then it is written no more.
-    pub(super) fn end_thinking_block(&mut self) {
-        if self.streaming_thinking.is_empty() {
-            return;
+    fn deref(&self) -> &MessagesPanel {
+        &self.talk.panel
+    }
+}
+
+impl DerefMut for Shown {
+    fn deref_mut(&mut self) -> &mut MessagesPanel {
+        &mut self.talk.panel
+    }
+}
+
+impl Shown {
+    fn of(panel: MessagesPanel) -> Self {
+        let mut talk = Talk::of(ClockFormat::default(), panel);
+        talk.follows(true);
+        Self {
+            talk,
+            items: Vec::new(),
         }
-        let text = self.streaming_thinking.take_all();
-        let end = self.message_count();
-        self.rewrite(
-            end,
-            vec![DisplayMessage::new(DisplayRole::Thinking, text.clone())],
-        );
-        self.streaming_thinking.push(&text);
-        if let Some(is_folded) = self.take_thought_fold() {
-            self.fold_thought(end, is_folded);
-        }
-        self.streaming_thinking.clear();
     }
 
-    /// The model begins its answer again.
-    pub(super) fn stream_reset(&mut self) {
-        self.take_thought_fold();
-        self.streaming_thinking.clear();
-        self.streaming_text.clear();
-        self.cancel_in_progress();
+    fn add(&mut self, item: Item) {
+        self.items.push(item);
+        self.show(self.items.len() - 1);
     }
 
-    pub(super) fn tool_start(&mut self, event: ToolStartEvent) {
-        let call = &event.call;
-        let role = DisplayRole::Tool(Box::new(ToolRole {
-            id: call.id.clone(),
-            status: ToolStatus::InProgress,
-            name: Arc::clone(&event.tool),
-        }));
-        let mut row = DisplayMessage::new(role, event.summary.clone());
-        row.timestamp = (!call.is_nested()).then(String::new);
-        row.annotation = event.annotation.clone();
-        row.children = event.children;
-        if let Some(known) = self.find_call(&call.id) {
-            // One that runs again made none yet.
-            if known.role.tool_status() == Some(ToolStatus::InProgress) {
-                row.calls = known.calls.clone();
-            }
-            self.replace_call(row);
-        } else if let Some(parent) = &call.parent {
-            let Some(mut parent) = self.find_call(parent).cloned() else {
-                return;
-            };
-            parent.calls.push(row);
-            self.replace_call(parent);
-        } else {
-            self.end_thinking_block();
-            self.rewrite(self.message_count(), vec![row]);
-        }
-        self.started(event);
+    fn show(&mut self, at: usize) {
+        let total = self.items.len() as u32;
+        let item = self.items[at].clone();
+        self.talk.show(total, at as u32, vec![item]);
     }
 
-    /// The row has the first lines of the output, for a call that nobody draws.
-    pub(super) fn tool_done(&mut self, event: ToolDoneEvent) {
-        let Some(known) = self.find_call(&event.call.id) else {
+    /// As a session tells of a call that runs: only the call of the model that leads to the one at `place`
+    /// changed, with those below it.
+    fn show_made(&mut self, at: usize, place: usize) {
+        let mut item = self.items[at].clone();
+        let Item::Tool { made, .. } = &mut item else {
             return;
         };
-        let role = DisplayRole::Tool(Box::new(ToolRole {
-            id: event.call.id.clone(),
-            status: match event.is_error {
-                true => ToolStatus::Error,
-                false => ToolStatus::Success,
-            },
-            name: known.role.tool_name().unwrap_or_default().into(),
-        }));
-        let mut row = DisplayMessage::new(role, known.text.clone());
-        row.annotation = known.annotation.clone();
-        row.children = known.children;
-        row.calls = known.calls.clone();
-        self.replace_call(row);
-        self.ended(event);
+        let first = made[..=place].iter().rposition(|it| it.depth == 0);
+        let first = first.unwrap_or_default();
+        let below = made[first + 1..].iter().take_while(|it| it.depth > 0);
+        let end = first + 1 + below.count();
+        let changed = mem::take(made).drain(first..end).collect();
+        let news = CallNews {
+            at: at as u32,
+            item,
+            made: changed,
+            dropped: 0,
+        };
+        self.talk.show_call(news);
+    }
+
+    /// The item that has the call, and its place among the calls that the call of the item made.
+    fn find(&self, id: &str) -> Option<(usize, Option<usize>)> {
+        self.items
+            .iter()
+            .enumerate()
+            .find_map(|(at, item)| match item {
+                Item::Tool { call, .. } if call == id => Some((at, None)),
+                Item::Tool { made, .. } => made
+                    .iter()
+                    .position(|it| it.call == id)
+                    .map(|place| (at, Some(place))),
+                _ => None,
+            })
+    }
+
+    fn thinking_delta(&mut self, text: &str) {
+        self.talk.live(&Live {
+            thinking: text.to_owned(),
+            ..Live::default()
+        });
+    }
+
+    fn text_delta(&mut self, text: &str) {
+        self.talk.live(&Live {
+            text: text.to_owned(),
+            ..Live::default()
+        });
+    }
+
+    /// The item of the thought comes.
+    fn end_thinking_block(&mut self) {
+        let text = self.streaming_thinking.text().to_owned();
+        self.add(Item::Thinking { text, writer: None });
+        self.stream_reset();
+    }
+
+    /// The model writes anew.
+    fn stream_reset(&mut self) {
+        self.talk.live(&Live {
+            is_anew: true,
+            ..Live::default()
+        });
+    }
+
+    fn tool_start(&mut self, event: ToolStartEvent) {
+        let call = MadeCall {
+            call: event.call.id.clone(),
+            depth: 0,
+            name: event.tool.to_string(),
+            header: event.summary.clone(),
+            state: ToolState::Running,
+            annotation: event.annotation.clone(),
+            output_lines: 0,
+            made_before: 0,
+            shows_made: event.children == Some(ChildCalls::Result),
+            spent: None,
+        };
+        if self.find(&call.call).is_none() {
+            match event.call.parent.as_deref() {
+                None => self.add(item_of(call)),
+                Some(parent) => self.made(parent, call),
+            }
+        }
+        self.talk.panel.started(event);
+    }
+
+    fn made(&mut self, parent: &str, mut call: MadeCall) {
+        let Some((at, above)) = self.find(parent) else {
+            return;
+        };
+        let Item::Tool { made, .. } = &mut self.items[at] else {
+            return;
+        };
+        call.depth = above.map_or(0, |place| made[place].depth + 1);
+        let after = above.map_or(0, |place| place + 1);
+        let below = made[after..].iter().take_while(|it| it.depth >= call.depth);
+        let place = after + below.count();
+        made.insert(place, call);
+        self.show_made(at, place);
+    }
+
+    fn tool_done(&mut self, event: ToolDoneEvent) {
+        let ended = match event.is_error {
+            true => ToolState::Failed,
+            false => ToolState::Done,
+        };
+        match self.find(&event.call.id) {
+            Some((at, None)) => {
+                if let Item::Tool { state, .. } = &mut self.items[at] {
+                    *state = ended;
+                }
+                self.show(at);
+            }
+            Some((at, Some(place))) => {
+                if let Item::Tool { made, .. } = &mut self.items[at] {
+                    made[place].state = ended;
+                }
+                self.show_made(at, place);
+            }
+            None => {}
+        }
+        self.talk.panel.ended(event);
+    }
+}
+
+fn item_of(call: MadeCall) -> Item {
+    Item::Tool {
+        call: call.call,
+        name: call.name,
+        header: call.header,
+        state: call.state,
+        lines: Vec::new(),
+        duration_ms: None,
+        annotation: call.annotation,
+        output_lines: call.output_lines,
+        made: Vec::new(),
+        made_before: call.made_before,
+        shows_made: call.shows_made,
+        spent: call.spent,
+    }
+}
+
+fn answer(text: &str) -> Item {
+    Item::Agent {
+        text: text.to_owned(),
+        writer: None,
+        pictures: 0,
+    }
+}
+
+fn failure(text: String) -> Item {
+    Item::Note {
+        text,
+        is_error: true,
     }
 }
 
@@ -277,11 +394,11 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
 #[test_case(false, ToolStatus::Success ; "success_updates_start_to_success")]
 #[test_case(true,  ToolStatus::Error   ; "error_updates_start_to_error")]
 fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "bash"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -307,11 +424,11 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
     ; "grep_files"
 )]
 fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: Option<&str>) {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", tool));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -340,11 +457,11 @@ fn grep_output(n_files: usize) -> ToolOutput {
 
 #[test]
 fn tool_done_grep_shows_matches() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", GREP_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -364,11 +481,11 @@ fn tool_done_grep_shows_matches() {
 
 #[test]
 fn scroll_up_pins_viewport_during_streaming() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
     render(&mut panel, 80, 10);
 
@@ -537,11 +654,11 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
 
 #[test]
 fn unknown_tool_id_is_noop() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_output("ghost", "data");
     panel.tool_done(ToolDoneEvent {
         call: "orphan".into(),
@@ -691,7 +808,7 @@ fn events_before_cache_built_render_correctly() {
     assert!(seg_text(&panel, "t2").contains("result"));
 }
 
-fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
+fn bash_code_start(panel: &mut Shown, id: &str, code: &str) {
     panel.tool_start(ToolStartEvent {
         call: id.into(),
         tool: BASH_TOOL_NAME.into(),
@@ -710,11 +827,11 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
 
 #[test]
 fn bash_live_output_with_code_input() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     bash_code_start(&mut panel, "t1", "echo hello");
     rebuild(&mut panel);
 
@@ -779,11 +896,11 @@ fn thinking_animates_only_while_it_is_on_screen(thinking_lines: i64) -> Cadence 
         thinking_lines,
         ..UiConfig::default()
     };
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         config,
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
 
     panel.thinking_delta(THINKING_TEXT);
 
@@ -818,11 +935,11 @@ fn cadence_while_a_tool_is_in_progress(text_streaming: bool) -> Cadence {
 /// off screen.
 #[test]
 fn splash_stops_driving_cadence_once_a_message_exists() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     assert_eq!(
         panel.cadence(),
         Cadence::SMOOTH,
@@ -911,11 +1028,11 @@ fn splash_frame(width: u16, height: u16) -> makima_lua::SplashFrame {
 /// drain into a failure instead of a hang.
 #[test]
 fn tick_drains_the_highlight_worker() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1012,11 +1129,11 @@ fn seg_search(panel: &MessagesPanel, tool_id: &str) -> String {
 
 #[test]
 fn search_text_grep_result_includes_structured_output() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "grep"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1036,11 +1153,11 @@ fn search_text_grep_result_includes_structured_output() {
 
 #[test]
 fn search_text_diff_output_includes_hunks() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "edit"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1065,11 +1182,11 @@ fn search_text_diff_output_includes_hunks() {
 
 #[test]
 fn search_text_bash_with_code_input() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     bash_code_start(&mut panel, "t1", "echo hello");
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1155,7 +1272,7 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
 
 const LONG_CHAT_END: &str = "the last message";
 
-fn panel_over_u16_rows(width: u16, height: u16) -> MessagesPanel {
+fn panel_over_u16_rows(width: u16, height: u16) -> Shown {
     let rows = "row\n".repeat(usize::from(u16::MAX) / 2);
     let mut panel = panel_with_tools(&[]);
     for _ in 0..3 {
@@ -1247,21 +1364,6 @@ fn scroll_clamps_to_max_scroll() {
 
     panel.scroll(-3);
     assert_eq!(panel.scroll_top, max);
-}
-
-#[test]
-fn stream_reset_clears_streaming_and_fails_tools() {
-    let mut panel = panel_with_tools(&[("t1", "bash")]);
-    panel.streaming_thinking.set_buffer("partial thinking");
-    panel.streaming_text.set_buffer("partial text");
-    rebuild(&mut panel);
-
-    panel.stream_reset();
-
-    assert!(panel.streaming_thinking.is_empty());
-    assert!(panel.streaming_text.is_empty());
-    assert_eq!(panel.in_progress_count(), 0);
-    assert_eq!(msg_status(&panel, "t1"), ToolStatus::Error);
 }
 
 /// The screen column the text of a default assistant message starts at.
@@ -1424,16 +1526,16 @@ fn extract_partial_last_line_truncated() {
     assert_eq!(text.lines().last().unwrap(), "ABCD");
 }
 
-fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
+fn panel_with_long_tool(line_count: usize) -> Shown {
     let body = (0..line_count)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(ToolStartEvent {
         call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
@@ -1692,18 +1794,18 @@ fn toggle_returns_false_for_non_expandable() {
     assert!(!panel.toggle_expansion_at(area.y, area));
 }
 
-fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
+fn panel_with_grep_tool(match_count: usize) -> Shown {
     let entries = vec![GrepFileEntry {
         path: "src/main.rs".into(),
         groups: (1..=match_count)
             .map(|i| GrepMatchGroup::single(i, format!("match_{i}")))
             .collect(),
     }];
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(ToolStartEvent {
         call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
@@ -1791,11 +1893,11 @@ fn search_text_includes_truncated_bash_output() {
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     bash_code_start(&mut panel, "t1", "echo lines");
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1836,11 +1938,11 @@ fn prev_segment_is_spacer(panel: &MessagesPanel, row: &RowName) -> bool {
 
 #[test]
 fn instruction_segment_has_spacer_before_it() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1865,11 +1967,11 @@ fn seg_line_count(panel: &MessagesPanel, row: &RowName) -> usize {
 
 #[test]
 fn toggle_instruction_segment_expands_and_collapses() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     let blocks = vec![InstructionBlock {
         path: "agents.md".into(),
         content: "x\n".repeat(100),
@@ -1912,11 +2014,11 @@ fn handle_click_returns_nothing_when_no_segment_at_row() {
 
 #[test]
 fn handle_click_on_done_tool_records_click_row() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -1942,11 +2044,11 @@ fn handle_click_on_done_tool_records_click_row() {
 
 #[test]
 fn handle_click_on_running_tool_forwards_live_without_recording() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_snapshot(
         "t1",
@@ -2006,11 +2108,11 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line("dirty content")]);
 
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_done(ToolDoneEvent {
@@ -2049,11 +2151,11 @@ fn second_register_live_buf_replaces_first() {
     let handler = Arc::new(makima_agent::SharedBuf::new());
     handler.set_lines(vec![snap_line("handler")]);
 
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.register_live_buf("t1".into(), Arc::clone(&preview));
     panel.register_live_buf("t1".into(), Arc::clone(&handler));
@@ -2074,11 +2176,11 @@ fn second_register_live_buf_replaces_first() {
 fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     finish_with_live_buf(&mut panel, "t1", "body", is_error);
     assert!(panel.watching("t1"));
@@ -2094,11 +2196,11 @@ fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
 
 #[test]
 fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     let buf = finish_with_live_buf(&mut panel, "t1", "before", false);
     assert!(panel.watching("t1"));
     assert_eq!(
@@ -2120,11 +2222,11 @@ fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
 fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_clicks() {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = finish_with_live_buf(&mut panel, "t0", "before", false);
 
@@ -2166,11 +2268,11 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
 fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     let mut ev = start("t1", BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
@@ -2199,11 +2301,11 @@ fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
 fn cancel_in_progress_retires_live_buf_to_watched() {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line("body")]);
@@ -2266,11 +2368,11 @@ fn a_cleared_body_gives_way_to_the_output() {
 fn restore_reply_stops_watching_buf() {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     let buf = finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
@@ -2313,11 +2415,11 @@ fn restore_reply_stops_watching_buf() {
 fn rebake_request_stops_watching_buf() {
     let (eh, probe) = makima_lua::test_support::probed_port();
     let (tx, _rx) = flume::unbounded();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         eh,
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.set_body_sink(Some(EventSender::new(tx).into()));
     finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
@@ -2332,11 +2434,11 @@ fn rebake_request_stops_watching_buf() {
 #[test]
 fn live_buf_streams_across_clean_polls() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
 
@@ -2354,11 +2456,11 @@ fn live_buf_streams_across_clean_polls() {
 
 #[test]
 fn tool_done_without_live_buf_preserves_existing_snapshot() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_snapshot(
         "t1",
@@ -2388,11 +2490,11 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
 fn tool_done_clean_live_buf_does_not_snapshot() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
 
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
@@ -2421,12 +2523,12 @@ const NO_REQUEST_MSG: &str = "snapshot-free message must not trigger a re-bake r
 const SUPERSEDED_DROP_MSG: &str =
     "a re-bake reply older than the applied generation must be dropped (monotonic)";
 
-fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(
+fn bash_tool_with_snapshot(id: &str) -> Shown {
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start(id, BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
         call: id.into(),
@@ -2503,11 +2605,11 @@ const REBAKE_NOOP_MSG: &str = "rebake without channel must be a no-op (no reques
 #[test_case(false ; "fresh_start")]
 #[test_case(true  ; "known_already")]
 fn tool_start_propagates_raw_input(pre_pending: bool) {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     if pre_pending {
         panel.tool_start(start("t1", BASH_TOOL_NAME));
     }
@@ -2526,11 +2628,11 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
 
 #[test]
 fn header_snapshot_stamps_gen_on_top_level() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5), None);
 
@@ -2541,11 +2643,11 @@ fn header_snapshot_stamps_gen_on_top_level() {
 
 #[test]
 fn live_snapshot_uses_panel_generation() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_snapshot("t1", rendered_snapshot(), None);
 
@@ -2632,14 +2734,14 @@ fn hide_click_expands_streaming_thinking() {
 
 #[test]
 fn hide_keeps_cached_thinking_as_indicator() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.thinking_delta("reasoning here");
     panel.flush();
     assert!(matches!(
@@ -2687,14 +2789,14 @@ fn full_config_renders_streaming_thinking() {
 
 #[test]
 fn hide_cached_thinking_persists_as_indicator() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     let lines: Vec<String> = (1..=7).map(|n| format!("cached line {n}")).collect();
     panel.thinking_delta(&lines.join("\n"));
     panel.flush();
@@ -2725,14 +2827,14 @@ fn hide_cached_thinking_persists_as_indicator() {
 
 #[test]
 fn hide_cached_thinking_click_expands() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.thinking_delta("hidden cached reasoning");
     panel.flush();
     let area = Rect::new(0, 0, 80, 12);
@@ -2755,14 +2857,14 @@ fn hide_cached_thinking_click_expands() {
 
 #[test]
 fn stream_reset_clears_thinking_expand_state() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.streaming_thinking.set_buffer("secret reasoning");
     let area = Rect::new(0, 0, 80, 10);
     render(&mut panel, 80, 10);
@@ -2793,14 +2895,14 @@ fn stream_reset_clears_thinking_expand_state() {
 #[test_case(0 ; "header")]
 #[test_case(2 ; "tail")]
 fn live_click_toggles_and_preserves_state_through_flush(thinking_lines: i64) {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel
         .streaming_thinking
         .set_buffer("one\ntwo\nthree\nfour\nfive\nsix");
@@ -2821,14 +2923,14 @@ fn live_click_toggles_and_preserves_state_through_flush(thinking_lines: i64) {
 
 #[test]
 fn global_thinking_actions_apply_to_current_and_future_blocks() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.thinking_delta("first");
     panel.end_thinking_block();
     panel.thinking_delta("second");
@@ -2855,14 +2957,14 @@ fn global_thinking_actions_apply_to_current_and_future_blocks() {
 
 #[test]
 fn collapsed_tail_shows_last_rows_live_and_settled() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 2,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel
         .streaming_thinking
         .set_buffer("first\n\nsecond\n\nthird\n\nfourth\n\nfifth");
@@ -2879,14 +2981,14 @@ fn collapsed_tail_shows_last_rows_live_and_settled() {
 #[test_case(false ; "settled")]
 #[test_case(true ; "live")]
 fn expanding_thinking_keeps_clicked_block_visible(live: bool) {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig {
             thinking_lines: 0,
             ..UiConfig::default()
         },
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel
         .streaming_thinking
         .set_buffer(&(0..30).map(|n| format!("line {n}\n\n")).collect::<String>());
@@ -3085,11 +3187,11 @@ fn reflow_runs_without_a_width_or_scroll_change() {
 
 #[test]
 fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
-    );
+    ));
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -3294,11 +3396,11 @@ fn theme_switch_repaints_highlighted_code() {
     let _guard = theme::theme_test_guard();
     let provider: Arc<dyn theme::ThemesProvider> = Arc::new(InMemoryThemesProvider::bundled());
     provider.install("dracula").unwrap();
-    let mut panel = MessagesPanel::new(
+    let mut panel = Shown::of(MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
         Arc::clone(&provider),
-    );
+    ));
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
@@ -3449,9 +3551,13 @@ fn wrapped_rows_stay_clear_of_the_gutter() {
     const WIDTH: u16 = 24;
     const HEIGHT: u16 = 24;
     const LONG: &str = "several words that wrap over more than a single row";
-    let mut panel = panel_with_msgs(&[LONG], WIDTH, HEIGHT);
-    panel.push(DisplayMessage::new(DisplayRole::User, LONG.into()));
-    panel.push(DisplayMessage::new(DisplayRole::Error, LONG.into()));
+    let mut panel = panel_with_tools(&[]);
+    panel.add(answer(LONG));
+    panel.add(Item::User {
+        text: LONG.into(),
+        pictures: 0,
+    });
+    panel.add(failure(LONG.into()));
     panel.tool_start(ToolStartEvent {
         summary: LONG.into(),
         ..start("t1", BASH_TOOL_NAME)
@@ -3505,10 +3611,11 @@ const TALL_FIRST: &str = "words that wrap once the terminal is a good deal narro
 
 /// A message that wraps when narrow, [`TALL_ROWS`] numbered rows, and a tool
 /// whose output is cut.
-fn tall_panel() -> MessagesPanel {
-    let mut panel = panel_with_msgs(&[TALL_FIRST], TALL_VIEW.width, TALL_VIEW.height);
+fn tall_panel() -> Shown {
+    let mut panel = panel_with_tools(&[]);
+    panel.add(answer(TALL_FIRST));
     let rows: Vec<_> = (0..TALL_ROWS).map(|row| format!("row {row}")).collect();
-    panel.push(DisplayMessage::new(DisplayRole::Error, rows.join("\n")));
+    panel.add(failure(rows.join("\n")));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     let mut tool = done("t1");
     tool.output = ToolOutput::Plain("cut\n".repeat(100).into());
