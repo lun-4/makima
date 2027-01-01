@@ -86,12 +86,12 @@ import pm.l4.ukai.lostWords
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.rows
 import pm.l4.ukai.shownTitle
+import pm.l4.ukai.thought
 
 private const val ASK_SHARE = 0.32f
 private const val WAITING_SHARE = 0.26f
 private const val WAITING_LINES = 2
 private const val RUNNING_LINES = 3
-private const val THOUGHT_LINES = 3
 /** The items before these are fetched while the reader is so near. */
 private const val NEAR_LINES = 8
 /** Beyond the end of any item. The list stops at its own end, but only if the item itself is there. */
@@ -456,13 +456,13 @@ private fun Waiting(thread: OpenThread, maxHeight: Dp) {
 
 @Composable
 private fun LiveThought(live: Live) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.padding(top = 6.dp)) { Alive(8.dp) }
-        Text(
-            live.thinking.trim().replace("**", "").lines().filter(String::isNotBlank).takeLast(THOUGHT_LINES).joinToString("\n"),
-            style = Look.small.copy(fontStyle = FontStyle.Italic),
-            color = Look.colors.dim,
-        )
+    val (thinker, lines) = live.thought
+    Column {
+        thinker?.let { Text(it, style = Look.label, color = Look.colors.dim) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.padding(top = 6.dp)) { Alive(8.dp) }
+            Text(lines, style = Look.small.copy(fontStyle = FontStyle.Italic), color = Look.colors.dim)
+        }
     }
 }
 
