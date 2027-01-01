@@ -25,7 +25,7 @@ makima.setup({
 
 ## What counts as a secret
 
-- **Your environment.** The values of variables with names like `*_KEY`, `*_TOKEN`, `*_SECRET` or `*_PASSWORD`. `extra_names` adds others: `extra_names = "BUILD_ID,DEPLOY_HOOK"`.
+- **Your environment.** The values of variables with names like `*_KEY`, `*_TOKEN`, `*_SECRET` or `*_PASSWORD`. `extra_names` adds others: `extra_names = "BUILD_ID,DEPLOY_HOOK"`. A value shorter than 8 characters is left alone even then.
 - **Assignments with such a name**, in `.env` files, JSON, YAML and code.
 - **Tokens with a known beginning**, like `sk-`, `ghp_`, `AKIA` or a JWT, and passwords in URLs.
 - **Private key blocks.**

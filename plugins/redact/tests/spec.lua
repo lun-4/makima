@@ -41,6 +41,7 @@ for _, text in ipairs({
   "PUBLIC_KEY=abcd1234efgh5678",
   "SSH_KEY=/home/me/.ssh/id_ed25519",
   "TOKEN=$GITHUB_TOKEN_2",
+  'API_KEY="${VAULT_API_KEY_1234}"',
   "MAX_TOKENS: 1234567890123456",
   '{"key": "abcd1234efgh5678"}',
   "commit 9171db1612aa00bb11cc22dd33ee44ff55667788",
@@ -99,6 +100,58 @@ case("a_secret_cannot_change_a_command", function()
   has(reason, "a shell would interpret")
 end)
 
+local DOLLAR_PASSWORD = "v9Kp$7NzQ2mR"
+
+for _, c in ipairs({
+  { "single_quoted", "DB_PASSWORD='" .. DOLLAR_PASSWORD .. "'" },
+  { "url", "postgres://app:" .. DOLLAR_PASSWORD .. "@db/main" },
+}) do
+  case("a_value_with_a_dollar_is_a_secret_too_" .. c[1], function()
+    local shown, secrets = hidden(c[2])
+    eq(shown:find(DOLLAR_PASSWORD, 1, true), nil, shown)
+    eq(secrets:reveal(shown), c[2])
+    local command, reason = secrets:reveal("echo " .. shown, true)
+    eq(command, nil)
+    has(reason, "a shell would interpret")
+  end)
+end
+
+case("a_value_with_a_dollar_is_a_secret_too_environment", function()
+  local secrets = redactor.new(KEY)
+  secrets:learn_environment({ DB_PASSWORD = DOLLAR_PASSWORD }, {})
+  local shown = secrets:hide("pw " .. DOLLAR_PASSWORD)
+  eq(shown:find(DOLLAR_PASSWORD, 1, true), nil, shown)
+  eq(secrets:reveal(shown), "pw " .. DOLLAR_PASSWORD)
+  eq(secrets:reveal(shown, true), nil)
+end)
+
+case("a_query_value_ends_at_the_next_parameter", function()
+  local url = "https://host.example/path?token=" .. SECRET .. "&page=2#top"
+  local shown, secrets = hidden(url)
+  eq(shown:sub(-#"&page=2#top"), "&page=2#top", shown)
+  eq(secrets:hide("echo " .. SECRET):find(SECRET, 1, true), nil)
+  eq(secrets:reveal("curl '" .. shown .. "'", true), "curl '" .. url .. "'")
+end)
+
+case("a_short_value_breaks_no_placeholder", function()
+  local secrets = redactor.new(KEY)
+  secrets:learn("API_KEY", SECRET)
+  -- A digit of the hash of the other placeholder, as a build number can be.
+  local short = secrets:hide(SECRET):sub(-3, -3)
+  secrets:learn("BUILD_ID", short)
+  local text = "line " .. short .. ": API_KEY=" .. SECRET .. " build " .. short
+  local shown = secrets:hide(text)
+  eq(shown:find(SECRET, 1, true), nil, shown)
+  eq(secrets:reveal(shown), text, "write")
+  eq(secrets:reveal(shown, true), text, "bash")
+end)
+
+case("a_short_listed_value_is_no_secret", function()
+  local secrets = redactor.new(KEY)
+  secrets:learn_environment({ BUILD_ID = "1" }, { BUILD_ID = true })
+  eq(#secrets.learned, 0)
+end)
+
 case("the_environment_is_known_from_the_start", function()
   local secrets = redactor.new(KEY)
   secrets:learn_environment({
@@ -107,7 +160,7 @@ case("the_environment_is_known_from_the_start", function()
     BUILD_ID = "listed by the user",
     EDITOR = "nvim",
   }, { BUILD_ID = true })
-  eq(#secrets.ordered, 2)
+  eq(#secrets.learned, 2)
   eq(secrets:hide(SECRET .. " listed by the user"):find("[^%w_ ]"), nil)
 end)
 

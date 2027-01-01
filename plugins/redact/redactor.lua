@@ -63,8 +63,16 @@ local MIN_VALUE_IN_CODE = 16
 local MIN_DIGITS_IN_CODE = 3
 local MIN_LETTERS_ONLY = 24
 
-local ASSIGNMENT = "%f[%w_]([%w_]+)([\"']?%s*[:=]=?%s*)[\"'`]?"
+local ASSIGNMENT = "%f[%w_]([%w_]+)([\"']?%s*[:=]=?%s*)([\"'`]?)"
 local VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\]+"
+-- A value in the query of a URL ends where the next parameter or the fragment
+-- begins.
+local QUERY_VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\&#]+"
+local QUERY_START = "[?&]"
+-- Outside single quotes, a value that expands something is a reference to a
+-- secret and not the secret itself: `$TOKEN`, `${TOKEN}`, `$(pass show x)`.
+local EXPANSION = "%$[%w_{(]"
+local LITERAL_QUOTE = "'"
 
 local KEY_BLOCK_BEGIN = "%-%-%-%-%-BEGIN [%u%d ]-PRIVATE KEY%-%-%-%-%-"
 local KEY_BLOCK_END = "%-%-%-%-%-END [%u%d ]-PRIVATE KEY%-%-%-%-%-"
@@ -119,7 +127,7 @@ local function is_path(value)
 end
 
 local function is_random(value, in_code)
-  if value:find(PREFIX, 1, true) or value:find("$", 1, true) or is_path(value) or not value:find("%a") then
+  if value:find(PREFIX, 1, true) or is_path(value) or not value:find("%a") then
     return false
   end
   local digits = count(value, "%d")
@@ -133,7 +141,7 @@ local Redactor = {}
 Redactor.__index = Redactor
 
 function M.new(key)
-  return setmetatable({ key = key, values = {}, placeholders = {}, ordered = {} }, Redactor)
+  return setmetatable({ key = key, values = {}, placeholders = {}, learned = {} }, Redactor)
 end
 
 function Redactor:placeholder(name, value)
@@ -151,19 +159,13 @@ function Redactor:learn(name, value)
   local placeholder = self:placeholder(name, value)
   self.placeholders[value] = placeholder
   self.values[placeholder] = value
-  -- The longest first, or a secret inside another one would leave the rest of
-  -- that one behind.
-  local at = 1
-  while self.ordered[at] and #self.ordered[at] >= #value do
-    at = at + 1
-  end
-  table.insert(self.ordered, at, value)
+  self.learned[#self.learned + 1] = value
 end
 
 -- Learns the variables in {environ} that hold secrets.
 function Redactor:learn_environment(environ, extra_names)
   for name, value in pairs(environ) do
-    local known = extra_names[name] and value ~= ""
+    local known = extra_names[name] and #value >= MIN_VALUE
     local random = is_random(value, false) or (#value >= MIN_LETTERS_ONLY and value:match("^%a+$") ~= nil)
     if known or (M.is_secret_name(name) and random) then
       self:learn(name, value)
@@ -174,7 +176,7 @@ end
 function Redactor:learn_assignments(text)
   local at = 1
   while true do
-    local _, stop, name, separator = text:find(ASSIGNMENT, at)
+    local start, stop, name, separator, quote = text:find(ASSIGNMENT, at)
     if not stop then
       return
     end
@@ -182,9 +184,11 @@ function Redactor:learn_assignments(text)
     -- assignment: `https://host?token=...`.
     at = stop + 1
     if M.is_secret_name(name) then
-      local value = text:match(VALUE_CHARS, at)
+      local in_query = separator == "=" and quote == "" and text:sub(start - 1, start - 1):match(QUERY_START)
+      local value = text:match(in_query and QUERY_VALUE_CHARS or VALUE_CHARS, at)
       local in_code = separator ~= "=" or name:find("%l") ~= nil
-      if value and is_random(value, in_code) then
+      local expands = value and quote ~= LITERAL_QUOTE and text:sub(at, at + #value):find(EXPANSION)
+      if value and not expands and is_random(value, in_code) then
         self:learn(name, value)
       end
     end
@@ -212,37 +216,33 @@ function Redactor:learn_tokens(text)
   end
 end
 
--- {text} without its private keys. One that is cut off counts up to the end.
--- The lines can have numbers in front, so a block is not kept to be put back.
-function Redactor:hide_key_blocks(text)
-  local start = text:find(KEY_BLOCK_BEGIN)
-  if not start then
+-- {text} with a placeholder for every known value in it. Only what {text}
+-- holds is replaced, never a placeholder that took the place of another value:
+-- a value can be as short as `1`, and would break every placeholder with one.
+-- Where two overlap, the one that begins first wins, and of two that begin
+-- together the longer, or the rest of it would stay behind.
+function Redactor:hide_values(text)
+  local spans = {}
+  for _, value in ipairs(self.learned) do
+    local start, stop = text:find(value, 1, true)
+    while start do
+      spans[#spans + 1] = { start, stop, self.placeholders[value] }
+      start, stop = text:find(value, stop + 1, true)
+    end
+  end
+  if #spans == 0 then
     return text
   end
+  table.sort(spans, function(a, b)
+    return a[1] < b[1] or (a[1] == b[1] and a[2] > b[2])
+  end)
   local pieces, at = {}, 1
-  while start do
-    local _, stop = text:find(KEY_BLOCK_END, start)
-    stop = stop or #text
-    pieces[#pieces + 1] = text:sub(at, start - 1)
-    pieces[#pieces + 1] = self:placeholder(KEY_BLOCK_NAME, text:sub(start, stop))
-    at = stop + 1
-    start = text:find(KEY_BLOCK_BEGIN, at)
-  end
-  pieces[#pieces + 1] = text:sub(at)
-  return table.concat(pieces)
-end
-
-local function replace_all(text, old, new)
-  local start, stop = text:find(old, 1, true)
-  if not start then
-    return text
-  end
-  local pieces, at = {}, 1
-  while start do
-    pieces[#pieces + 1] = text:sub(at, start - 1)
-    pieces[#pieces + 1] = new
-    at = stop + 1
-    start, stop = text:find(old, at, true)
+  for _, span in ipairs(spans) do
+    if span[1] >= at then
+      pieces[#pieces + 1] = text:sub(at, span[1] - 1)
+      pieces[#pieces + 1] = span[3]
+      at = span[2] + 1
+    end
   end
   pieces[#pieces + 1] = text:sub(at)
   return table.concat(pieces)
@@ -253,13 +253,22 @@ function Redactor:learn_from(text)
   self:learn_tokens(text)
 end
 
--- {text} with a placeholder for every secret known so far.
+-- {text} with a placeholder for every secret known so far, and without its
+-- private keys. A key that is cut off counts up to the end. The lines can have
+-- numbers in front, so a block is not kept to be put back.
 function Redactor:hide(text)
-  text = self:hide_key_blocks(text)
-  for _, value in ipairs(self.ordered) do
-    text = replace_all(text, value, self.placeholders[value])
+  local pieces, at = {}, 1
+  local start = text:find(KEY_BLOCK_BEGIN)
+  while start do
+    local _, stop = text:find(KEY_BLOCK_END, start)
+    stop = stop or #text
+    pieces[#pieces + 1] = self:hide_values(text:sub(at, start - 1))
+    pieces[#pieces + 1] = self:placeholder(KEY_BLOCK_NAME, text:sub(start, stop))
+    at = stop + 1
+    start = text:find(KEY_BLOCK_BEGIN, at)
   end
-  return text
+  pieces[#pieces + 1] = self:hide_values(text:sub(at))
+  return table.concat(pieces)
 end
 
 -- {text} with its secrets back, or nil and why one of them stays out. In a
