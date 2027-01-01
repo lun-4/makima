@@ -11,6 +11,12 @@ local M = {}
 -- The largest transcript we are willing to read into Lua memory (see the
 -- plugin's memory cap). Listing never reads bodies, so this only gates import.
 M.MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
+-- The skill folders of other agents that makima does not read by itself: under
+-- the home directory, and under each folder of the project.
+M.SKILL_DIRS = {
+  global = { ".omp/agent/skills", ".codex/skills", ".copilot/skills" },
+  project = { ".github/skills", ".codex/skills", ".cursor/skills" },
+}
 
 local function home()
   return makima.uv.os_homedir()
@@ -600,12 +606,23 @@ function M.already_loaded_rules(cwd)
 end
 
 -- Skills shipped by Claude Code marketplace plugins, deduplicated by name
--- (first wins). Every harness's own `skills/` directory is read in place by the
--- skill plugin, so copying those would only leave stale duplicates.
-function M.skills()
+-- (first wins). With `with_dirs`, also those in the other agents' own skill
+-- folders, which the skill plugin reads in place only while the `skills` kind
+-- is on: copying them then would only leave stale duplicates.
+function M.skills(cwd, with_dirs)
   local out = {}
   local seen = {}
   local h = home()
+  if with_dirs then
+    for _, root in ipairs(ancestors(cwd)) do
+      for _, rel in ipairs(M.SKILL_DIRS.project) do
+        scan_skills(join(root, rel), out, seen)
+      end
+    end
+    for _, rel in ipairs(h and M.SKILL_DIRS.global or {}) do
+      scan_skills(join(h, rel), out, seen)
+    end
+  end
   if h then
     local installed = read_json(join(h, ".claude", "plugins", "installed_plugins.json"))
     if installed and type(installed.plugins) == "table" then

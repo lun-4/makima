@@ -17,10 +17,12 @@ A skill is a directory with a `SKILL.md` inside. Makima looks for them every tim
 
 1. The builtin skills (`makima-plugin-dev` and `skill-creator` when enabled, plus the hidden `init`)
 2. `~/.config/makima/skills/` (Windows: `%APPDATA%\makima\skills\`)
-3. `~/.omp/agent/skills/`, `~/.codex/skills/`, `~/.copilot/skills/`, `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/`
-4. In your project, walking from the current directory up to the `.git` root, at each step: `.github/skills/`, `.codex/skills/`, `.cursor/skills/`, `.makima/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/`
+3. `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/`
+4. In your project, walking from the current directory up to the `.git` root, at each step: `.makima/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/`
 
-So project skills beat personal ones, and a skill at the repo root beats one with the same name deeper down. The other agents' dirs are there so skills you already wrote for them [keep working](/docs/inherit/).
+So project skills beat personal ones, and a skill at the repo root beats one with the same name deeper down. The `.claude`, `.opencode` and `.agents` dirs are there so skills you already wrote for other agents keep working. Turn on `skills` in [`plugins.inherit`](/docs/inherit/#what-you-can-turn-on) to add those of oh-my-pi, Codex, Copilot and Cursor, below Makima's own at each step.
+
+A plugin adds folders of its own by wrapping the `skill.dirs` slot, which returns `{ global = {...}, project = {...} }`.
 
 Only `SKILL.md` is read. If you want extra notes, put them in files next to it and link them from the body, like `./notes.md`.
 

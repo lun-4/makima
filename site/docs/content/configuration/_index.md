@@ -302,9 +302,11 @@ makima.setup({
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `memories` | boolean | `true` | - | At launch, import the memories Claude Code and oh-my-pi keep for this project. |
-| `rules` | boolean | `true` | - | Add the global instruction files of other coding agents to the system prompt. |
-| `sessions` | boolean | `true` | - | At launch, import this project's conversations from other coding agents. |
+| `mcp` | boolean | `false` | - | At startup, connect the MCP servers other coding agents have in your home directory. |
+| `memories` | boolean | `false` | - | At launch, import the memories Claude Code and oh-my-pi keep for this project. |
+| `rules` | boolean | `false` | - | Add the global instruction files of other coding agents to the system prompt. |
+| `sessions` | boolean | `false` | - | At launch, import this project's conversations from other coding agents. |
+| `skills` | boolean | `false` | - | Offer the skills in the skill folders of other coding agents. |
 
 ### `plugins.read`
 

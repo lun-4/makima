@@ -3,12 +3,14 @@
 -- .gemini, .codex, .cline, .github (Copilot), VS Code workspace storage and
 -- oh-my-pi.
 --
--- Most of it needs no command. Global rules join the system prompt from where
--- they are, and once per launch this project's conversations and memories are
--- converted into makima's own stores. Skills and MCP servers are also read in
--- place, by the skill plugin and the MCP client. `/inherit` covers the rest by
--- copying it into makima's own files. The model has no tool for this: what it
--- could add, like an MCP server a repository ships, is for the user to decide.
+-- Nothing is taken unless the user turns its kind on in `plugins.inherit`.
+-- Then global rules join the system prompt from where they are, and once per
+-- launch this project's conversations and memories are converted into makima's
+-- own stores. Skills and MCP servers are read in place, by the skill plugin
+-- through its `skill.dirs` slot and by the MCP client, which reads `mcp`
+-- itself. `/inherit` copies what the user asks for into makima's own files.
+-- The model has no tool for this: what it could add, like an MCP server a
+-- repository ships, is for the user to decide.
 
 local H = require("inherit_helpers")
 local T = require("inherit_transcripts")
@@ -28,10 +30,31 @@ local LEDGER_FILE = "inherit.json"
 local MAX_NAMED_SESSIONS = 3
 
 local options = makima.api.register_options({
-  memories = { default = true, desc = "At launch, import the memories Claude Code and oh-my-pi keep for this project." },
-  rules = { default = true, desc = "Add the global instruction files of other coding agents to the system prompt." },
-  sessions = { default = true, desc = "At launch, import this project's conversations from other coding agents." },
+  mcp = {
+    default = false,
+    desc = "At startup, connect the MCP servers other coding agents have in your home directory.",
+  },
+  memories = {
+    default = false,
+    desc = "At launch, import the memories Claude Code and oh-my-pi keep for this project.",
+  },
+  rules = { default = false, desc = "Add the global instruction files of other coding agents to the system prompt." },
+  sessions = { default = false, desc = "At launch, import this project's conversations from other coding agents." },
+  skills = { default = false, desc = "Offer the skills in the skill folders of other coding agents." },
 })
+
+if options.skills then
+  makima.api.set_slot("skill.dirs", function(prev)
+    local dirs = prev()
+    -- First, so makima's own folders win on a name.
+    for kind, rels in pairs(H.SKILL_DIRS) do
+      for i, rel in ipairs(rels) do
+        table.insert(dirs[kind], i, rel)
+      end
+    end
+    return dirs
+  end)
+end
 
 local function announce(msg)
   makima.notify(msg)
@@ -381,7 +404,7 @@ local function build_plan(cwd)
   end)
   return {
     rules = rules,
-    skills = H.skills(),
+    skills = H.skills(cwd, not options.skills),
     mcp = mcp,
     memories = H.memories(cwd),
     conversations = H.list_conversations(cwd),
@@ -568,8 +591,8 @@ local function run_picker(cwd)
   local plan = build_plan(cwd)
   local items = {
     { label = "Rules (" .. #plan.rules .. ")", detail = "foreign rule files makima does not load itself" },
-    { label = "Skills (" .. #plan.skills .. ")", detail = "SKILL.md trees from Claude Code plugins" },
-    { label = "MCP servers (" .. #plan.mcp .. ")", detail = "append to ~/.config/makima/mcp.toml" },
+    { label = "Skills (" .. #plan.skills .. ")", detail = "copy into this project's .claude/skills" },
+    { label = "MCP servers (" .. #plan.mcp .. ")", detail = "take them over: append to ~/.config/makima/mcp.toml" },
     {
       label = "Memories (" .. #plan.memories .. ")",
       detail = "what Claude Code and oh-my-pi remember of this project",

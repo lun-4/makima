@@ -11,22 +11,23 @@ local parse_bool = helpers.parse_bool
 
 local MAKIMA_SKILL_DIR = ".makima/skills"
 local PROJECT_SKILL_DIRS = {
-  ".github/skills",
-  ".codex/skills",
-  ".cursor/skills",
   MAKIMA_SKILL_DIR,
   ".claude/skills",
   ".opencode/skills",
   ".agents/skills",
 }
 local GLOBAL_SKILL_DIRS = {
-  ".omp/agent/skills",
-  ".codex/skills",
-  ".copilot/skills",
   ".claude/skills",
   ".config/opencode/skills",
   ".agents/skills",
 }
+
+-- Where skills are looked for, under the home directory and under each folder
+-- of the project, lowest precedence first. Another plugin adds folders by
+-- wrapping this slot, as inherit does for the other coding agents.
+local skill_dirs = makima.api.declare_slot("skill.dirs", function()
+  return { global = table.clone(GLOBAL_SKILL_DIRS), project = table.clone(PROJECT_SKILL_DIRS) }
+end)
 
 local function scan_skill_dir(dir, skills)
   local entries = makima.fs.dir(dir)
@@ -131,16 +132,17 @@ local function discover_skills(cwd)
     scan_skill_dir(makima.fs.joinpath(config, "skills"), skills)
   end
 
+  local dirs = skill_dirs()
   local home = makima.uv.os_homedir()
   if home then
-    for _, rel in ipairs(GLOBAL_SKILL_DIRS) do
+    for _, rel in ipairs(dirs.global) do
       scan_skill_dir(makima.fs.joinpath(home, rel), skills)
     end
   end
 
   local no_project = makima.env.no_project()
   for _, ancestor in ipairs(find_project_ancestors(cwd)) do
-    for _, rel in ipairs(PROJECT_SKILL_DIRS) do
+    for _, rel in ipairs(dirs.project) do
       if not (no_project and rel == MAKIMA_SKILL_DIR) then
         scan_skill_dir(makima.fs.joinpath(ancestor, rel), skills)
       end
