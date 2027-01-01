@@ -26,7 +26,8 @@ use ukai_core_host::{
     RevokeAction, SessionAction, SourceAnswer, Time, View, Written,
 };
 use ukai_protocol::{
-    CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo, REVOKED_THREADS_GO_ON,
+    CopyPlan, EntryInfo, EntryState, Invitation, KEPT_ENROLL_AGAIN, PluginsInfo,
+    REVOKED_THREADS_GO_ON,
 };
 
 use makima_ui::app::REWIND_WARNING;
@@ -1967,6 +1968,7 @@ fn a_selected_copy_says_where_it_came_from() {
 }
 
 fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
+    let keeps = fates.iter().any(|(_, is_kept)| *is_kept);
     let fates = fates.iter().map(|(key, is_kept)| Fate {
         key: (*key).to_owned(),
         label: format!("Keep {key}"),
@@ -1977,6 +1979,7 @@ fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
         name: "desk".to_owned(),
         fates: fates.collect(),
         goes_on: REVOKED_THREADS_GO_ON.to_owned(),
+        after_keeping: keeps.then(|| KEPT_ENROLL_AGAIN.to_owned()),
         is_asking,
     }))
 }
@@ -1993,6 +1996,9 @@ fn a_revocation_asks_what_happens_to_the_others() {
     assert!(shown.contains("Revoke desk?"), "{shown}");
     assert!(shown.contains("Keep tablet") && shown.contains("Keep camera"));
     assert!(shown.contains(REVOKED_THREADS_GO_ON), "{shown}");
+    for sentence in KEPT_ENROLL_AGAIN.split_inclusive(". ") {
+        assert!(shown.contains(sentence.trim_end()), "{shown}");
+    }
     screen.key(KeyCode::Down);
     screen.keys(" ");
     let key = "camera".to_owned();

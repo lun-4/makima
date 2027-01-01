@@ -16,9 +16,9 @@ use makima_ui::format_size;
 use ukai_client::{Client, ClientError, Failure, dirs};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
-    Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact, StartedThread, ThreadInfo,
-    ThreadState, TransferState, ask,
+    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, KEPT_ENROLL_AGAIN, Message,
+    NewThread, NodeInfo, Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact,
+    StartedThread, ThreadInfo, ThreadState, TransferState, ask,
 };
 use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
@@ -557,6 +557,9 @@ fn impact_lines(
         format!("  revoked by what goes: {}: {fate}", named(id))
     }));
     lines.push(REVOKED_THREADS_GO_ON.to_owned());
+    if impact.introduced.iter().any(|id| keep.contains(id)) {
+        lines.push(KEPT_ENROLL_AGAIN.to_owned());
+    }
     lines
 }
 
@@ -807,6 +810,7 @@ mod tests {
     use makima_cli::{ALREADY_SERVING_ERR, prepare_serve};
     use makima_store_remote::{RemoteStore, discovery};
     use smol::channel;
+    use test_case::test_case;
     use ukai_client::find;
     use ukai_daemon::{Network, Web};
 
@@ -872,6 +876,20 @@ mod tests {
         assert_eq!(lines[2], REVOKED_THREADS_GO_ON);
         assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
         assert!(!node_line(&nodes[0]).contains('\n'));
+    }
+
+    #[test_case(&[], None ; "nothing_kept")]
+    #[test_case(&["b"], Some(KEPT_ENROLL_AGAIN) ; "one_kept")]
+    fn a_kept_machine_is_said_to_need_another_enrollment(keep: &[&str], last: Option<&str>) {
+        let nodes = [named("a", "laptop"), named("b", "desk")];
+        let impact = RevocationImpact {
+            introduced: vec!["b".to_owned()],
+            revoked: Vec::new(),
+        };
+        let keep: Vec<String> = keep.iter().map(|id| (*id).to_owned()).collect();
+        let lines = impact_lines("a", &impact, &keep, &[], &nodes);
+        let last = last.unwrap_or(REVOKED_THREADS_GO_ON);
+        assert_eq!(lines.last().map(String::as_str), Some(last));
     }
 
     #[test]

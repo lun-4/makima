@@ -105,6 +105,8 @@ export type Invitation = { ticket: string; phone_ticket: string; url: string | n
 
 export const REVOKED_THREADS_GO_ON = "Threads that it started go on until stopped.";
 
+export const KEPT_ENROLL_AGAIN = "A machine that you keep and that came in only through this one shows as offline. Enroll it again: `makima ukai invite` here, `makima ukai enroll <TICKET>` there.";
+
 export type RevocationImpact = { introduced: Array<string>; revoked: Array<string> };
 
 export type ProjectInfo = { id: string; name: string; primary: Place; copies: Array<CopyInfo>; missing: Array<string> };
