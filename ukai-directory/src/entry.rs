@@ -132,7 +132,7 @@ pub enum Key {
     Revocation {
         node: NodeId,
     },
-    /// The author came in with a ticket of `node`, or found back to the others through it.
+    /// The author came in with a ticket of `node`.
     Anchor {
         node: NodeId,
     },

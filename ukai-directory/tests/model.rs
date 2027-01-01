@@ -115,9 +115,7 @@ impl Said {
     fn rank(&self) -> (u64, Option<EntryHash>) {
         (self.time, self.hash)
     }
-}
 
-impl Said {
     fn with(nodes: Nodes) -> Self {
         Self {
             with: nodes,
@@ -191,7 +189,6 @@ impl Facts {
         self.0.contains_key(&(by, verb, about))
     }
 
-    /// Whom `node` came in through, unless somebody who is `out` asked for that.
     /// The steps that somebody whom I `met` took and that are open to me, and whether they lead to
     /// a phone.
     fn steps<'a>(&'a self, met: &'a Met) -> impl Iterator<Item = (usize, bool)> + 'a {
