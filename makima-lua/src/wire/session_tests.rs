@@ -83,11 +83,19 @@ impl Fixture {
     }
 
     fn open(&self, id: &str) -> Open {
+        self.open_after(id, [])
+    }
+
+    /// Opens {id} with {queued} waiting for the worker, which takes them in one go.
+    fn open_after(&self, id: &str, queued: impl IntoIterator<Item = AgentEvent>) -> Open {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let root =
             smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
                 .unwrap();
         let (stream, raw) = flume::unbounded();
+        for event in queued {
+            stream.send(envelope(event)).unwrap();
+        }
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
         let client =
             TypedClient::from(smol::block_on(self.port.open_for_test(id.into(), source)).unwrap());
@@ -506,11 +514,9 @@ fn only_warm_buffers_are_followed() {
 #[test]
 fn queued_deltas_of_one_reply_arrive_as_one() {
     let fixture = Fixture::new();
-    let open = fixture.open(SESSION);
-    for text in ["a", "b"] {
-        open.send(AgentEvent::TextDelta { text: text.into() });
-    }
-    open.send(AgentEvent::ThinkingDelta { text: "c".into() });
+    let text = |text: &str| AgentEvent::TextDelta { text: text.into() };
+    let thinking = AgentEvent::ThinkingDelta { text: "c".into() };
+    let open = fixture.open_after(SESSION, [text("a"), text("b"), thinking]);
     assert!(matches!(open.next().event, AgentEvent::TextDelta { text } if text == "ab"));
     assert!(matches!(open.next().event, AgentEvent::ThinkingDelta { text } if text == "c"));
     assert!(open.client.is_empty());
