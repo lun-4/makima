@@ -94,19 +94,20 @@ function Install-Makima([string]$Tag) {
             Write-Err "failed to install to $dest (try running as Administrator or set MAKIMA_INSTALL_DIR): $_"
         }
 
-        # An older release has none.
+        Write-Host "$Binary $Tag installed to $dest"
+        Add-ToUserPath -Dir $InstallDir
+
+        # An older release has none. A ukai daemon that runs keeps its file, and makima works without it.
         $second = Join-Path $tmp $SecondName
         if (Test-Path -LiteralPath $second) {
             $secondDest = Join-Path $InstallDir $SecondName
             try {
                 Move-Item -LiteralPath $second -Destination $secondDest -Force
             } catch {
-                Write-Err "failed to install to $secondDest (is a ukai daemon running? stop it first): $_"
+                # Under `irm | iex`, exit would close the user's shell along with the message.
+                throw "$Binary is installed, but $second could not be moved to ${secondDest}: $_ (a ukai daemon that runs keeps its file: stop it and run this again)"
             }
         }
-
-        Write-Host "$Binary $Tag installed to $dest"
-        Add-ToUserPath -Dir $InstallDir
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

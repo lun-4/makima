@@ -2,7 +2,6 @@
 
 mod copies;
 mod plugins;
-mod renewal;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,10 +29,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile, LaunchRequest, LaunchSpec,
-    NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE, NativeSpawner, Network, NoDaemon, OWNER_ONLY,
-    Options, PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError,
-    TICKET_LIFETIME, TOO_OLD, Web, WorkerOptions, find, is_there,
+    Address, BAD_SECRET, BUSY, CUT_OFF, Client, ClientError, Daemon, DaemonFile, LaunchRequest,
+    LaunchSpec, MACHINE_TICKET, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE,
+    NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options, PATIENCE, PHONE_TICKET, PluginLimits,
+    PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME, TOO_OLD, Web,
+    WorkerOptions, find, is_there,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -46,7 +46,7 @@ use ukai_store::{OwnedSession, UkaiStore};
 const ELSEWHERE: &str = "elsewhere";
 const CLIENT: &str = "test";
 /// How nodes talk to each other.
-const PEER_VERSION: u32 = 3;
+const PEER_VERSION: u32 = 4;
 const VERSION: &str = "1.2.3";
 const SESSION: &str = "CiH9VbhdECTNHWhseYhXf";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
@@ -68,7 +68,6 @@ struct Machine {
 
 struct Running {
     address: Address,
-    has_lost_others: bool,
     learn: flume::Sender<Address>,
     stop: flume::Sender<()>,
     thread: JoinHandle<()>,
@@ -146,7 +145,6 @@ impl Machine {
             },
         })?;
         let address = daemon.address();
-        let has_lost_others = daemon.has_lost_others();
         let (learn, learned) = flume::unbounded();
         let (stop, stopped) = flume::bounded::<()>(0);
         let thread = thread::spawn(move || {
@@ -161,7 +159,6 @@ impl Machine {
         });
         Ok(Running {
             address,
-            has_lost_others,
             learn,
             stop,
             thread,
@@ -510,9 +507,13 @@ fn sees_online(client: &mut Client, other: &str, online: bool) -> bool {
         .any(|node| node.id == other && node.online == online)
 }
 
+fn invitation(client: &mut Client) -> Invitation {
+    client.request(&Request::Invite {}).unwrap()
+}
+
+/// For a machine.
 fn ticket(client: &mut Client) -> String {
-    let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
-    invitation.ticket
+    invitation(client).ticket
 }
 
 fn enroll(client: &mut Client, ticket: &str) -> Result<Value, ClientError> {
@@ -623,10 +624,14 @@ impl Actor {
         let body = Body::Node(Node {
             name: "actor".to_owned(),
             introduced_by: node,
-            client_only: false,
             asked_by: None,
         });
         self.write(Key::Node { node }, body)
+    }
+
+    /// What it signed that it is.
+    fn kind(&self, client_only: bool) -> SignedEntry {
+        self.write(Key::Kind, Body::Kind { client_only })
     }
 }
 
@@ -639,8 +644,10 @@ fn hear(link: &Link) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-fn hello(secret: Option<&str>) -> Value {
-    json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret })
+/// Of a machine.
+fn hello(actor: &Actor, secret: Option<&str>) -> Value {
+    let kind = actor.kind(false);
+    json!({ "type": "hello", "version": PEER_VERSION, "name": "actor", "secret": secret, "kind": kind })
 }
 
 #[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there, then enroll it again" ; "the other one")]
@@ -654,7 +661,7 @@ fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
         let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
         let link = issuer.net.links().recv().unwrap();
         hear(&link);
-        let mut hello = hello(None);
+        let mut hello = hello(&issuer, None);
         hello["version"] = json!(version);
         say(&link, &hello);
         enrolling.join().unwrap().unwrap_err()
@@ -686,7 +693,7 @@ fn revocations_pass_between_versions() {
         link
     };
     let ticket = ticket(&mut at_desk);
-    let link = meet(&hello(Some(copies::secret_of(&ticket))));
+    let link = meet(&hello(&actor, Some(copies::secret_of(&ticket))));
     say(
         &link,
         &json!({ "type": "entries", "entries": [actor.entry()] }),
@@ -696,10 +703,11 @@ fn revocations_pass_between_versions() {
     drop(link);
     wait_until(&mut at_desk, |client| sees_online(client, &id, false));
 
-    let mut other = hello(None);
+    let mut other = hello(&actor, None);
     other["version"] = json!(PEER_VERSION + 1);
     let link = meet(&other);
-    let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }]);
+    let hash = "00".repeat(32);
+    let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }, hash]);
     say(&link, &json!({ "type": "from_the_future" }));
     say(&link, &json!({ "type": "digest", "digest": [unknown] }));
     while hear(&link)["type"] != "entries" {}
@@ -744,7 +752,7 @@ fn a_machine_that_is_too_old_is_told_so_and_hears_nothing() {
     let ticket = ticket(&mut at_desk);
     for secret in [None, Some(copies::secret_of(&ticket))] {
         let link = actor.dial(&desk_up);
-        let mut old = hello(secret);
+        let mut old = hello(&actor, secret);
         old["version"] = json!(PEER_VERSION - 1);
         say(&link, &old);
         assert_eq!(hear(&link)["type"], "hello");
@@ -772,8 +780,8 @@ fn nobody_enrolls_with_a_phone(says_so: bool) {
         let enrolling = scope.spawn(|| enroll(&mut at_laptop, &ticket));
         let link = phone.net.links().recv().unwrap();
         hear(&link);
-        let mut hello = hello(None);
-        hello["client_only"] = json!(says_so);
+        let mut hello = hello(&phone, None);
+        hello["kind"] = json!(phone.kind(says_so));
         say(&link, &hello);
         assert_eq!(hear(&link)["reason"], NO_MACHINE);
         enrolling.join().unwrap().unwrap_err()
@@ -972,41 +980,80 @@ fn a_message_that_is_stuck_does_not_hold_up_the_news_of_other_machines() {
     }
 }
 
-/// Nothing in a ticket says for which of the two it is.
+/// An invitation has a code for a phone and one for a machine, and whichever is used spends both.
 #[test]
-fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
+fn a_phone_and_a_machine_come_in_with_one_invitation() {
     let (desk, laptop) = (Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
     let answer = |phone: &Actor, ticket: &str| {
         let link = phone.dial(&desk_up);
-        let mut hello = hello(Some(copies::secret_of(ticket)));
-        hello["client_only"] = json!(true);
+        let mut hello = hello(phone, Some(copies::secret_of(ticket)));
+        hello["kind"] = json!(phone.kind(true));
         say(&link, &hello);
         assert_eq!(hear(&link)["type"], "hello");
         hear(&link)
     };
-    let used = ticket(&mut at_desk);
+    let used = invitation(&mut at_desk);
     let phone = Actor::new(9);
-    assert_eq!(answer(&phone, &used)["type"], "welcome");
+    assert_eq!(answer(&phone, &used.phone_ticket)["type"], "welcome");
     let id = phone.node();
     let is_phone = |node: &NodeInfo| node.id == id && node.client_only;
     assert!(nodes(&mut at_desk).iter().any(is_phone));
-    let refused = enroll(&mut at_laptop, &used).unwrap_err().to_string();
+    let refused = enroll(&mut at_laptop, &used.ticket)
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains(BAD_SECRET), "{refused}");
 
-    let next = ticket(&mut at_desk);
-    enroll(&mut at_laptop, &format!("makima ukai enroll {next}\n")).unwrap();
-    let late = ticket(&mut at_desk);
+    let next = invitation(&mut at_desk);
+    enroll(&mut at_laptop, &format!("{}\n", next.command())).unwrap();
+    let late = invitation(&mut at_desk);
     let lifetime = TICKET_LIFETIME.as_millis() as u64;
     desk.clock.fetch_add(lifetime, Ordering::Relaxed);
     let other = Actor::new(8);
-    for ticket in [next, late] {
-        assert_eq!(answer(&other, &ticket)["reason"], BAD_SECRET);
+    for invitation in [next, late] {
+        assert_eq!(
+            answer(&other, &invitation.phone_ticket)["reason"],
+            BAD_SECRET
+        );
     }
     drop((phone, other, at_desk, at_laptop));
     desk_up.stop();
     laptop_up.stop();
+}
+
+/// Whichever of the two the desk takes first gets in, and the other is refused.
+#[test]
+fn a_phone_and_a_machine_that_use_one_invitation_at_once_are_not_both_let_in() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(&mut at_desk);
+    let (phone, machine) = (Actor::new(9), Actor::new(8));
+    let links = [(&phone, &phone_ticket, true), (&machine, &ticket, false)].map(
+        |(actor, ticket, is_phone)| {
+            let mut hello = hello(actor, Some(copies::secret_of(ticket)));
+            hello["kind"] = json!(actor.kind(is_phone));
+            (actor.dial(&desk_up), hello)
+        },
+    );
+    for (link, hello) in &links {
+        say(link, hello);
+    }
+    let answers = links.each_ref().map(|(link, _)| {
+        assert_eq!(hear(link)["type"], "hello");
+        hear(link)
+    });
+    let welcomed = answers.iter().filter(|answer| answer["type"] == "welcome");
+    assert_eq!(welcomed.count(), 1, "{answers:?}");
+    let refused = answers.iter().find(|answer| answer["type"] == "refused");
+    assert_eq!(refused.unwrap()["reason"], BAD_SECRET, "{answers:?}");
+    assert_eq!(nodes(&mut at_desk).len(), 2);
+    drop((links, phone, machine, at_desk));
+    desk_up.stop();
 }
 
 /// A session comes with the environment of a shell, which a phone must not choose.
@@ -1014,14 +1061,14 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
 fn only_the_owner_hands_a_session_over() {
     let desk = Machine::new();
     let (desk_up, mut at_desk) = desk.up();
-    let ticket = ticket(&mut at_desk);
+    let ticket = invitation(&mut at_desk).phone_ticket;
     let phone = Actor::new(9);
     let link = phone.dial(&desk_up);
-    let mut greeting = hello(Some(copies::secret_of(&ticket)));
-    greeting["client_only"] = json!(true);
+    let mut greeting = hello(&phone, Some(copies::secret_of(&ticket)));
+    greeting["kind"] = json!(phone.kind(true));
     say(&link, &greeting);
     assert_eq!(hear(&link)["type"], "hello");
-    let device_token = hear(&link)["device_token"].as_str().unwrap().to_owned();
+    assert_eq!(hear(&link)["type"], "welcome");
     say(&link, &json!({ "type": "welcome" }));
 
     let may_take = Request::MayTakeThread {
@@ -1035,20 +1082,11 @@ fn only_the_owner_hands_a_session_over() {
             first: FirstRun::default(),
         }),
     };
-    let hello = |token: String| Hello {
-        protocol_version: PROTOCOL_VERSION,
-        token,
-        client: CLIENT.to_owned(),
-        ignores_pushes: true,
-        replaces: None,
-    };
-    let port = find(&desk.state()).unwrap().port;
-    let mut with_device_token = Client::connect_with(port, &hello(device_token)).unwrap();
     let mut stream = link.streams.open().recv().unwrap().unwrap();
-    let hello = json!({ "method": HELLO, "params": hello(String::new()) });
+    let hello = json!({ "method": HELLO, "params": hello_with("") });
     let asked = [&may_take, &take].map(|request| json!(request));
     writeln!(stream.writer, "{}", json!({ "type": "client" })).unwrap();
-    for (id, mut request) in [hello].into_iter().chain(asked).enumerate() {
+    for (id, mut request) in [hello].into_iter().chain(asked.clone()).enumerate() {
         request["jsonrpc"] = json!("2.0");
         request["id"] = json!(id);
         writeln!(stream.writer, "{request}").unwrap();
@@ -1058,30 +1096,81 @@ fn only_the_owner_hands_a_session_over() {
         .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
         .filter(|message| message.get("id").is_some());
     assert!(answers.next().unwrap()["result"].is_object());
-    for request in [&may_take, &take] {
-        let over_iroh = answers.next().unwrap();
+    for over_iroh in answers.by_ref().take(asked.len()) {
         assert_eq!(over_iroh["error"]["message"], OWNER_ONLY, "{over_iroh}");
-        let refused = with_device_token.request::<Value>(request).unwrap_err();
-        assert_eq!(refused.to_string(), OWNER_ONLY);
     }
 
     at_desk.request::<Value>(&may_take).unwrap();
-    drop((answers, with_device_token, link, phone, at_desk));
+    drop((answers, link, phone, at_desk));
     desk_up.stop();
 }
 
-/// Wherever the newcomer is cut off, it gets in with the ticket that it has.
-#[test_case(0 ; "before its hello was answered")]
-#[test_case(1 ; "before it was welcomed")]
-#[test_case(2 ; "before it knew the directory")]
-fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
+/// What a device is comes from its own key, and from nobody else.
+#[test_case(None ; "nothing")]
+#[test_case(Some(8) ; "of_another_key")]
+fn a_newcomer_that_did_not_sign_what_it_is_is_refused(signer: Option<u8>) {
     let desk = Machine::new();
     let (desk_up, mut at_desk) = desk.up();
     let ticket = ticket(&mut at_desk);
-    let secret = copies::secret_of(&ticket);
     let newcomer = Actor::new(9);
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
+    let mut hello = hello(&newcomer, Some(copies::secret_of(&ticket)));
+    hello["kind"] = json!(signer.map(|seed| Actor::new(seed).kind(false)));
+    say(&link, &hello);
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["reason"], NO_KIND);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((link, newcomer, at_desk));
+    desk_up.stop();
+}
+
+/// Whoever holds a code signs what it is, so the desk decides what the code is for when it makes it.
+/// The other code of the invitation still works.
+#[test_case(true ; "a_phone_with_the_code_of_a_machine")]
+#[test_case(false ; "a_machine_with_the_code_of_a_phone")]
+fn a_code_lets_in_only_what_it_was_made_for(is_phone: bool) {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(&mut at_desk);
+    let (wrong, right, refusal) = if is_phone {
+        (ticket, phone_ticket, MACHINE_TICKET)
+    } else {
+        (phone_ticket, ticket, PHONE_TICKET)
+    };
+    let newcomer = Actor::new(9);
+    let link = newcomer.dial(&desk_up);
+    let mut hello = hello(&newcomer, Some(copies::secret_of(&wrong)));
+    hello["kind"] = json!(newcomer.kind(is_phone));
+    say(&link, &hello);
+    assert_eq!(hear(&link)["type"], "hello");
+    assert_eq!(hear(&link)["reason"], refusal);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop(link);
+
+    let link = admit_with(&desk_up, &mut at_desk, &newcomer, is_phone, &right);
+    let id = newcomer.node();
+    let known = nodes(&mut at_desk);
+    let newcomer_info = known.iter().find(|node| node.id == id).unwrap();
+    assert_eq!(newcomer_info.client_only, is_phone);
+    drop((link, newcomer, at_desk));
+    desk_up.stop();
+}
+
+/// Wherever the newcomer is cut off, it gets in with the code that it used, and nobody else does.
+#[test_case(0 ; "before its hello was answered")]
+#[test_case(1 ; "before it was welcomed")]
+#[test_case(2 ; "before it knew the directory")]
+fn an_enrollment_that_broke_off_goes_on_with_the_same_code(heard: usize) {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let used = ticket(&mut at_desk);
+    let newcomer = Actor::new(9);
+    let link = newcomer.dial(&desk_up);
+    say(&link, &hello(&newcomer, Some(copies::secret_of(&used))));
     for _ in 0..heard {
         hear(&link);
     }
@@ -1093,18 +1182,46 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
     link.streams.cut();
     drop(link);
 
-    let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
-    assert_eq!(hear(&link)["type"], "hello");
-    let welcome = hear(&link);
-    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    let again = |actor: &Actor| {
+        let link = actor.dial(&desk_up);
+        say(&link, &hello(actor, Some(copies::secret_of(&used))));
+        assert_eq!(hear(&link)["type"], "hello");
+        hear(&link)
+    };
     let other = Actor::new(8);
-    let refused = other.dial(&desk_up);
-    say(&refused, &hello(Some(secret)));
-    assert_eq!(hear(&refused)["type"], "hello");
-    assert_eq!(hear(&refused)["reason"], BAD_SECRET);
-    drop((link, refused, newcomer, other, at_desk));
+    assert_eq!(again(&other)["reason"], BAD_SECRET);
+    let welcome = again(&newcomer);
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    assert_eq!(again(&other)["reason"], BAD_SECRET);
+    assert_eq!(nodes(&mut at_desk).len(), 2);
+    drop((newcomer, other, at_desk));
     desk_up.stop();
+}
+
+/// It signed both kinds, and the desk passes that on as it is, though it lets in no one new.
+#[test]
+fn a_machine_that_comes_again_as_a_phone_counts_as_one_everywhere() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    let newcomer = Actor::new(9);
+    let id = newcomer.node();
+    let is_phone = |client: &mut Client| {
+        let known = nodes(client).into_iter().find(|node| node.id == id);
+        known.map(|node| node.client_only)
+    };
+    let first = admit(&desk_up, &mut at_desk, &newcomer, false);
+    wait_until(&mut at_laptop, |client| is_phone(client) == Some(false));
+    first.streams.cut();
+    drop(first);
+
+    let again = admit(&desk_up, &mut at_desk, &newcomer, true);
+    assert_eq!(is_phone(&mut at_desk), Some(true));
+    wait_until(&mut at_laptop, |client| is_phone(client) == Some(true));
+    drop((again, newcomer, at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
 }
 
 /// Only what is on the disk lets the issuer in the next time.
@@ -1123,10 +1240,10 @@ fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
         });
         let link = issuer.net.links().recv().unwrap();
         assert_eq!(hear(&link)["secret"], ACTOR_SECRET);
-        say(&link, &hello(None));
+        say(&link, &hello(&issuer, None));
         assert_eq!(hear(&link)["type"], "welcome");
         let rest = [
-            json!({ "type": "welcome", "device_token": "t" }),
+            json!({ "type": "welcome" }),
             json!({ "type": "entries", "entries": [issuer.entry()] }),
         ];
         for line in &rest[..says] {
@@ -1165,7 +1282,7 @@ fn a_node_that_is_revoked_while_it_is_greeted_stays_out() {
     let newcomer = Actor::new(9);
     let id = newcomer.node();
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(Some(secret)));
+    say(&link, &hello(&newcomer, Some(secret)));
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["type"], "welcome");
     wait_until(&mut at_desk, |client| {
@@ -1193,7 +1310,7 @@ fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
     let (member, stranger) = (Actor::new(9), Actor::new(8));
     let link = member.dial(&desk_up);
     for line in [
-        hello(Some(secret)),
+        hello(&member, Some(secret)),
         json!({ "type": "welcome" }),
         json!({ "type": "entries", "entries": [member.entry(), stranger.entry()] }),
         // The answer to this comes after the entries were taken.
@@ -1203,7 +1320,7 @@ fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
     }
     while hear(&link)["type"] != "entries" {}
     let refused = stranger.dial(&desk_up);
-    say(&refused, &hello(None));
+    say(&refused, &hello(&stranger, None));
     assert_eq!(hear(&refused)["type"], "hello");
     assert_eq!(hear(&refused)["reason"], NOT_ENROLLED);
     let id = stranger.node();
@@ -1251,23 +1368,38 @@ fn an_impact_covers_everybody_who_leaves() {
     }
 }
 
-/// Lets a phone in, with the token that it was given.
-fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> (Link, String) {
+/// Lets a phone in.
+fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> Link {
     admit(desk_up, at_desk, phone, true)
 }
 
-fn admit(desk_up: &Running, at_desk: &mut Client, actor: &Actor, is_phone: bool) -> (Link, String) {
-    let ticket = ticket(at_desk);
+fn admit(desk_up: &Running, at_desk: &mut Client, actor: &Actor, is_phone: bool) -> Link {
+    let Invitation {
+        ticket,
+        phone_ticket,
+        ..
+    } = invitation(at_desk);
+    let ticket = if is_phone { phone_ticket } else { ticket };
+    admit_with(desk_up, at_desk, actor, is_phone, &ticket)
+}
+
+fn admit_with(
+    desk_up: &Running,
+    at_desk: &mut Client,
+    actor: &Actor,
+    is_phone: bool,
+    ticket: &str,
+) -> Link {
     let link = actor.dial(desk_up);
-    let mut hello = hello(Some(copies::secret_of(&ticket)));
-    hello["client_only"] = json!(is_phone);
+    let mut hello = hello(actor, Some(copies::secret_of(ticket)));
+    hello["kind"] = json!(actor.kind(is_phone));
     say(&link, &hello);
     say(&link, &json!({ "type": "welcome" }));
     assert_eq!(hear(&link)["type"], "hello");
-    let welcome = hear(&link);
+    assert_eq!(hear(&link)["type"], "welcome");
     let id = actor.node();
     wait_until(at_desk, |client| sees_online(client, &id, true));
-    (link, welcome["device_token"].as_str().unwrap().to_owned())
+    link
 }
 
 fn hello_with(token: &str) -> Hello {
@@ -1321,7 +1453,7 @@ fn nobody_revokes_over_the_network(is_phone: bool) {
     let (laptop_up, mut at_laptop) = laptop.up();
     join(&mut at_desk, &mut at_laptop);
     let phone = Actor::new(9);
-    let (link, token) = admit(&desk_up, &mut at_desk, &phone, is_phone);
+    let link = admit(&desk_up, &mut at_desk, &phone, is_phone);
     let laptop_id = at_laptop.welcome.node.clone();
     let revoke = Request::RevokeNode {
         node: laptop_id.clone(),
@@ -1330,12 +1462,8 @@ fn nobody_revokes_over_the_network(is_phone: bool) {
     };
     let refused = answer_over(&link, &revoke);
     assert_eq!(refused["error"]["message"], NOT_FROM_ELSEWHERE, "{refused}");
-    let port = find(&desk.state()).unwrap().port;
-    let mut with_token = Client::connect_with(port, &hello_with(&token)).unwrap();
-    let refused = with_token.request::<Value>(&revoke).unwrap_err();
-    assert_eq!(refused.to_string(), NOT_FROM_ELSEWHERE);
     assert!(sees_online(&mut at_desk, &laptop_id, true));
-    drop((link, phone, with_token, at_desk, at_laptop));
+    drop((link, phone, at_desk, at_laptop));
     for running in [desk_up, laptop_up] {
         running.stop();
     }
@@ -1352,23 +1480,16 @@ fn brought_in_by(client: &mut Client, node: &str) -> Vec<String> {
 }
 
 /// The desk made the tickets and signed for whoever used them, but it was the phone that asked.
-#[test_case(false ; "over its link")]
-#[test_case(true ; "with its token")]
-fn a_revoked_phone_takes_along_whoever_used_a_ticket_it_asked_for(by_token: bool) {
+#[test]
+fn a_revoked_phone_takes_along_whoever_used_a_ticket_it_asked_for() {
     let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
     let (tablet_up, mut at_tablet) = tablet.up();
     let phone = Actor::new(9);
-    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let link = admit_phone(&desk_up, &mut at_desk, &phone);
     let invite = || -> String {
-        let invitation = if by_token {
-            let port = find(&desk.state()).unwrap().port;
-            let mut at_phone = Client::connect_with(port, &hello_with(&token)).unwrap();
-            at_phone.request(&Request::Invite {}).unwrap()
-        } else {
-            ask_over(&link, &Request::Invite {})
-        };
+        let invitation = ask_over(&link, &Request::Invite {});
         let Invitation { ticket, .. } = serde_json::from_value(invitation).unwrap();
         ticket
     };
@@ -1402,7 +1523,7 @@ fn a_revoked_phone_takes_along_whom_it_had_the_desk_enroll_with() {
     let (desk_up, mut at_desk) = desk.up();
     let (other_up, mut at_other) = other.up();
     let phone = Actor::new(9);
-    let (link, _) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let link = admit_phone(&desk_up, &mut at_desk, &phone);
     let ticket = ticket(&mut at_other);
     ask_over(&link, &Request::Enroll { ticket });
     let (phone_id, other_id) = (phone.node(), at_other.welcome.node.clone());
@@ -1523,6 +1644,8 @@ fn revoke_reaches_a_daemon_that_was_away() {
 }
 
 /// Whoever a revoked node let in stays if the user says so, also for a machine that comes later.
+/// The kept one trusts nobody but itself until it enrolls again: who threw out whom it came in
+/// through might be a machine of the thief.
 #[test]
 fn revoke_spares_a_node_that_the_user_keeps() {
     let (desk, phone, tablet) = (Machine::new(), Machine::new(), Machine::new());
@@ -1548,10 +1671,30 @@ fn revoke_spares_a_node_that_the_user_keeps() {
         .unwrap();
     // It is not known here where the tablet is, as the phone had let it in.
     desk_up.learn.send(tablet_up.address.clone()).unwrap();
+    let says_why = |client: &mut Client| {
+        let this = nodes(client).into_iter().find(|node| node.this).unwrap();
+        this.problem
+    };
+    wait_until(&mut at_tablet, |client| {
+        says_why(client).as_deref() == Some(CUT_OFF)
+    });
+    assert_eq!(nodes(&mut at_tablet).len(), 1);
+    let used = ticket(&mut at_desk);
+    let secret = copies::secret_of(&used);
+    let made_up = used.replacen(secret, &"0".repeat(secret.len()), 1);
+    let refused = |client: &mut Client, ticket: &str| {
+        let error = enroll(client, ticket).unwrap_err().to_string();
+        assert!(error.contains(BAD_SECRET), "{error}");
+    };
+    refused(&mut at_tablet, &made_up);
+    assert_eq!(says_why(&mut at_tablet).as_deref(), Some(CUT_OFF));
+    enroll(&mut at_tablet, &used).unwrap();
     wait_until(&mut at_desk, |client| sees_online(client, &tablet_id, true));
+    assert_eq!(says_why(&mut at_tablet), None);
 
     let laptop = Machine::new();
     let (laptop_up, mut at_laptop) = laptop.up();
+    refused(&mut at_laptop, &used);
     join(&mut at_desk, &mut at_laptop);
     laptop_up.learn.send(tablet_up.address.clone()).unwrap();
     wait_until(&mut at_laptop, |client| {

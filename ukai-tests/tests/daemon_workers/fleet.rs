@@ -4,15 +4,20 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use async_tungstenite::tungstenite::Message as Frame;
+use async_tungstenite::tungstenite::client::IntoClientRequest;
+use async_tungstenite::{WebSocketStream, client_async};
+use futures_lite::StreamExt;
 use makima_protocol::method::{ANSWERED, COMMANDS_LIST, FILES_COMPLETE, JOURNAL_SAVED};
 use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
+use smol::net::TcpStream as AsyncStream;
 use test_case::test_case;
 use ukai_client::{Client as Ukai, ClientError, DaemonFile};
 use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
-    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
+    Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Event, HELLO, Hello, Invitation, Message, ModelInfo,
     NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
     ProjectInfo, Push, Records, Refusal, Remedy, Request, Route, StartedThread, ThreadInfo as Info,
     ThreadState as State,
@@ -181,15 +186,14 @@ pub(super) fn screen(place: &Place) -> Ukai {
 }
 
 /// `newcomer` joins `issuer`, and both see each other.
-fn join(issuer: &mut Machine, newcomer: &mut Machine) -> Enrolled {
+fn join(issuer: &mut Machine, newcomer: &mut Machine) {
     let Invitation { ticket, .. } = issuer.ask(&Request::Invite {});
-    let enrolled = newcomer.ask(&Request::Enroll { ticket });
+    newcomer.ask::<()>(&Request::Enroll { ticket });
     let (issuer_node, newcomer_node) = (issuer.node.clone(), newcomer.node.clone());
     issuer.wait_for("the newcomer", |one| {
         online(one, &newcomer_node).then_some(())
     });
     newcomer.wait_for("the issuer", |one| online(one, &issuer_node).then_some(()));
-    enrolled
 }
 
 fn online(machine: &mut Machine, node: &str) -> bool {
@@ -510,11 +514,11 @@ fn a_daemon_does_what_its_flags_say() {
 
     let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
     let url = invitation.url.unwrap();
-    assert_eq!(url, format!("{PAGE}#{}", invitation.ticket));
+    assert_eq!(url, format!("{PAGE}#{}", invitation.phone_ticket));
     assert!(url.contains(&relay.url()), "{url}");
 
     let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
-    let _: Enrolled = client.request(&Request::Enroll { ticket }).unwrap();
+    client.request::<()>(&Request::Enroll { ticket }).unwrap();
     poll_until("the project", || {
         let known: Vec<ProjectInfo> = client.request(&Request::ListProjects {}).unwrap();
         !known.is_empty()
@@ -1278,12 +1282,45 @@ fn plugins_hear_of_permissions_and_questions_elsewhere() {
     laptop.stop();
 }
 
+/// One line of JSON-RPC, as a page sends it.
+fn page_line(id: u64, request: &Request) -> Frame {
+    let mut line = serde_json::to_value(request).unwrap();
+    line["jsonrpc"] = json!("2.0");
+    line["id"] = json!(id);
+    Frame::binary(format!("{line}\n").into_bytes())
+}
+
+/// A page that logged in with {address}, through the door for pages.
+async fn page_of(address: &str) -> WebSocketStream<AsyncStream> {
+    let (page, code) = address.split_once("/#login=").unwrap();
+    let host = page.strip_prefix("http://").unwrap();
+    let mut request = format!("ws://{host}/socket").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", page.parse().unwrap());
+    let stream = AsyncStream::connect(host).await.unwrap();
+    let (mut socket, _) = client_async(request, stream).await.unwrap();
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token: code.to_owned(),
+        client: TABLET.to_owned(),
+        ignores_pushes: true,
+        replaces: None,
+    };
+    let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": HELLO, "params": hello });
+    let hello = Frame::binary(format!("{hello}\n").into_bytes());
+    socket.send(hello).await.unwrap();
+    let welcome = socket.next().await.unwrap().unwrap().into_data();
+    let welcome: Value = serde_json::from_slice(&welcome).unwrap();
+    assert!(welcome["result"]["device_token"].is_string(), "{welcome}");
+    socket
+}
+
 /// The daemon stops serving a client while the worker that this client asked for starts. The worker
 /// has the session by then, so it must not get lost.
 #[test]
 fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
-    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
-    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    let mut desk = Machine::new();
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let thread = desk.start(new).unwrap().thread;
@@ -1300,42 +1337,25 @@ fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
 
     let halt = Halt::at(&home, "owning");
     let _daemon = DaemonProcess::start(&home.place, Some(&halt));
-    let hello = Hello {
-        protocol_version: UKAI_VERSION,
-        token,
-        client: TABLET.to_owned(),
-        ignores_pushes: true,
-        replaces: None,
-    };
-    let port = ukai_client::find(&home.place.state()).unwrap().port;
-    let mut device = Ukai::connect_with(port, &hello).unwrap();
+    let mut owner = connect(&home.place, "owner");
+    let address: String = owner.request(&Request::LogInBrowser {}).unwrap();
     let open = Request::OpenThread {
         machine: node.clone(),
         thread: thread.clone(),
         worker_protocol: PROTOCOL_VERSION,
     };
-    device.send_request(&open).unwrap();
-    device.wait_at_most(HANG_GUARD).unwrap();
-    halt.wait();
-    let mut owner = connect(&home.place, "owner");
-    owner
-        .request::<Value>(&Request::RevokeNode {
-            node: laptop.node.clone(),
-            keep_nodes: Vec::new(),
-            decline_revocations: Vec::new(),
-        })
-        .unwrap();
-    let over = loop {
-        if let Err(over) = device.next_event() {
-            break over;
-        }
-    };
-    assert!(matches!(over, ClientError::Closed), "{over}");
+    smol::block_on(async {
+        let mut page = page_of(&address).await;
+        page.send(page_line(1, &open)).await.unwrap();
+        halt.wait();
+        owner.request::<Value>(&Request::LogOutBrowsers {}).unwrap();
+        // Until the daemon hangs up.
+        while let Some(Ok(_)) = page.next().await {}
+    });
     halt.go_on();
 
     let opened = owner.open(&node, &thread);
     assert!(opened.is_ok(), "{}", opened.err().unwrap());
-    laptop.stop();
 }
 
 /// The worker has the session by then, and the daemon did not write down yet that it is a thread.
@@ -1504,7 +1524,7 @@ fn the_end_of_a_daemon_is_no_second_crash_of_an_idle_thread() {
     host.stop();
 }
 
-/// Revoking a machine, or the token of a device, ends what it has open at once.
+/// Revoking a machine ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {
     let home = Home::new();
@@ -1514,7 +1534,7 @@ fn revoke_ends_open_channels() {
         .replace("128000", "100000000");
     fs::write(providers, patient).unwrap();
     let (mut desk, mut laptop) = (Machine::with(home), Machine::new());
-    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    join(&mut desk, &mut laptop);
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let id = desk.start(new).unwrap().thread;
@@ -1536,22 +1556,6 @@ fn revoke_ends_open_channels() {
         .unwrap();
     far.thread.prompt("two").unwrap();
     let turn = desk.home.provider.next_turn();
-    let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
-    let hello = Hello {
-        protocol_version: UKAI_VERSION,
-        token,
-        client: TABLET.to_owned(),
-        ignores_pushes: true,
-        replaces: None,
-    };
-    let mut device = Ukai::connect_with(port, &hello).unwrap();
-    assert_eq!(
-        device
-            .request::<Vec<Info>>(&Request::ListThreads {})
-            .unwrap()
-            .len(),
-        1
-    );
     desk.wait_state(&id, "both clients", |thread| thread.attached == 2);
 
     desk.ask::<Value>(&Request::RevokeNode {
@@ -1564,14 +1568,6 @@ fn revoke_ends_open_channels() {
     desk.wait_state(&id, "the channel to end", |thread| thread.attached == 0);
     // Cut off, and not only given up on once it was silent for too long.
     assert!(revoked.elapsed() < SILENCE, "{:?}", revoked.elapsed());
-    let over = loop {
-        if let Err(over) = device.next_event() {
-            break over;
-        }
-    };
-    assert!(matches!(over, ClientError::Closed), "{over}");
-    let again = Ukai::connect_with(port, &hello).err().unwrap().to_string();
-    assert!(again.contains(&Refusal::WrongToken.to_string()), "{again}");
     let refused = laptop.try_ask::<Value>(&Request::PromptThread {
         machine: desk.node.clone(),
         thread: id.clone(),

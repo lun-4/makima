@@ -185,6 +185,8 @@ pub enum StoreError {
         "makima.db was upgraded by a newer makima (schema {found}, this build supports {supported}); update makima"
     )]
     SchemaTooNew { found: u32, supported: u32 },
+    #[error("the file has schema {found} of an older makima, which this build no longer reads")]
+    SchemaRetired { found: u32 },
     #[error(
         "{path} has to be upgraded, which needs about {} MiB of free disk space, and {} MiB are free; nothing was changed. Free some space and start makima again",
         needed.div_ceil(MIB),

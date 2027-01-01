@@ -66,7 +66,7 @@ export type Requests = {
 export type Answers = {
   "_ukai/nodes/list": Array<NodeInfo>;
   "_ukai/nodes/invite": Invitation;
-  "_ukai/nodes/enroll": Enrolled;
+  "_ukai/nodes/enroll": null;
   "_ukai/nodes/impact": RevocationImpact;
   "_ukai/nodes/revoke": null;
   "_ukai/projects/list": Array<ProjectInfo>;
@@ -109,9 +109,11 @@ export type NodeInfo = { id: string; name: string; online: boolean; this: boolea
 
 export type BrowserLogin = { id: string; since_ms: number | null; online: boolean };
 
-export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
+export type Invitation = { ticket: string; phone_ticket: string; url: string | null; qr: Array<string> };
 
 export const REVOKED_THREADS_GO_ON = "Threads that it started go on until stopped.";
+
+export const KEPT_ENROLL_AGAIN = "A machine that you keep and that came in only through this one shows as offline. Enroll it again: `makima ukai invite` here, `makima ukai enroll <TICKET>` there.";
 
 export type RevocationImpact = { introduced: Array<string>; revoked: Array<string> };
 
@@ -151,8 +153,6 @@ export type Placement =
   | "offline";
 
 export type ModelInfo = { id: string; provider: string };
-
-export type Enrolled = { device_token: string | null };
 
 export type Push = { title: string; body: string | null; thread: StartedThread | null };
 
