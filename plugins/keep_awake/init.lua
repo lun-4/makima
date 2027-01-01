@@ -62,7 +62,7 @@ end
 
 -- The session of each agent at work, by agent id.
 local working = {}
--- The sessions that wait for the user.
+-- The sessions that wait for the user, until they work again or rest.
 local waiting = {}
 local timer, job
 -- Set once the system refused, so that not every turn tries again.
@@ -120,16 +120,39 @@ local function update()
   end
 end
 
+-- A session that works again no longer waits, even when no
+-- `SessionStatusChanged` says so: the question may have been answered
+-- elsewhere, or in a tab that lost focus. A tool that starts shows it too, as
+-- the calls that run beside a question started before it asked.
+local function resume(ev)
+  waiting[ev.data.session_id] = nil
+  update()
+end
+
 makima.api.create_autocmd("TurnStart", {
   callback = function(ev)
     working[ev.data.agent_id] = ev.data.session_id
-    update()
+    resume(ev)
   end,
 })
+
+makima.api.create_autocmd({ "ToolStart", "CompactionStarted" }, { callback = resume })
+
+local function works(session)
+  for _, other in pairs(working) do
+    if other == session then
+      return true
+    end
+  end
+  return false
+end
 
 makima.api.create_autocmd({ "AgentIdle", "AgentClosed" }, {
   callback = function(ev)
     working[ev.data.agent_id] = nil
+    if not works(ev.data.session_id) then
+      waiting[ev.data.session_id] = nil
+    end
     update()
   end,
 })
