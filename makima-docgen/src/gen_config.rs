@@ -378,7 +378,10 @@ All fields are optional. Typos in field names cause an error right away.
          Makima stops at startup and shows you the new form.\n\n\
          The `keep_awake` plugin stops the system from sleeping while \
          agents work, from the thirtieth second of a turn until the last \
-         agent rests. A session that waits for you does not count. It is on \
+         agent rests. A session that waits for you does not count, as long \
+         as the makima TUI shows it: a ukai thread that asks with no makima \
+         open keeps the machine awake until its agents rest \
+         ([#623](https://github.com/lun-4/makima/issues/623)). It is on \
          like the others, and `keep_awake = {{ enabled = false }}` lets the \
          machine sleep as before.\n\n\
          This table is for bundled plugins only. Your own plugins go in \

@@ -6,6 +6,12 @@
 -- only after a while, so short turns never start one. A session that waits for
 -- the user does not count as work, or a question asked at night would keep a
 -- laptop on until the battery is empty.
+--
+-- Only makima's TUI says that a session waits for the user
+-- (`SessionStatusChanged`): a worker keeps that to itself, and no other event
+-- or call of the Lua API tells it. So a ukai thread that asks while no makima
+-- has it open keeps the machine awake until its agents rest. See
+-- https://github.com/lun-4/makima/issues/623.
 
 -- Shorter than the shortest sleep timer the systems offer, one minute.
 local START_DELAY_MS = 30000
