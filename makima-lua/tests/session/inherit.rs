@@ -41,6 +41,7 @@ const ESCAPING_SKILL: &str = "escaped";
 const RULE_FILE: &str = "AGENTS.md";
 const MCP_FILE: &str = "mcp.toml";
 const IMPORT_MARKER: &str = "<!-- imported by makima /inherit from ";
+#[cfg(unix)]
 const LINK_ERR: &str = "is a link";
 const UNREADABLE: &[u8] = &[0xff, 0xfe, 0xfd];
 /// When the chat began and ended, as its transcript says, and in unix seconds.
