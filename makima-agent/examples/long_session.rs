@@ -7,6 +7,10 @@
 //! or leaves a draft. One call hands work to a subagent, which has a turn and a chat of its own,
 //! and halfway the history of the main agent is compacted. The last answer ends with
 //! [`LAST_LINE`], so that a measurement knows when the whole chat is on screen.
+//!
+//! Saving puts a meta record behind the journal, and that clears the drafts: the session opens
+//! without any, although their records are read. Not every kind of record is there: the journal
+//! has no groups, usage, posts, forks, titles, preambles or background calls.
 
 use std::env;
 use std::error::Error;
@@ -199,14 +203,15 @@ impl Journal {
         Ok(turn)
     }
 
-    fn end(&mut self, agent: AgentId, turn: TurnId) -> Result<(), Box<dyn Error>> {
+    /// Saves the answer {text} as the worker does.
+    fn end(&mut self, agent: AgentId, turn: TurnId, text: &str) -> Result<(), Box<dyn Error>> {
         let spent = json!({ "input": 0, "output": 0, "cache_creation": 0, "cache_read": 0 });
         let outcome = json!({ "agent_id": agent, "turn_id": turn, "usage": spent, "num_turns": 1,
             "cost": null, "list_cost": null, "context_size": self.written, "context_window": CONTEXT_WINDOW,
             "status": "completed", "reason": "end_turn" });
         let provenance = json!({ "origin": "user", "plugin": null, "plugin_generation": null,
             "source_agent": null, "source_turn": null });
-        let result = json!({ "outcome": outcome, "text": { "storage": "inline", "value": "" },
+        let result = json!({ "outcome": outcome, "text": { "storage": "inline", "value": text },
             "output": { "storage": "inline", "value": [] }, "provenance": provenance, "duration_ms": TURN_MS });
         self.change(
             agent,
@@ -335,8 +340,8 @@ impl Journal {
             self.tool_call(agent)?;
         }
         let text = self.words.text(ANSWER_WORDS);
-        self.message(agent, answer(text))?;
-        self.end(agent, turn)
+        self.message(agent, answer(text.clone()))?;
+        self.end(agent, turn, &text)
     }
 
     /// What {agent} had is summarized in one message.
@@ -418,8 +423,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         if is_last {
             text = format!("{text}\n\n{LAST_LINE}");
         }
-        journal.message(root, answer(text))?;
-        journal.end(root, turn)?;
+        journal.message(root, answer(text.clone()))?;
+        journal.end(root, turn, &text)?;
         if turns % DRAFT_EVERY == 0 || is_last {
             let draft = journal.words.text(LINE_WORDS);
             journal.draft(root, draft)?;
