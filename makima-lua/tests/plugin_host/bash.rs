@@ -375,6 +375,7 @@ fn final_body(events: &flume::Receiver<makima_agent::Envelope>) -> String {
 /// and has to see what one that watched it run saw.
 #[cfg(unix)]
 #[test_case::test_case("exit 3" ; "failed_without_output")]
+#[test_case::test_case("kill -9 $$" ; "killed_by_a_signal")]
 #[test_case::test_case("true" ; "without_output")]
 #[test_case::test_case("echo hi; exit 2" ; "failed_with_output")]
 #[test_case::test_case("echo hi" ; "with_output")]
