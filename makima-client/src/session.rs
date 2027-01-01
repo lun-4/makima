@@ -1296,7 +1296,10 @@ impl Session {
                     };
                     self.reply(turn, &request, &reply);
                 }
-                Todo::HistoryChanged => self.ask_history(turn),
+                Todo::HistoryChanged { id } => {
+                    self.dialogs.prompt_removed(id);
+                    self.ask_history(turn);
+                }
                 Todo::Mention => {
                     composer.mention();
                     self.look_for(turn, composer);

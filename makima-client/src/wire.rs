@@ -1598,7 +1598,7 @@ tagged! {
         },
         "session" => Session { request: SessionsAsk },
         "recall_prompt" => Recall { id: u64, listed: Vec<HistoryEntry> },
-        "prompt_removed" => PromptRemoved,
+        "prompt_removed" => PromptRemoved { id: u64 },
     }
 }
 

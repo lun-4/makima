@@ -826,6 +826,22 @@ impl Dialogs {
         }
     }
 
+    /// Somebody deleted it, here or on another client.
+    pub(crate) fn prompt_removed(&mut self, id: u64) {
+        let Some(Open::History(Some(entries))) = &mut self.open else {
+            return;
+        };
+        let count = entries.len();
+        entries.retain(|entry| entry.id != id);
+        if entries.len() == count {
+            return;
+        }
+        self.id += 1;
+        if entries.is_empty() {
+            self.close();
+        }
+    }
+
     // What the worker says
 
     pub(crate) fn answered(

@@ -1,0 +1,24 @@
+{
+  "about": "another client deletes an earlier prompt while the dialog shows it, and it is not chosen or stepped to",
+  "behaviour": ["history-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history"}}, "as": "opened"},
+    {"on": "thread", "answer": "opened", "result": {"type": "input_history", "entries": []}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "type", "text": "half a thought"},
+    {"user": "history"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history", "limit": 100}}, "as": "list"},
+    {"on": "thread", "answer": "list", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second"}, {"id": 3, "text": "the third"}]}},
+    {"see": {"thread": {"dialog": {"kind": "history", "options": [{"label": "the third"}, {"label": "the second"}, {"label": "the first"}]}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "prompt_removed", "id": 3}}},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history"}}, "as": "again"},
+    {"on": "thread", "answer": "again", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second"}]}},
+    {"see": {"thread": {"dialog": {"kind": "history", "options": [{"label": "the second"}, {"label": "the first"}]}}}},
+    {"user": "choose", "option": "the second"},
+    {"see": {"thread": {"dialog": null, "draft": {"text": "the second"}}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}}},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}}
+  ]
+}
