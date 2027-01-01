@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Measure how long makima takes to open a session, and how much memory it takes.
+
+Opening counts from the start of the process to the moment that the last line of the chat is
+written to the terminal. Memory is the peak resident set (VmHWM) a few seconds later. Runs go by
+turns over the binaries, so that drift of the machine hits all of them, and the medians are
+reported.
+
+Each binary first opens the session once on a copy of the state that `long_session` wrote, which
+imports or upgrades it, and every measured run then starts from a fresh copy of that.
+
+OPENPROBE_ENV="NAME=value ..." sets more variables for makima, such as MAKIMA_LOG.
+
+Usage (the example writes with a call that only builds without --release):
+    cargo run -p makima-agent --example long_session -- <state> 6000 <cwd>
+    scripts/openprobe.py --state <state> --cwd <cwd> -s <session-id> -n 7 old/makima new/makima
+"""
+
+import argparse
+import fcntl
+import os
+import pty
+import select
+import shutil
+import signal
+import statistics
+import struct
+import tempfile
+import termios
+import time
+
+LAST_LINE = b"QZXJ-LAST-LINE-OF-THE-CHAT"
+TERM_ROWS, TERM_COLS = 50, 200
+SETTLE_SECONDS = 3.0
+QUIT_SECONDS = 10.0
+DEFAULT_TIMEOUT = 120.0
+DEFAULT_RUNS = 7
+KIB_PER_MIB = 1024
+CTRL_C = b"\x03"
+# Without the tools of the user, such as the CLI that a provider asks whether it is logged in.
+PATH = "/usr/bin:/bin"
+
+
+def peak_rss(pid):
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    raise RuntimeError("no VmHWM")
+
+
+def environment(root):
+    env = dict(os.environ, TERM="xterm-256color", HOME=root, PATH=PATH)
+    env.update(pair.split("=", 1) for pair in os.environ.get("OPENPROBE_ENV", "").split())
+    for name in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{name}_HOME"] = os.path.join(root, name.lower())
+    return env
+
+
+def drain(fd, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], max(0.0, end - time.monotonic()))
+        if ready:
+            try:
+                os.read(fd, 1 << 16)
+            except OSError:
+                return
+
+
+def quit_and_reap(pid, fd):
+    """Ends makima as a user would, so that it lets go of its session."""
+    for _ in range(2):
+        try:
+            os.write(fd, CTRL_C)
+        except OSError:
+            break
+        drain(fd, QUIT_SECONDS / 2)
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+
+
+def run_once(binary, root, session, cwd, timeout):
+    """Returns (seconds to the last line, peak KiB)."""
+    env = environment(root)
+    print(f"  starting {binary} at {time.time():.3f}")
+    start = time.monotonic()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execve(binary, [binary, "-c", session], env)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", TERM_ROWS, TERM_COLS, 0, 0))
+    seen = b""
+    everything = []
+    opened = None
+    try:
+        while time.monotonic() - start < timeout:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 1 << 16)
+            except OSError:
+                break
+            everything.append(chunk)
+            seen = seen[-len(LAST_LINE) :] + chunk
+            if LAST_LINE in seen:
+                opened = time.monotonic() - start
+                break
+        if opened is None:
+            dump = os.path.join(root, "terminal.out")
+            with open(dump, "wb") as f:
+                f.write(b"".join(everything))
+            raise RuntimeError(f"{binary} did not show the last line within {timeout}s, see {dump}")
+        drain(fd, SETTLE_SECONDS)
+        peak = peak_rss(pid)
+    finally:
+        quit_and_reap(pid, fd)
+        os.close(fd)
+    return opened, peak
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", nargs="+")
+    parser.add_argument("--state", required=True, help="the state dir long_session wrote")
+    parser.add_argument("--cwd", required=True)
+    parser.add_argument("-s", "--session", required=True)
+    parser.add_argument("-n", "--runs", type=int, default=DEFAULT_RUNS)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--keep", action="store_true", help="keep the state of every run")
+    args = parser.parse_args()
+    args.binaries = [os.path.abspath(binary) for binary in args.binaries]
+    args.state, args.cwd = os.path.abspath(args.state), os.path.abspath(args.cwd)
+
+    work = tempfile.mkdtemp(prefix="openprobe-")
+    print(f"working in {work}")
+    prepared = {}
+    for index, binary in enumerate(args.binaries):
+        root = os.path.join(work, f"prepared-{index}")
+        shutil.copytree(args.state, os.path.join(root, "state", "makima"))
+        run_once(binary, root, args.session, args.cwd, args.timeout)
+        prepared[binary] = root
+
+    results = {binary: [] for binary in args.binaries}
+    for run in range(args.runs):
+        for binary in args.binaries:
+            root = os.path.join(work, f"run-{run}-{args.binaries.index(binary)}")
+            shutil.copytree(prepared[binary], root)
+            opened, peak = run_once(binary, root, args.session, args.cwd, args.timeout)
+            results[binary].append((opened, peak))
+            if not args.keep:
+                shutil.rmtree(root)
+            print(f"run {run + 1}/{args.runs} {binary:50} {opened:6.3f}s {peak / KIB_PER_MIB:7.1f}MiB")
+
+    print()
+    for binary, runs in results.items():
+        opened = statistics.median(o for o, _ in runs)
+        peak = statistics.median(p for _, p in runs)
+        spread = max(o for o, _ in runs) - min(o for o, _ in runs)
+        print(
+            f"{binary:50} opening median={opened:6.3f}s spread={spread:5.3f}s "
+            f"memory median={peak / KIB_PER_MIB:7.1f}MiB"
+        )
+    if not args.keep:
+        shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    main()
