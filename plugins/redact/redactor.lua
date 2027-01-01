@@ -63,17 +63,23 @@ local MIN_VALUE_IN_CODE = 16
 local MIN_DIGITS_IN_CODE = 3
 local MIN_LETTERS_ONLY = 24
 
-local ASSIGNMENT = "%f[%w_]([%w_]+)([\"']?%s*[:=]=?%s*)([\"'`]?)"
+-- A name can hold a dash, as a header does: `x-api-key`.
+local ASSIGNMENT = "%f[%w_]([%w_][%w_%-]*)([\"']?%s*[:=]=?%s*)([\"'`]?)"
+-- A quoted value goes up to its quote on the same line, whatever it holds.
+local QUOTED_VALUE = "^([^\n%s]+)%s"
 local VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\]+"
 -- A value in the query of a URL ends where the next parameter or the fragment
 -- begins.
 local QUERY_VALUE_CHARS = "^[^%s\"'`,;<>(){}%[%]\\&#]+"
 local QUERY_START = "[?&]"
--- In an assignment of a shell, and outside single quotes, a value that expands
--- something is a reference to a secret and not the secret itself: `$TOKEN`,
--- `${TOKEN}`, `$(pass show x)`. JSON, YAML, code and the query of a URL expand
--- nothing, so there a dollar is part of the secret.
-local EXPANSION = "%$[%w_{(]"
+-- In an assignment of a shell, and outside single quotes, a value that begins
+-- with a dollar or holds `${` or `$(` is a reference to a secret and not the
+-- secret itself: `$TOKEN`, `"${TOKEN}"`, `$(pass show x)`. Any other dollar is
+-- part of the secret, as `env`, `docker --env-file` and JSON, YAML, code and
+-- the query of a URL expand nothing. Hiding a value such as `prefix$VAR` costs
+-- little: a file gets it back as it was, and a command refuses it.
+local REFERENCE_START = "^%$"
+local EXPANSION = "%$[{(]"
 local SHELL_SEPARATOR = "="
 local LITERAL_QUOTE = "'"
 
@@ -95,6 +101,7 @@ local function ends_with(text, ending)
 end
 
 function M.is_secret_name(name)
+  name = name:gsub("%-", "_")
   local plain = name:lower():gsub("[_%d]+$", "")
   local joined = plain:gsub("_", "")
   if joined == ANY_KEY then
@@ -125,8 +132,12 @@ local function count(text, class)
   return select(2, text:gsub(class, ""))
 end
 
+-- Some random values begin with a slash as well, so a path has to look like
+-- one beyond its first character.
 local function is_path(value)
-  return value:match("^[/~%.]") ~= nil or value:match("^%a:[/\\]") ~= nil
+  local rest = value:sub(2)
+  local looks_like_path = rest:find("[/%.]") and not rest:find("[+=]")
+  return (value:match("^[/~%.]") ~= nil and looks_like_path) or value:match("^%a:[/\\]") ~= nil
 end
 
 local function is_random(value, in_code)
@@ -190,10 +201,12 @@ function Redactor:learn_assignments(text)
       local in_query = separator == SHELL_SEPARATOR
         and quote == ""
         and text:sub(start - 1, start - 1):match(QUERY_START)
-      local value = text:match(in_query and QUERY_VALUE_CHARS or VALUE_CHARS, at)
+      local value = quote ~= "" and text:match(QUOTED_VALUE:format(quote, quote), at)
+        or text:match(in_query and QUERY_VALUE_CHARS or VALUE_CHARS, at)
       local in_code = separator ~= SHELL_SEPARATOR or name:find("%l") ~= nil
       local in_shell = separator == SHELL_SEPARATOR and not in_query and quote ~= LITERAL_QUOTE
-      local expands = value and in_shell and text:sub(at, at + #value):find(EXPANSION)
+      local written = value and text:sub(at, at + #value)
+      local expands = value and in_shell and (written:find(REFERENCE_START) or written:find(EXPANSION))
       if value and not expands and is_random(value, in_code) then
         self:learn(name, value)
       end
@@ -275,6 +288,10 @@ function Redactor:hide(text)
   end
   pieces[#pieces + 1] = self:hide_values(text:sub(at))
   return table.concat(pieces)
+end
+
+function M.holds_private_key(text)
+  return text:find(KEY_BLOCK_BEGIN) ~= nil
 end
 
 -- {text} with its secrets back, or nil and why one of them stays out. In a

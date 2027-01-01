@@ -129,6 +129,52 @@ case("a_value_with_a_dollar_is_a_secret_too_environment", function()
   eq(secrets:reveal(shown, true), nil)
 end)
 
+-- The password with the dollar in the middle, then with each character that
+-- ends a value that has no quotes.
+local PASSWORDS = { DOLLAR_PASSWORD }
+for special in ("$,;(){}[]<>\\"):gmatch(".") do
+  PASSWORDS[#PASSWORDS + 1] = "v9Kp" .. special .. "7NzQ2mR8aBd"
+end
+
+for _, password in ipairs(PASSWORDS) do
+  for _, c in ipairs({
+    { "double_quoted", 'DB_PASSWORD="', '"' },
+    { "single_quoted", "DB_PASSWORD='", "'" },
+    -- Long enough for a field of JSON.
+    { "json", '{"password":"', '-tail99"}', '"}' },
+  }) do
+    case("no_part_of_a_password_is_left_" .. c[1] .. " " .. password, function()
+      local text = c[2] .. password .. c[3]
+      local shown, secrets = hidden(text)
+      eq((shown:gsub("__secret_[%w_]-__", "")), c[2] .. (c[4] or c[3]), shown)
+      eq(secrets:reveal(shown), text)
+    end)
+  end
+end
+
+case("no_part_of_a_password_is_left_plain", function()
+  local shown = hidden("DB_PASSWORD=" .. DOLLAR_PASSWORD)
+  eq((shown:gsub("__secret_[%w_]-__", "")), "DB_PASSWORD=", shown)
+end)
+
+case("a_reference_begins_with_a_dollar_or_expands", function()
+  for _, text in ipairs({ 'TOKEN="$GITHUB_TOKEN_2"', "API_KEY=abcd1234${VAULT_KEY}", 'API_KEY="abcd1234$(pass x)"' }) do
+    eq((hidden(text)), text)
+  end
+end)
+
+case("a_name_can_hold_a_dash", function()
+  local text = "x-api-key: " .. SECRET
+  local shown = hidden(text)
+  eq(shown:find(SECRET, 1, true), nil, shown)
+end)
+
+case("a_value_that_begins_with_a_slash_is_no_path_by_that_alone", function()
+  local secret = "/aB3dEfGh4iJkLmN5oPqRsT6uVwXyZ7+ab8cD9eF0"
+  local shown = hidden("AWS_SECRET_ACCESS_KEY=" .. secret)
+  eq(shown:find(secret, 1, true), nil, shown)
+end)
+
 case("a_query_value_ends_at_the_next_parameter", function()
   local url = "https://host.example/path?token=" .. SECRET .. "&page=2#top"
   local shown, secrets = hidden(url)
