@@ -599,8 +599,10 @@ fn id_of(hash: &[u8]) -> String {
     named.map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// `None` for anything but what [`id_of`] writes, so that one login has one name.
 fn bytes_of(login: &str) -> Option<Vec<u8>> {
-    if login.len() != 2 * LOGIN_BYTES {
+    let is_hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if login.len() != 2 * LOGIN_BYTES || !login.as_bytes().iter().all(is_hex) {
         return None;
     }
     let pairs = login.as_bytes().chunks(2);
@@ -762,6 +764,10 @@ mod tests {
         assert_eq!(ids(&store), [login_of(OTHER), login_of(TOKEN)]);
         assert!(!store.revoke_login("elsewhere", &login_of(TOKEN)).unwrap());
         assert!(!store.revoke_login(PHONE, &login_of(TOKEN)[1..]).unwrap());
+        let upper = login_of(TOKEN).to_uppercase();
+        assert_ne!(upper, login_of(TOKEN));
+        assert!(!store.revoke_login(PHONE, &upper).unwrap());
+        assert_eq!(bytes_of("+f00000000000000"), None);
         assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
         let store = reopen(&dir, store);
         assert_eq!(store.device_of(TOKEN).unwrap(), None);
