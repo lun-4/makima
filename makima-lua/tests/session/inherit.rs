@@ -67,9 +67,32 @@ const SKILL_FILE: &str = "SKILL.md";
 const SKILL_EXTRAS: &[&str] = &["scripts/run.sh", "references/notes.md"];
 #[cfg(unix)]
 const OUTSIDE: &str = "somebody else's file";
-/// Where other agents keep what the plugin reads. Makima's own skill folders
-/// (`.claude/skills` and the like) are not among them.
+/// The skill folders of other agents, under the home directory and under
+/// the project, which `skills` takes and which are read with the defaults.
+const INHERITED_SKILL_DIRS: (&[&str], &[&str]) = (
+    &[
+        ".claude/skills",
+        ".config/opencode/skills",
+        ".omp/agent/skills",
+        ".codex/skills",
+        ".copilot/skills",
+    ],
+    &[
+        ".claude/skills",
+        ".opencode/skills",
+        ".github/skills",
+        ".codex/skills",
+        ".cursor/skills",
+    ],
+);
+/// Makima's own, which are read whatever `skills` says.
+const OWN_SKILL_DIRS: (&[&str], &[&str]) =
+    (&[".agents/skills"], &[".makima/skills", ".agents/skills"]);
+/// Where other agents keep what the plugin reads.
 const FOREIGN_PLACES: &[&str] = &[
+    ".claude/skills",
+    ".config/opencode",
+    ".opencode",
     ".omp",
     ".codex",
     ".copilot",
@@ -195,6 +218,25 @@ impl Machine {
         );
     }
 
+    /// A skill in each folder of {dirs}, named after where it is, and their names.
+    fn seed_skills(&self, (global, project): (&[&str], &[&str])) -> Vec<String> {
+        let roots = global.iter().map(|dir| ("home", home(), dir)).chain(
+            project
+                .iter()
+                .map(|dir| ("project", PathBuf::from(cwd()), dir)),
+        );
+        roots
+            .map(|(place, root, dir)| {
+                let name = format!("{place}{dir}").replace(['/', '.'], "-");
+                self.fs.seed(
+                    &root.join(dir).join(&name).join(SKILL_FILE),
+                    format!("---\nname: {name}\ndescription: d\n---\nbody").into_bytes(),
+                );
+                name
+            })
+            .collect()
+    }
+
     fn file(&self, path: &Path) -> Option<Vec<u8>> {
         self.fs
             .files()
@@ -309,11 +351,19 @@ fn rules_in_prompt(host: &PluginHost) -> bool {
 }
 
 fn skill_offered(host: &PluginHost) -> bool {
-    let label = format!("skill:{SKILL}");
+    offered_skills(host).contains(&SKILL.to_owned())
+}
+
+fn offered_skills(host: &PluginHost) -> Vec<String> {
     host.event_handle()
         .collect_completion_items(&CompletionCtx::default())
-        .iter()
-        .any(|item| item.label == label)
+        .into_iter()
+        .filter_map(|item| item.label.strip_prefix("skill:").map(str::to_owned))
+        .collect()
+}
+
+fn without_skills() -> Value {
+    json!({ "skills": false })
 }
 
 fn message(message: Value) -> Value {
@@ -438,15 +488,45 @@ fn omp_memories_of_this_project_are_imported() {
 }
 
 #[test]
-fn nothing_is_read_or_imported_with_the_defaults() {
+fn only_skills_are_taken_with_the_defaults() {
     let machine = Machine::new();
     machine.seed_every_kind();
+    let own = machine.seed_skills(OWN_SKILL_DIRS);
+    let inherited = machine.seed_skills(INHERITED_SKILL_DIRS);
     let host = machine.boot(json!({}));
     launch(&host);
     host.event_handle()
         .fire_autocmd(CWD_EVENT, json!({ "cwd": cwd() }));
+    let offered = offered_skills(&host);
+    let missing: Vec<_> = own
+        .iter()
+        .chain(&inherited)
+        .filter(|name| !offered.contains(name))
+        .collect();
+    assert_eq!(missing, Vec::<&String>::new());
     assert!(!rules_in_prompt(&host));
-    assert!(!skill_offered(&host));
+    assert_eq!(machine.sessions(), []);
+    assert_eq!(machine.imported_memories(), 0);
+}
+
+#[test]
+fn without_inherited_skills_nothing_foreign_is_read() {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    let own = machine.seed_skills(OWN_SKILL_DIRS);
+    let inherited = machine.seed_skills(INHERITED_SKILL_DIRS);
+    let host = machine.boot(without_skills());
+    launch(&host);
+    host.event_handle()
+        .fire_autocmd(CWD_EVENT, json!({ "cwd": cwd() }));
+    let offered = offered_skills(&host);
+    let missing: Vec<_> = own.iter().filter(|name| !offered.contains(name)).collect();
+    assert_eq!(missing, Vec::<&String>::new());
+    let foreign: Vec<_> = offered
+        .iter()
+        .filter(|name| inherited.contains(name) || *name == SKILL)
+        .collect();
+    assert_eq!(foreign, Vec::<&String>::new());
     assert_eq!(machine.foreign_paths_looked_at(), Vec::<PathBuf>::new());
     assert_eq!(machine.sessions(), []);
     assert_eq!(machine.imported_memories(), 0);
@@ -459,17 +539,17 @@ struct Taken {
     skills: bool,
 }
 
-const NONE: Taken = Taken {
+const DEFAULTS: Taken = Taken {
     sessions: 0,
     memories: 0,
     rules: false,
-    skills: false,
+    skills: true,
 };
 
-#[test_case(json!({ "sessions": true }), Taken { sessions: 1, ..NONE } ; "sessions")]
-#[test_case(json!({ "memories": true }), Taken { memories: 1, ..NONE } ; "memories")]
-#[test_case(json!({ "rules": true }), Taken { rules: true, ..NONE } ; "rules")]
-#[test_case(json!({ "skills": true }), Taken { skills: true, ..NONE } ; "skills")]
+#[test_case(json!({ "sessions": true }), Taken { sessions: 1, ..DEFAULTS } ; "sessions")]
+#[test_case(json!({ "memories": true }), Taken { memories: 1, ..DEFAULTS } ; "memories")]
+#[test_case(json!({ "rules": true }), Taken { rules: true, ..DEFAULTS } ; "rules")]
+#[test_case(without_skills(), Taken { skills: false, ..DEFAULTS } ; "skills")]
 fn each_kind_is_taken_only_when_turned_on(options: Value, expected: Taken) {
     let machine = Machine::new();
     machine.seed_every_kind();
@@ -554,7 +634,7 @@ fn copied_skills_stay_in_the_makima_skill_folder() {
         &home().join(".codex/skills/evil/SKILL.md"),
         format!("---\nname: ../../../{ESCAPING_SKILL}\ndescription: d\n---\nbody").into_bytes(),
     );
-    let host = machine.boot(json!({}));
+    let host = machine.boot(without_skills());
     inherit(&host, "all");
     let skills = Path::new(&cwd()).join(".makima").join("skills");
     assert_eq!(
@@ -765,7 +845,7 @@ fn a_skill_is_copied_with_its_folder() {
             .fs
             .seed(&source.join(extra), extra.as_bytes().to_vec());
     }
-    let host = machine.boot(json!({}));
+    let host = machine.boot(without_skills());
     inherit(&host, "all");
     let copy = Path::new(&cwd()).join(".makima/skills").join(SKILL);
     for file in SKILL_EXTRAS.iter().chain(&[SKILL_FILE]) {

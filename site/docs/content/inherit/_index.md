@@ -7,24 +7,24 @@ group = "Guides"
 
 # Inheriting other agents
 
-Switching to Makima should not mean starting from an empty config. Makima can find what other coding agents already left on this machine and use it, without writing to their files. It takes nothing until you turn a kind on.
+Switching to Makima should not mean starting from an empty config. Makima can find what other coding agents already left on this machine and use it, without writing to their files. It takes their skills from the start, and nothing else until you turn a kind on.
 
-## What you can turn on
+## What you can take
 
 | Kind | From | How |
 |------|------|-----|
 | `sessions` | Claude Code, Codex, oh-my-pi, Gemini CLI, Continue, Cline and Copilot Chat | this project's chats become sessions when the UI starts, and after `/cd` |
 | `memories` | Claude Code, oh-my-pi | this project's memories are copied into the Makima memory store at the same time |
 | `rules` | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md`, `~/.gemini/GEMINI.md`, and the Copilot and Windsurf ones | read in place, added to the system prompt |
-| `skills` | `~/.omp/agent/skills/`, `~/.codex/skills/`, `~/.copilot/skills/`, and `.github/skills/`, `.codex/skills/`, `.cursor/skills/` in the project | read in place, see [Skills](/docs/skills/#where-skills-live) |
+| `skills` (on by default) | `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.omp/agent/skills/`, `~/.codex/skills/`, `~/.copilot/skills/`, and `.claude/skills/`, `.opencode/skills/`, `.github/skills/`, `.codex/skills/`, `.cursor/skills/` in the project, and Claude Code's commands in `.claude/commands/` | read in place, see [Skills](/docs/skills/#where-skills-live) |
 | `mcp` | every agent's MCP config in your home directory | read in place, see [MCP](/docs/mcp/#inherited-servers) |
 
-Turn on what you want in `init.lua`:
+Turn on what you want in `init.lua`, or turn `skills` off:
 
 ```lua
 makima.setup({
     plugins = {
-        inherit = { sessions = true, memories = true, rules = true, skills = true, mcp = true },
+        inherit = { sessions = true, memories = true, rules = true, skills = false, mcp = true },
     },
 })
 ```
@@ -35,7 +35,7 @@ Global rules cost tokens on every request, like any instruction file. Two files 
 
 Inherited MCP servers start processes, and your first message [waits](/docs/mcp/#startup) for them like for any other server.
 
-Some places Makima reads all the time, as its own: skills in `.claude/skills/`, `.opencode/skills/` and `.agents/skills/`, and commands in `.claude/commands/`.
+Makima's own skill folders, `.makima/skills/` and `.agents/skills/`, are read whatever `skills` says.
 
 ## What `/inherit` copies
 

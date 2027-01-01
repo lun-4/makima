@@ -306,7 +306,7 @@ makima.setup({
 | `memories` | boolean | `false` | - | At launch, import the memories Claude Code and oh-my-pi keep for this project. |
 | `rules` | boolean | `false` | - | Add the global instruction files of other coding agents to the system prompt. |
 | `sessions` | boolean | `false` | - | At launch, import this project's conversations from other coding agents. |
-| `skills` | boolean | `false` | - | Offer the skills in the skill folders of other coding agents. |
+| `skills` | boolean | `true` | - | Offer the skills and Claude Code commands in the folders of other coding agents. |
 
 ### `plugins.read`
 

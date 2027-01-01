@@ -800,12 +800,22 @@ fn into_config_wires_plugin_names_and_opts() {
 #[test_case(None, serde_json::json!({ "mcp": true }), true ; "turned_on")]
 #[test_case(Some(false), serde_json::json!({ "mcp": true }), false ; "plugin_disabled")]
 fn inherits_mcp_only_when_turned_on(enabled: Option<bool>, opts: JsonValue, expected: bool) {
+    assert_eq!(inherit_plugin(enabled, opts).inherits_mcp(), expected);
+}
+
+#[test_case(None, serde_json::json!({}), true ; "on_by_default")]
+#[test_case(None, serde_json::json!({ "skills": false }), false ; "turned_off")]
+#[test_case(Some(false), serde_json::json!({}), false ; "plugin_disabled")]
+fn inherits_skills_unless_turned_off(enabled: Option<bool>, opts: JsonValue, expected: bool) {
+    assert_eq!(inherit_plugin(enabled, opts).inherits_skills(), expected);
+}
+
+fn inherit_plugin(enabled: Option<bool>, opts: JsonValue) -> PluginsConfig {
     let inherit = PluginFileConfig {
         enabled,
         opts: opts.as_object().unwrap().clone(),
     };
-    let plugins = PluginsConfig::from_plugins([(INHERIT_PLUGIN.to_owned(), inherit)].into());
-    assert_eq!(plugins.inherits_mcp(), expected);
+    PluginsConfig::from_plugins([(INHERIT_PLUGIN.to_owned(), inherit)].into())
 }
 
 #[cfg(unix)]

@@ -10,21 +10,14 @@ local build_skill_list = helpers.build_skill_list
 local parse_bool = helpers.parse_bool
 
 local MAKIMA_SKILL_DIR = ".makima/skills"
-local PROJECT_SKILL_DIRS = {
-  MAKIMA_SKILL_DIR,
-  ".claude/skills",
-  ".opencode/skills",
-  ".agents/skills",
-}
-local GLOBAL_SKILL_DIRS = {
-  ".claude/skills",
-  ".config/opencode/skills",
-  ".agents/skills",
-}
+local SHARED_SKILL_DIR = ".agents/skills"
+local PROJECT_SKILL_DIRS = { MAKIMA_SKILL_DIR, SHARED_SKILL_DIR }
+local GLOBAL_SKILL_DIRS = { SHARED_SKILL_DIR }
 
 -- Where skills are looked for, under the home directory and under each folder
--- of the project, lowest precedence first. Another plugin adds folders by
--- wrapping this slot, as inherit does for the other coding agents.
+-- of the project, lowest precedence first. These are makima's own; another
+-- plugin adds folders by wrapping this slot, as inherit does for the skills of
+-- other coding agents.
 local skill_dirs = makima.api.declare_slot("skill.dirs", function()
   return { global = table.clone(GLOBAL_SKILL_DIRS), project = table.clone(PROJECT_SKILL_DIRS) }
 end)

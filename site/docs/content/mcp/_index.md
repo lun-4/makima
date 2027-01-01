@@ -72,7 +72,7 @@ One option lives at the top level of `mcp.toml`, outside any server:
 
 ### Inherited servers
 
-Turn on `mcp` in [`plugins.inherit`](/docs/inherit/#what-you-can-turn-on), and at startup Makima also reads the MCP servers in your home directory that belong to Claude Code, Cursor, Windsurf, Gemini CLI, Codex, Copilot CLI, Cline, opencode and oh-my-pi. It reads their files in place and never writes to them, so a server you add over there shows up here on the next start.
+Turn on `mcp` in [`plugins.inherit`](/docs/inherit/#what-you-can-take), and at startup Makima also reads the MCP servers in your home directory that belong to Claude Code, Cursor, Windsurf, Gemini CLI, Codex, Copilot CLI, Cline, opencode and oh-my-pi. It reads their files in place and never writes to them, so a server you add over there shows up here on the next start.
 
 - A server in `mcp.toml` wins over an inherited one with the same name.
 - Turning an inherited server off in `/mcp` saves `[inherited.<name>]` with `enabled = false` in your global `mcp.toml`. Do that for one you do not need here: your first message [waits](#startup) for these servers like for any other.

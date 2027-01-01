@@ -3,8 +3,8 @@
 -- .gemini, .codex, .cline, .github (Copilot), VS Code workspace storage and
 -- oh-my-pi.
 --
--- Nothing is taken unless the user turns its kind on in `plugins.inherit`.
--- Then global rules join the system prompt from where they are, and once per
+-- Skills are taken unless `plugins.inherit` turns them off, and every other
+-- kind only once it is turned on there. Then global rules join the system prompt from where they are, and once per
 -- launch this project's conversations and memories are converted into makima's
 -- own stores. Skills and MCP servers are read in place, by the skill plugin
 -- through its `skill.dirs` slot and by the MCP client, which reads `mcp`
@@ -40,7 +40,10 @@ local options = makima.api.register_options({
   },
   rules = { default = false, desc = "Add the global instruction files of other coding agents to the system prompt." },
   sessions = { default = false, desc = "At launch, import this project's conversations from other coding agents." },
-  skills = { default = false, desc = "Offer the skills in the skill folders of other coding agents." },
+  skills = {
+    default = true,
+    desc = "Offer the skills and Claude Code commands in the folders of other coding agents.",
+  },
 })
 
 if options.skills then

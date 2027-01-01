@@ -17,10 +17,17 @@ A skill is a directory with a `SKILL.md` inside. Makima looks for them every tim
 
 1. The builtin skills (`makima-plugin-dev` and `skill-creator` when enabled, plus the hidden `init`)
 2. `~/.config/makima/skills/` (Windows: `%APPDATA%\makima\skills\`)
-3. `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/`
-4. In your project, walking from the current directory up to the `.git` root, at each step: `.makima/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/`
+3. The skill folders of other agents in your home directory: `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.omp/agent/skills/`, `~/.codex/skills/`, `~/.copilot/skills/`
+4. `~/.agents/skills/`
+5. In your project, walking from the current directory up to the `.git` root, at each step: first the skill folders of other agents (`.claude/skills/`, `.opencode/skills/`, `.github/skills/`, `.codex/skills/`, `.cursor/skills/`), then `.makima/skills/` and `.agents/skills/`
 
-So project skills beat personal ones, and a skill at the repo root beats one with the same name deeper down. The `.claude`, `.opencode` and `.agents` dirs are there so skills you already wrote for other agents keep working. Turn on `skills` in [`plugins.inherit`](/docs/inherit/#what-you-can-turn-on) to add those of oh-my-pi, Codex, Copilot and Cursor, below Makima's own at each step.
+So project skills beat personal ones, Makima's own beat those of other agents, and a skill at the repo root beats one with the same name deeper down. `.agents/skills` is Makima's own, and it is shared with other agents that read it.
+
+The folders of other agents are there so skills you already wrote for them keep working. They are the `skills` kind of [`plugins.inherit`](/docs/inherit/#what-you-can-take), which is on by default. Turn it off to read only Makima's own folders and `.agents/skills`:
+
+```lua
+makima.setup({ plugins = { inherit = { skills = false } } })
+```
 
 A plugin adds folders of its own by wrapping the `skill.dirs` slot, which returns `{ global = {...}, project = {...} }`.
 

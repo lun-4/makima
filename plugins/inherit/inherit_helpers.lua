@@ -24,11 +24,24 @@ local MAX_SKILL_NAME = 64
 local MAX_SKILL_FILES = 200
 local MAX_SKILL_BYTES = 8 * 1024 * 1024
 local MAX_SKILL_DEPTH = 8
--- The skill folders of other agents that makima does not read by itself: under
--- the home directory, and under each folder of the project.
+-- The skill folders of other agents, which makima reads only through the
+-- `skills` kind: under the home directory, and under each folder of the
+-- project. Claude Code's commands folder, which Rust reads, goes with them.
 M.SKILL_DIRS = {
-  global = { ".omp/agent/skills", ".codex/skills", ".copilot/skills" },
-  project = { ".github/skills", ".codex/skills", ".cursor/skills" },
+  global = {
+    ".claude/skills",
+    ".config/opencode/skills",
+    ".omp/agent/skills",
+    ".codex/skills",
+    ".copilot/skills",
+  },
+  project = {
+    ".claude/skills",
+    ".opencode/skills",
+    ".github/skills",
+    ".codex/skills",
+    ".cursor/skills",
+  },
 }
 
 local function home()
