@@ -78,6 +78,7 @@ Turn on `mcp` in [`plugins.inherit`](/docs/inherit/#what-you-can-turn-on), and a
 - Turning an inherited server off in `/mcp` saves `[inherited.<name>]` with `enabled = false` in your global `mcp.toml`. Do that for one you do not need here: your first message [waits](#startup) for these servers like for any other.
 - One that needs a login waits for `makima mcp auth <name>`. It does not open your browser by itself.
 - Servers that use the old SSE transport are left out.
+- A server the other agent turned off stays off: `disabled` or `enabled = false` in its entry, Claude Code's `/mcp` for this project, and Gemini CLI's `mcp.excluded`, `mcp.allowed` and `gemini mcp disable`.
 - Files inside a repository, like `.mcp.json`, are not read: they can start processes, and nobody asked you about them. Add one that you trust to `mcp.toml` yourself.
 
 ## Startup

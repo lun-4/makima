@@ -5,7 +5,7 @@
 //! home count: one a repository ships (`.mcp.json`) can start processes, and
 //! the folder trust question never named it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,10 @@ const CONFIG_FILES: &[&str] = &[
     ".config/opencode/opencode.json",
     ".omp/agent/mcp.json",
 ];
+const GEMINI_SETTINGS: &str = ".gemini/settings.json";
+const OPENCODE_SETTINGS: &str = ".config/opencode/opencode.json";
+/// What `gemini mcp disable` writes, keyed by the lowercased name.
+const GEMINI_ENABLEMENT: &str = ".gemini/mcp-server-enablement.json";
 const CLINE_EDITORS: &[&str] = &["Code", "Code - Insiders", "VSCodium", "Cursor"];
 const CLINE_SETTINGS: &str =
     "User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json";
@@ -54,10 +58,15 @@ pub struct ForeignServer {
 struct ForeignFile {
     #[serde(rename = "mcpServers", alias = "mcp_servers")]
     servers: BTreeMap<String, Value>,
-    /// opencode's name for the same table.
-    mcp: BTreeMap<String, Value>,
+    /// opencode's servers, and Gemini's lists of which may start.
+    mcp: Value,
     /// Claude Code's per-project servers, keyed by directory.
     projects: HashMap<String, ForeignProject>,
+    /// Gemini's names for `mcp.excluded` and `mcp.allowed` before it had `mcp`.
+    #[serde(rename = "excludeMCPServers")]
+    excluded: Vec<String>,
+    #[serde(rename = "allowMCPServers")]
+    allowed: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,6 +74,44 @@ struct ForeignFile {
 struct ForeignProject {
     #[serde(rename = "mcpServers")]
     servers: BTreeMap<String, Value>,
+    /// What Claude Code's `/mcp` turned off in this project, of all its servers.
+    #[serde(rename = "disabledMcpServers")]
+    disabled: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GeminiLists {
+    excluded: Vec<String>,
+    allowed: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiEnablement {
+    enabled: bool,
+}
+
+/// Which names of one file may start. Gemini compares them lowercased.
+#[derive(Default)]
+struct Switches {
+    off: HashSet<String>,
+    only: Option<HashSet<String>>,
+    fold_case: bool,
+}
+
+fn fold_case(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+impl Switches {
+    fn allows(&self, name: &str) -> bool {
+        let key = if self.fold_case {
+            fold_case(name)
+        } else {
+            name.to_owned()
+        };
+        !self.off.contains(&key) && self.only.as_ref().is_none_or(|only| only.contains(&key))
+    }
 }
 
 #[derive(Deserialize)]
@@ -109,7 +156,7 @@ impl ForeignEntry {
             argv.extend(self.args);
             return (!argv.is_empty()).then(|| {
                 RawTransport::Stdio(RawStdioFields {
-                    command: argv.iter().map(|arg| expand_argument(arg)).collect(),
+                    command: argv.iter().map(|arg| normalize_variables(arg)).collect(),
                     environment: normalize_values(self.env),
                 })
             });
@@ -124,7 +171,7 @@ impl ForeignEntry {
                 .or_insert_with(|| format!("Bearer ${{{var}}}"));
         }
         Some(RawTransport::Http(RawHttpFields {
-            url: expand_argument(&self.url?),
+            url: normalize_variables(&self.url?),
             headers,
             oauth: None,
         }))
@@ -145,9 +192,16 @@ fn normalize_values(map: HashMap<String, String>) -> HashMap<String, String> {
 }
 
 /// `mcp.toml` takes commands and URLs literally, the other agents expand them.
-fn expand_argument(value: &str) -> String {
-    let value = normalize_variables(value);
-    expand_env(&value).unwrap_or(value)
+fn expand_launch(transport: &mut RawTransport) {
+    let expand = |value: &mut String| {
+        if let Ok(expanded) = expand_env(value) {
+            *value = expanded;
+        }
+    };
+    match transport {
+        RawTransport::Stdio(fields) => fields.command.iter_mut().for_each(expand),
+        RawTransport::Http(fields) => expand(&mut fields.url),
+    }
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -191,8 +245,7 @@ fn editor_config_dir(home: &Path) -> PathBuf {
     })
 }
 
-/// Every file `discover` reads, for a caller that reads them itself.
-pub fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
+fn server_files(home: &Path) -> impl Iterator<Item = PathBuf> {
     let editors = editor_config_dir(home);
     CONFIG_FILES.iter().map(|file| home.join(file)).chain(
         CLINE_EDITORS
@@ -201,37 +254,98 @@ pub fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
     )
 }
 
-pub(super) fn discover(home: &Path, cwd: &Path) -> Vec<ForeignServer> {
-    discover_with(home, cwd, |path| fs::read_to_string(path))
+/// Every file `discover` reads, for a caller that reads them itself.
+pub fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
+    server_files(home).chain([home.join(GEMINI_ENABLEMENT)])
 }
 
-/// Every server the user's other agents would start in `cwd`, with each of
-/// `config_files` read by {read}. The first file to use a name keeps it.
+/// What starts: commands and URLs with their variables expanded.
+pub(super) fn discover(home: &Path, cwd: &Path) -> Vec<ForeignServer> {
+    let mut servers = discover_with(home, cwd, |path| fs::read_to_string(path));
+    for server in &mut servers {
+        expand_launch(&mut server.config.transport);
+    }
+    servers
+}
+
+fn gemini_switches(file: &ForeignFile, enablement: &HashMap<String, GeminiEnablement>) -> Switches {
+    let lists = GeminiLists::deserialize(&file.mcp).unwrap_or_default();
+    let turned_off = enablement
+        .iter()
+        .filter(|(_, state)| !state.enabled)
+        .map(|(name, _)| name);
+    Switches {
+        off: lists
+            .excluded
+            .iter()
+            .chain(&file.excluded)
+            .chain(turned_off)
+            .map(|name| fold_case(name))
+            .collect(),
+        only: lists
+            .allowed
+            .as_ref()
+            .or(file.allowed.as_ref())
+            .map(|only| only.iter().map(|name| fold_case(name)).collect()),
+        fold_case: true,
+    }
+}
+
+/// Every server the user's other agents would start in `cwd`, as their files
+/// write it: a `${VAR}` stays, in `{env:VAR}` and `${env:VAR}` too. Each of
+/// `config_files` is read by {read}. The first file to use a name keeps it,
+/// and a server its agent turned off is left out.
 pub fn discover_with(
     home: &Path,
     cwd: &Path,
     mut read: impl FnMut(&Path) -> IoResult<String>,
 ) -> Vec<ForeignServer> {
     let cwd = cwd.to_string_lossy();
+    let enablement: HashMap<String, GeminiEnablement> =
+        parse(&home.join(GEMINI_ENABLEMENT), &mut read).unwrap_or_default();
     let mut found: Vec<ForeignServer> = Vec::new();
-    for path in config_files(home) {
-        let Some(file) = parse::<ForeignFile>(&path, &mut read) else {
+    for path in server_files(home) {
+        let Some(mut file) = parse::<ForeignFile>(&path, &mut read) else {
             continue;
         };
-        let project_servers = file
+        let mut switches = if path.ends_with(GEMINI_SETTINGS) {
+            gemini_switches(&file, &enablement)
+        } else {
+            Switches::default()
+        };
+        let here: Vec<ForeignProject> = file
             .projects
             .into_iter()
-            .filter(|(dir, project)| !project.servers.is_empty() && dirs_equal(dir, &cwd))
-            .flat_map(|(_, project)| project.servers)
+            .filter(|(dir, _)| dirs_equal(dir, &cwd))
+            .map(|(_, project)| project)
+            .collect();
+        switches.off.extend(
+            here.iter()
+                .flat_map(|project| project.disabled.iter().cloned()),
+        );
+        let project_servers = here
+            .into_iter()
+            .flat_map(|project| project.servers)
             .map(|server| (server, true));
+        let opencode = match file.mcp.take() {
+            Value::Object(servers) if path.ends_with(OPENCODE_SETTINGS) => servers,
+            _ => Default::default(),
+        };
         let user_servers = file
             .servers
             .into_iter()
-            .chain(file.mcp)
+            .chain(opencode)
             .map(|server| (server, false));
         for ((raw_name, value), project) in project_servers.chain(user_servers) {
             let name = sanitize_name(&raw_name);
-            if !is_valid_server_name(&name) || found.iter().any(|server| server.name == name) {
+            if !is_valid_server_name(&name)
+                || !switches.allows(&raw_name)
+                || found.iter().any(|server| server.name == name)
+            {
+                continue;
+            }
+            if !value.is_object() {
+                warn!(path = %path.display(), server = %raw_name, "skipping another agent's MCP server that is not a table");
                 continue;
             }
             let transport = match serde_json::from_value::<ForeignEntry>(value) {
@@ -256,6 +370,8 @@ pub fn discover_with(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use serde_json::json;
     use test_case::test_case;
 
@@ -375,6 +491,67 @@ bearer_token_env_var = "REMOTE_TOKEN"
         write(home.path(), ".claude.json", &config.to_string());
         assert_eq!(names(home.path(), project.path()), ["local", "everywhere"]);
         assert_eq!(names(home.path(), home.path()), ["everywhere"]);
+    }
+
+    #[test]
+    fn servers_claude_turned_off_here_do_not_start() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let config = json!({
+            "mcpServers": { "everywhere": { "command": "a" }, "kept": { "command": "c" } },
+            "projects": {
+                project.path().to_str().unwrap(): {
+                    "mcpServers": { "local": { "command": "b" } },
+                    "disabledMcpServers": ["everywhere", "local"]
+                }
+            }
+        });
+        write(home.path(), ".claude.json", &config.to_string());
+        assert_eq!(names(home.path(), project.path()), ["kept"]);
+        assert_eq!(names(home.path(), home.path()), ["everywhere", "kept"]);
+    }
+
+    #[test_case(json!({ "mcp": { "excluded": ["Off"] } }), "{}" ; "excluded")]
+    #[test_case(json!({ "excludeMCPServers": ["off"] }), "{}" ; "excluded_before_mcp")]
+    #[test_case(json!({ "mcp": { "allowed": ["on"] } }), "{}" ; "allowed")]
+    #[test_case(json!({}), r#"{ "off": { "enabled": false }, "on": { "enabled": true } }"# ; "enablement")]
+    fn servers_gemini_turned_off_do_not_start(mut settings: Value, enablement: &str) {
+        let home = tempfile::tempdir().unwrap();
+        settings["mcpServers"] = json!({ "on": { "command": "a" }, "off": { "command": "b" } });
+        write(home.path(), GEMINI_SETTINGS, &settings.to_string());
+        write(home.path(), GEMINI_ENABLEMENT, enablement);
+        assert_eq!(names(home.path(), home.path()), ["on"]);
+    }
+
+    #[test]
+    fn a_list_of_two_names_is_not_a_server() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = json!({ "mcp": { "excluded": ["github", "slack"] } });
+        write(home.path(), GEMINI_SETTINGS, &settings.to_string());
+        let opencode =
+            json!({ "mcp": { "pair": ["github", "slack"], "docs": { "command": ["d"] } } });
+        write(home.path(), OPENCODE_SETTINGS, &opencode.to_string());
+        assert_eq!(names(home.path(), home.path()), ["docs"]);
+    }
+
+    #[test]
+    fn variables_stay_for_a_copy_and_expand_to_start() {
+        let home = tempfile::tempdir().unwrap();
+        let config = json!({ "mcpServers": { "a": {
+            "command": "run", "args": ["${PATH}"], "env": { "TOKEN": "${env:PATH}" }
+        } } });
+        write(home.path(), ".cursor/mcp.json", &config.to_string());
+        let read = |path: &Path| fs::read_to_string(path);
+        let copied = discover_with(home.path(), home.path(), read);
+        let started = discover(home.path(), home.path());
+        let [copied, started] =
+            [&copied[0], &started[0]].map(|server| match &server.config.transport {
+                RawTransport::Stdio(fields) => fields.clone(),
+                RawTransport::Http(_) => panic!("expected stdio"),
+            });
+        assert_eq!(copied.command, ["run", "${PATH}"]);
+        assert_eq!(copied.environment["TOKEN"], "${PATH}");
+        assert_eq!(started.command[1], env::var("PATH").unwrap());
     }
 
     #[test]
