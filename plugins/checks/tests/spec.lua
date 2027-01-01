@@ -6,8 +6,9 @@ local AGENT, SESSION = "a1", "s1"
 local TURN, LATER_TURN = "t1", "t2"
 local FAILED = "error[E0308]"
 local CANCELLED = "cancelled"
+local PAST_A_MINUTE_MS = 61000
 
-local options, handlers, jobs, stopped, joined, notified, sleeps, waits, timers, busy, turn, timed_out
+local options, handlers, jobs, stopped, joined, notified, sleeps, waits, timers, busy, turn, timed_out, now
 
 makima.api.register_options = function()
   return options
@@ -43,11 +44,24 @@ makima.async.await = function(_, fn)
   end
   eq(resumed, true)
 end
-makima.defer_fn = function(callback)
-  local timer = { fire = callback }
-  function timer:stop() end
+makima.defer_fn = function(callback, ms)
+  local timer = { fire = callback, due = now + ms }
+  function timer:stop()
+    self.due = nil
+  end
   timers[#timers + 1] = timer
   return timer
+end
+
+-- Lets {ms} pass, and fires the timers that are due by then.
+local function elapse(ms)
+  now = now + ms
+  for _, timer in ipairs(timers) do
+    if timer.due and timer.due <= now then
+      timer.due = nil
+      timer.fire()
+    end
+  end
 end
 makima.fn.jobstart = function(command, opts)
   jobs[#jobs + 1] = { command = command, opts = opts }
@@ -79,7 +93,7 @@ local agent = {
 local function setup(extensions)
   options = { command = "cargo check -q", extensions = extensions or "", timeout_secs = 300 }
   handlers, jobs, stopped, joined, notified, timers = {}, {}, {}, {}, {}, {}
-  sleeps, waits, busy, turn, timed_out = 0, 0, true, TURN, false
+  sleeps, waits, busy, turn, timed_out, now = 0, 0, true, TURN, false, 0
   load_plugin()
 end
 
@@ -134,12 +148,18 @@ case("a_failure_after_the_turn_wakes_the_session", function()
   eq(notified[1].opts.wake, true)
 end)
 
-case("a_check_that_outlasts_the_callback_reports_to_the_session", function()
+-- A subagent has no mailbox of its own, so what goes to the session never reaches it.
+case("a_check_that_takes_over_a_minute_still_joins_the_turn_of_its_agent", function()
   setup()
+  handlers.wait1 = function()
+    elapse(PAST_A_MINUTE_MS)
+    jobs[1].opts.on_stderr(1, FAILED)
+    jobs[1].opts.on_exit(1, 1)
+  end
   done()
-  eq(#joined + #notified, 0)
-  jobs[1].opts.on_exit(1, 1)
-  eq(#notified, 1)
+  eq(#notified, 0)
+  eq(#joined, 1)
+  has(joined[1], FAILED)
 end)
 
 case("edits_that_arrive_together_share_one_check", function()
@@ -182,12 +202,14 @@ end)
 
 case("cancelling_the_next_turn_leaves_the_check_of_the_one_before", function()
   setup()
+  handlers.wait1 = function()
+    turn_end(TURN, "completed")
+    busy, turn = false, LATER_TURN
+    turn_end(LATER_TURN, CANCELLED)
+    eq(#stopped, 0)
+    jobs[1].opts.on_exit(1, 1)
+  end
   done()
-  turn_end(TURN, "completed")
-  turn = LATER_TURN
-  turn_end(LATER_TURN, CANCELLED)
-  eq(#stopped, 0)
-  jobs[1].opts.on_exit(1, 1)
   eq(#notified, 1)
 end)
 
