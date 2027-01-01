@@ -29,7 +29,7 @@ makima.setup({
 })
 ```
 
-Conversations come in once, in the background, and keep the date of the original chat. They open on the model you used last. Makima remembers what it already looked at in `inherit.json` in its state directory, so later starts open only what changed. A session or memory you delete in Makima stays deleted. A chat you continue in the other agent after it was imported does not update here.
+Conversations come in once, in the background, and keep the dates of the original chat, as its transcript records them. They open on the model you used last. Makima remembers what it already looked at in `inherit.json` in its state directory, so later starts open only what changed. A session or memory you delete in Makima stays deleted, also one that `/inherit` imported while `sessions` was off. A chat you continue in the other agent after it was imported does not update here.
 
 Global rules cost tokens on every request, like any instruction file. Two files with the same text are sent once.
 
@@ -39,13 +39,13 @@ Some places Makima reads all the time, as its own: skills in `.claude/skills/`, 
 
 ## What `/inherit` copies
 
-Whatever is off, and what comes from a repository, you can copy when you ask for it. It lands in your own files:
+Whatever is off, and the rules and skills that come from a repository, you can copy when you ask for it. It lands in your own files:
 
 | Kind | From | Lands in |
 |------|------|----------|
 | Rules | the global rules above while `rules` is off, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.cursor/rules/*.mdc`, `.windsurf/rules/`, `.github/instructions/*.instructions.md` | `~/.config/makima/AGENTS.md`, inside a marked block |
-| Skills | installed Claude Code plugins, and the skill folders above while `skills` is off | `<project>/.claude/skills/<name>/SKILL.md` |
-| MCP servers | `mcp.json`, `.claude.json`, `.codex/config.toml`, `.gemini/settings.json`, `.vscode/mcp.json`, Cline settings and more | appended to `~/.config/makima/mcp.toml` |
+| Skills | installed Claude Code plugins, and the skill folders above while `skills` is off | `<project>/.makima/skills/<name>/SKILL.md` |
+| MCP servers | the servers `mcp` would start, while `mcp` is off | appended to `~/.config/makima/mcp.toml`, or to `<project>/.makima/mcp.toml` for one the other agent keeps for this project alone |
 | Memories | Claude Code `<project>/memory/*.md`, oh-my-pi `memories/<project>/MEMORY.md` and `learned.md` | the project's Makima memory store, so `/memory` sees them |
 | Conversations | Claude Code, OpenAI Codex, oh-my-pi, Gemini CLI, Continue, Cline and Copilot Chat | new resumable Makima sessions |
 
@@ -59,7 +59,7 @@ Type `/inherit` to browse and import one item at a time from a picker.
 
 `/inherit conversations` imports every conversation on the machine instead. Each session records the directory its transcript names, so a chat resumes in the project it belongs to rather than the one you imported from. A transcript that records no project is skipped, because there is nowhere to resume it, and one whose directory no longer exists is imported all the same.
 
-`/inherit import-mcp` is the narrower version for MCP only: it takes the servers over into your `mcp.toml`, where they stay whether `mcp` is on or not.
+`/inherit import-mcp` is the narrower version for MCP only: it takes the servers over into your `mcp.toml`, where they stay whether `mcp` is on or not. It takes the same servers as `mcp`: those in the other agents' config in your home directory, without the ones they keep for another project, the ones they turned off, and the files a repository ships.
 
 Every import is a no-op when there is nothing new. A rule block is replaced in place, an existing skill or memory is skipped, an MCP server already in `mcp.toml` is left alone, and an already imported conversation is skipped, so running `/inherit all` again is safe.
 

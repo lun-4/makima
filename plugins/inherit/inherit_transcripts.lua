@@ -13,6 +13,13 @@ local M = {}
 
 local MAX_TEXT_BYTES = 200 * 1024
 local TITLE_BYTES = 60
+-- A number of seconds this large is a date thousands of years away, so a
+-- source that writes one means milliseconds.
+local MILLIS_FROM = 1e11
+local DAY_SECS = 86400
+-- Days from 0000-03-01 to 1970-01-01, and in one 400-year cycle.
+local EPOCH_DAYS = 719468
+local ERA_DAYS = 146097
 
 -- {text} cut to at most {max_bytes} without splitting a character.
 local function cut(text, max_bytes)
@@ -50,6 +57,50 @@ local function content_list(content)
     return content
   end
   return {}
+end
+
+-- Unix seconds of an ISO 8601 time such as `2025-06-01T12:34:56.789Z`, or of
+-- a number, which sources write in seconds or milliseconds.
+function M.unix_seconds(value)
+  if type(value) == "number" then
+    return math.floor(value >= MILLIS_FROM and value / 1000 or value)
+  end
+  if type(value) ~= "string" then
+    return nil
+  end
+  local year, month, day, hour, min, sec, zone =
+    value:match("^(%d%d%d%d)-(%d%d)-(%d%d)[Tt ](%d%d):(%d%d):(%d%d)%.?%d*(.*)$")
+  if not year then
+    return nil
+  end
+  local offset = 0
+  if zone ~= "" and zone ~= "Z" and zone ~= "z" then
+    local sign, zone_hours, zone_mins = zone:match("^([+-])(%d%d):?(%d%d)$")
+    if not sign then
+      return nil
+    end
+    offset = (tonumber(zone_hours) * 3600 + tonumber(zone_mins) * 60) * (sign == "-" and -1 or 1)
+  end
+  -- Howard Hinnant's days_from_civil, with years that begin in March.
+  local y, m = tonumber(year), tonumber(month)
+  if m <= 2 then
+    y -= 1
+  end
+  local era = y // 400
+  local year_of_era = y - era * 400
+  local day_of_year = (153 * ((m + 9) % 12) + 2) // 5 + tonumber(day) - 1
+  local day_of_era = year_of_era * 365 + year_of_era // 4 - year_of_era // 100 + day_of_year
+  local days = era * ERA_DAYS + day_of_era - EPOCH_DAYS
+  return days * DAY_SECS + tonumber(hour) * 3600 + tonumber(min) * 60 + tonumber(sec) - offset
+end
+
+-- Widens {span} to the time {value} names, if it names one.
+local function note_time(span, value)
+  local secs = M.unix_seconds(value)
+  if secs then
+    span.started_at = math.min(span.started_at or secs, secs)
+    span.ended_at = math.max(span.ended_at or secs, secs)
+  end
 end
 
 local function decode_jsonl(text)
@@ -92,7 +143,9 @@ function M.claude(text)
   local messages = {}
   local title
   local cwd
+  local span = {}
   for _, record in ipairs(decode_jsonl(text)) do
+    note_time(span, record.timestamp)
     -- The first record that names the directory wins. Messages carry it too,
     -- so this is read before the type dispatch rather than as a branch of it.
     if not cwd and type(record.cwd) == "string" then
@@ -150,7 +203,7 @@ function M.claude(text)
       push_message(messages, record.type, blocks)
     end
   end
-  return { messages = messages, title = title, cwd = cwd }
+  return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 -- Codex rollouts interleave `response_item` and `event_msg` records. The
@@ -160,7 +213,9 @@ function M.codex(text)
   local messages = {}
   local title
   local cwd
+  local span = {}
   for _, record in ipairs(decode_jsonl(text)) do
+    note_time(span, record.timestamp)
     local payload = record.payload
     if record.type == "session_meta" and type(payload) == "table" then
       title = title or payload.title
@@ -204,7 +259,7 @@ function M.codex(text)
       push_message(messages, "user", { text_block(payload.message) })
     end
   end
-  return { messages = messages, title = title, cwd = cwd }
+  return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 -- oh-my-pi rollouts already use the canonical block shape under `message`.
@@ -215,7 +270,9 @@ function M.omp(text)
   local messages = {}
   local title
   local cwd
+  local span = {}
   for _, record in ipairs(decode_jsonl(text)) do
+    note_time(span, record.timestamp)
     if record.type == "session" then
       title = record.title
       cwd = record.cwd
@@ -258,7 +315,7 @@ function M.omp(text)
       push_message(messages, role == "assistant" and "assistant" or "user", blocks)
     end
   end
-  return { messages = messages, title = title, cwd = cwd }
+  return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 -- Gemini CLI chat snapshots: a flat `messages` array, role in `type`.
@@ -268,8 +325,12 @@ function M.gemini(text)
     return { messages = {} }
   end
   local messages = {}
+  local span = {}
+  note_time(span, data.startTime)
+  note_time(span, data.lastUpdated)
   for _, message in ipairs(data.messages) do
     if type(message) == "table" then
+      note_time(span, message.timestamp)
       local blocks = {}
       if message.type == "gemini" then
         for _, thought in ipairs(message.thoughts or {}) do
@@ -289,7 +350,7 @@ function M.gemini(text)
       push_message(messages, message.type == "gemini" and "assistant" or "user", blocks)
     end
   end
-  return { messages = messages }
+  return { messages = messages, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 -- Continue's session files keep a `history` array of `{ message = ... }`.
@@ -328,7 +389,11 @@ function M.cline(text)
   local messages = {}
   local title
   local cwd
+  local span = {}
   for _, event in ipairs(data) do
+    if type(event) == "table" then
+      note_time(span, event.ts)
+    end
     if type(event) == "table" and type(event.text) == "string" then
       if event.type == "say" and event.say == "task" then
         title = title or event.text
@@ -343,7 +408,7 @@ function M.cline(text)
       end
     end
   end
-  return { messages = messages, title = title, cwd = cwd }
+  return { messages = messages, title = title, cwd = cwd, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 -- Copilot Chat sessions are an operation log: kind 0 is the base state, kind 1
@@ -428,8 +493,11 @@ function M.copilot(text)
   end
   local messages = {}
   local title = state.customTitle
+  local span = {}
+  note_time(span, state.creationDate)
   for _, request in ipairs(state.requests or {}) do
     if type(request) == "table" then
+      note_time(span, request.timestamp)
       local prompt = type(request.message) == "table" and request.message.text
       push_message(messages, "user", { text_block(prompt) })
       local blocks = {}
@@ -456,7 +524,7 @@ function M.copilot(text)
       push_message(messages, "assistant", blocks)
     end
   end
-  return { messages = messages, title = title }
+  return { messages = messages, title = title, started_at = span.started_at, ended_at = span.ended_at }
 end
 
 M.CONVERTERS = {

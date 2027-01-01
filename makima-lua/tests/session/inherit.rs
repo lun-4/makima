@@ -2,9 +2,10 @@
 //! project, what the stored session holds, and what the next launch leaves
 //! alone. The foreign files are in memory; the sessions go to a real store.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use makima_agent::mcp::config::McpConfig;
 use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::session::writer::StoredSession;
 use makima_agent::tools::ToolRegistry;
@@ -36,6 +37,23 @@ const MEMORY_BODY: &str = "---\nuse just";
 const RULE: &str = "answer in haiku";
 const SKILL: &str = "codex-only-skill";
 const SKILL_BODY: &str = "---\nname: codex-only-skill\ndescription: d\n---\nbody";
+const ESCAPING_SKILL: &str = "escaped";
+const RULE_FILE: &str = "AGENTS.md";
+const MCP_FILE: &str = "mcp.toml";
+const IMPORT_MARKER: &str = "<!-- imported by makima /inherit from ";
+const LINK_ERR: &str = "is a link";
+const UNREADABLE: &[u8] = &[0xff, 0xfe, 0xfd];
+/// When the chat began and ended, as its transcript says, and in unix seconds.
+const STARTED: (&str, u64) = ("2023-03-01T09:00:00Z", 1_677_661_200);
+const ENDED: (&str, u64) = ("2023-03-01T10:30:00.250+01:00", 1_677_663_000);
+/// One MCP server of each kind: only `ON` applies everywhere and is on, and
+/// only `HERE` is kept for this project.
+const ON: &str = "on";
+const OFF: &str = "off";
+const HERE: &str = "here";
+const ELSEWHERE: &str = "elsewhere";
+const SHIPPED: &str = "shipped";
+const SECRET: &str = "elsewhere-secret";
 /// Where other agents keep what the plugin reads. Makima's own skill folders
 /// (`.claude/skills` and the like) are not among them.
 const FOREIGN_PLACES: &[&str] = &[
@@ -63,6 +81,8 @@ struct Machine {
 
 impl Machine {
     fn new() -> Self {
+        // makima's own config dir, where `/inherit` writes through the in-memory files.
+        makima_storage::paths::init_shared_for_test();
         let machine = Self {
             fs: Arc::new(InMemoryFs::new()),
             state: tempfile::tempdir().unwrap(),
@@ -104,17 +124,19 @@ impl Machine {
         let path = home()
             .join(".omp/agent/sessions/--project--")
             .join(format!("{file}.jsonl"));
+        let mut last = message(
+            json!({ "role": "toolResult", "toolCallId": "call", "isError": true, "content": [
+                { "type": "text", "text": TOOL_OUTPUT }
+            ] }),
+        );
+        last["timestamp"] = json!(ENDED.0);
         let records = [
-            json!({ "type": "session", "cwd": cwd }),
+            json!({ "type": "session", "cwd": cwd, "timestamp": STARTED.0 }),
             message(json!({ "role": "user", "content": prompt })),
             message(json!({ "role": "assistant", "content": [
                 { "type": "toolCall", "id": "call", "name": "bash", "arguments": {} }
             ] })),
-            message(
-                json!({ "role": "toolResult", "toolCallId": "call", "isError": true, "content": [
-                    { "type": "text", "text": TOOL_OUTPUT }
-                ] }),
-            ),
+            last,
         ];
         let text = records.map(|record| record.to_string()).join("\n");
         self.fs.seed(&path, text.into_bytes());
@@ -160,6 +182,52 @@ impl Machine {
         );
     }
 
+    fn file(&self, path: &Path) -> Option<Vec<u8>> {
+        self.fs
+            .files()
+            .into_iter()
+            .find_map(|(file, bytes)| (file == path).then_some(bytes))
+    }
+
+    fn written_paths(&self) -> Vec<PathBuf> {
+        self.fs.files().into_iter().map(|(path, _)| path).collect()
+    }
+
+    fn servers_in(&self, path: &Path) -> Vec<String> {
+        let Some(bytes) = self.file(path) else {
+            return Vec::new();
+        };
+        let config: McpConfig = toml::from_str(&String::from_utf8(bytes).unwrap()).unwrap();
+        let mut names: Vec<_> = config.mcp.into_keys().collect();
+        names.sort();
+        names
+    }
+
+    fn seed_mcp_servers(&self) {
+        self.fs.seed(
+            &home().join(".codex").join("config.toml"),
+            format!(
+                "[mcp_servers.{ON}]\ncommand = \"on-mcp\"\n[mcp_servers.{OFF}]\ncommand = \"off-mcp\"\nenabled = false\n"
+            )
+            .into_bytes(),
+        );
+        let claude = json!({ "projects": {
+            cwd(): { "mcpServers": { HERE: { "command": "here-mcp" } } },
+            "/another-project": { "mcpServers": {
+                ELSEWHERE: { "command": "elsewhere-mcp", "env": { "TOKEN": SECRET } }
+            } },
+        } });
+        self.fs.seed(
+            &home().join(".claude.json"),
+            claude.to_string().into_bytes(),
+        );
+        let shipped = json!({ "mcpServers": { SHIPPED: { "command": "shipped-mcp" } } });
+        self.fs.seed(
+            &Path::new(&cwd()).join(".mcp.json"),
+            shipped.to_string().into_bytes(),
+        );
+    }
+
     fn foreign_paths_looked_at(&self) -> Vec<PathBuf> {
         self.fs
             .looked_at()
@@ -172,6 +240,23 @@ impl Machine {
             })
             .collect()
     }
+}
+
+fn config_dir() -> PathBuf {
+    makima_storage::paths::config_dir().unwrap()
+}
+
+fn inherit(host: &PluginHost, subcommand: &str) -> String {
+    run_command(
+        &host.command_registry(),
+        &format!("/inherit {subcommand}"),
+        0,
+        None,
+    )
+    .recv_timeout(HANG_GUARD)
+    .unwrap()
+    .unwrap();
+    next_notice(host)
 }
 
 fn claude_memory_path() -> PathBuf {
@@ -372,4 +457,127 @@ fn each_kind_is_taken_only_when_turned_on(options: Value, expected: Taken) {
     assert_eq!(machine.imported_memories(), expected.memories);
     assert_eq!(rules_in_prompt(&host), expected.rules);
     assert_eq!(skill_offered(&host), expected.skills);
+}
+
+#[test]
+fn a_deleted_import_by_hand_does_not_come_back_at_launch() {
+    let machine = Machine::new();
+    machine.seed_transcript("here", &cwd(), FIRST_PROMPT);
+    let host = machine.boot(json!({}));
+    let notice = inherit(&host, "conversations");
+    assert!(notice.contains("1 imported"), "{notice}");
+    drop(host);
+    let imported = machine.sessions();
+    assert_eq!(imported.len(), 1);
+    StoredSession::delete(imported[0].id, &machine.storage()).unwrap();
+
+    let host = machine.boot(json!({ "sessions": true }));
+    launch(&host);
+    machine.fence(&host, "fence");
+    assert_eq!(machine.sessions(), []);
+}
+
+#[test]
+fn an_imported_session_keeps_the_dates_of_the_chat() {
+    let machine = Machine::new();
+    machine.seed_transcript("here", &cwd(), FIRST_PROMPT);
+    let host = machine.boot(json!({}));
+    inherit(&host, "conversations");
+    let sessions = machine.sessions();
+    let [summary] = sessions.as_slice() else {
+        panic!("one session, not {}", sessions.len());
+    };
+    let session = StoredSession::load(summary.id, &machine.storage()).unwrap();
+    assert_eq!(
+        (session.created_at, session.updated_at),
+        (STARTED.1, ENDED.1)
+    );
+}
+
+#[test]
+fn copied_mcp_servers_are_those_that_would_start_here() {
+    let machine = Machine::new();
+    machine.seed_mcp_servers();
+    let host = machine.boot(json!({}));
+    inherit(&host, "import-mcp");
+    let project = Path::new(&cwd()).join(".makima").join(MCP_FILE);
+    assert_eq!(machine.servers_in(&config_dir().join(MCP_FILE)), [ON]);
+    assert_eq!(machine.servers_in(&project), [HERE]);
+    let leaked = machine
+        .fs
+        .files()
+        .into_iter()
+        .filter(|(path, bytes)| {
+            path.ends_with(MCP_FILE) && String::from_utf8_lossy(bytes).contains(SECRET)
+        })
+        .count();
+    assert_eq!(leaked, 0);
+}
+
+#[test]
+fn copied_skills_stay_in_the_makima_skill_folder() {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    machine.fs.seed(
+        &home().join(".codex/skills/evil/SKILL.md"),
+        format!("---\nname: ../../../{ESCAPING_SKILL}\ndescription: d\n---\nbody").into_bytes(),
+    );
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    let skills = Path::new(&cwd()).join(".makima").join("skills");
+    assert!(machine.file(&skills.join(SKILL).join("SKILL.md")).is_some());
+    let astray: Vec<_> = machine
+        .written_paths()
+        .into_iter()
+        .filter(|path| {
+            path.to_string_lossy().contains(ESCAPING_SKILL)
+                || path.starts_with(Path::new(&cwd()).join(".claude"))
+        })
+        .collect();
+    assert_eq!(astray, Vec::<PathBuf>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_is_not_copied_through_a_link() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".makima")).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = format!(
+        r#"local path, err = require("inherit_helpers").skill_target({:?}, "{SKILL}")
+assert(path == nil, path)
+assert(err:find("{LINK_ERR}", 1, true), err)"#,
+        project.path().to_str().unwrap()
+    );
+    host.load_source("link_check", &source).unwrap();
+}
+
+#[test_case(RULE_FILE ; "rules")]
+#[test_case(MCP_FILE ; "mcp")]
+fn a_config_that_cannot_be_read_is_not_overwritten(file: &str) {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    machine.seed_mcp_servers();
+    let path = config_dir().join(file);
+    machine.fs.seed(&path, UNREADABLE.to_vec());
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    assert_eq!(machine.file(&path).as_deref(), Some(UNREADABLE));
+}
+
+#[test]
+fn a_rule_block_without_its_end_is_not_replaced() {
+    let machine = Machine::new();
+    machine.seed_every_kind();
+    let rule = home().join(".claude").join("CLAUDE.md");
+    let own = format!(
+        "{IMPORT_MARKER}{} -->\nold rule\nwhat the user wrote after it\n",
+        rule.display()
+    );
+    let path = config_dir().join(RULE_FILE);
+    machine.fs.seed(&path, own.clone().into_bytes());
+    let host = machine.boot(json!({}));
+    inherit(&host, "all");
+    assert_eq!(machine.file(&path), Some(own.into_bytes()));
 }

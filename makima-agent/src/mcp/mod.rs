@@ -18,7 +18,7 @@
 pub mod config;
 mod disallowed;
 pub mod error;
-mod foreign;
+pub mod foreign;
 pub mod http;
 pub mod oauth;
 pub mod protocol;

@@ -255,3 +255,39 @@ case("a_long_title_is_cut_between_characters", function()
   title = T.title({ title = "a" .. ("é"):rep(40) })
   eq(title, "a" .. ("é"):rep(29))
 end)
+
+case("unix_seconds_reads_iso_times_and_numbers", function()
+  eq(T.unix_seconds("1970-01-01T00:00:00Z"), 0)
+  eq(T.unix_seconds("2024-02-29T12:00:00.5Z"), 1709208000)
+  eq(T.unix_seconds("2024-02-29T14:00:00+02:00"), 1709208000)
+  eq(T.unix_seconds("1969-12-31T23:00:00-01:00"), 0)
+  eq(T.unix_seconds(1709208000), 1709208000)
+  eq(T.unix_seconds(1709208000123), 1709208000)
+  eq(T.unix_seconds("yesterday"), nil)
+  eq(T.unix_seconds("2024-02-29T12:00:00 PST"), nil)
+end)
+
+case("converters_report_when_the_chat_began_and_ended", function()
+  local claude = T.claude(table.concat({
+    '{"type":"user","timestamp":"2024-02-29T12:00:10Z","message":{"role":"user","content":"q"}}',
+    '{"type":"assistant","timestamp":"2024-02-29T12:00:00Z","message":{"role":"assistant","content":"a"}}',
+  }, "\n"))
+  eq(claude.started_at, 1709208000)
+  eq(claude.ended_at, 1709208010)
+  local cline = T.cline('[{"type":"say","say":"task","text":"q","ts":1709208000000}]')
+  eq(cline.started_at, 1709208000)
+  eq(T.claude('{"type":"user","message":{"role":"user","content":"q"}}').started_at, nil)
+end)
+
+case("a_skill_goes_only_into_its_own_folder", function()
+  local project = makima.fs.joinpath(makima.uv.cwd(), "no-such-project")
+  eq(
+    H.skill_target(project, "review-code"),
+    makima.fs.joinpath(project, ".makima", "skills", "review-code", "SKILL.md")
+  )
+  for _, name in ipairs({ "..", ".", "", "../escaped", "a/b", "a\\b", "/abs", "C:", ("x"):rep(65) }) do
+    local path, err = H.skill_target(project, name)
+    eq(path, nil)
+    th.has(err, "not a plain folder name")
+  end
+end)

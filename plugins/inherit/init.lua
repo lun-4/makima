@@ -17,7 +17,7 @@ local T = require("inherit_transcripts")
 
 local RULE_FILE = "AGENTS.md"
 local IMPORT_MARKER = "<!-- imported by makima /inherit from "
-local PROJECT_SKILL_DIR = ".claude/skills"
+local IMPORT_END = "<!-- /imported -->"
 local MAX_RULE_BYTES = 512 * 1024
 -- Enough of a transcript to hold its title or first message without loading
 -- a long chat whole.
@@ -80,6 +80,21 @@ end
 
 -- -- import writers ----------------------------------------------------------
 
+-- The text of one of makima's own files, or "" when there is none yet. Nil
+-- and an error when it is there and cannot be read: writing then would put
+-- the import in place of what the user has.
+local function read_own(path)
+  local text, err = makima.fs.read(path)
+  if text then
+    return text
+  end
+  local meta, stat_err = makima.fs.metadata(path)
+  if not meta and not stat_err then
+    return ""
+  end
+  return nil, "cannot read " .. path .. ": " .. tostring(err or stat_err)
+end
+
 -- Appends a foreign rule to the global makima AGENTS.md inside a marked block.
 
 -- A block already there is replaced, so re-running is idempotent.
@@ -96,18 +111,21 @@ local function import_rule(rule)
     return nil, "larger than " .. MAX_RULE_BYTES .. " bytes"
   end
   local path = makima.fs.joinpath(dir, RULE_FILE)
-  local existing = makima.fs.read(path) or ""
+  local existing, read_err = read_own(path)
+  if not existing then
+    return nil, read_err
+  end
   local marker = IMPORT_MARKER .. rule.path .. " -->"
-  local block = marker .. "\n" .. text:gsub("%s+$", "") .. "\n<!-- /imported -->\n"
+  local block = marker .. "\n" .. text:gsub("%s+$", "") .. "\n" .. IMPORT_END .. "\n"
   local start_at = existing:find(marker, 1, true)
   if start_at then
-    local close_at = existing:find("<!-- /imported -->", start_at, true)
-    local resume = close_at and existing:find("\n", close_at, true)
-    if resume then
-      existing = existing:sub(1, start_at - 1) .. block .. existing:sub(resume + 1)
-    else
-      existing = existing:sub(1, start_at - 1) .. block
+    -- Without its end, the block cannot be told from what the user wrote after it.
+    local close_at = existing:find(IMPORT_END, start_at, true)
+    if not close_at then
+      return nil, path .. " has the start of an earlier import of " .. rule.path .. " but not its end"
     end
+    local resume = existing:find("\n", close_at, true)
+    existing = existing:sub(1, start_at - 1) .. block .. (resume and existing:sub(resume + 1) or "")
   else
     existing = existing .. (existing == "" and "" or "\n") .. block
   end
@@ -119,10 +137,13 @@ local function import_rule(rule)
   return true
 end
 
--- Skills go to `<project>/.claude/skills/<name>/SKILL.md`, a tree makima's own
+-- Skills go to `<project>/.makima/skills/<name>/SKILL.md`, a tree makima's own
 -- skill tool already scans. Source frontmatter is kept as it was.
 local function import_skill(skill, cwd)
-  local target = makima.fs.joinpath(cwd, PROJECT_SKILL_DIR, skill.name, "SKILL.md")
+  local target, target_err = H.skill_target(cwd, skill.name)
+  if not target then
+    return nil, target_err
+  end
   if makima.fs.metadata(target) then
     return nil, "already exists"
   end
@@ -196,13 +217,15 @@ local function import_conversation(conversation, cwd, require_project)
     return nil, "transcript records no project directory"
   end
   -- Dated by the transcript, or a bulk import would bury the sessions the user
-  -- was actually in.
+  -- was actually in. The file's date is the date of a copy as often as not.
   local title = T.title(converted) or IMPORTED_TITLE
+  local mtime = math.floor(conversation.mtime)
   local id, import_err = makima.session.import(converted.messages, {
     key = conversation.path,
     cwd = project or cwd,
     title = title,
-    updated_at = math.floor(conversation.mtime),
+    created_at = converted.started_at or mtime,
+    updated_at = converted.ended_at or mtime,
   })
   if import_err == ALREADY_IMPORTED then
     return nil, ALREADY_IMPORTED
@@ -228,10 +251,30 @@ local function recorded_cwd(conversation)
   return head and T.recorded_cwd(conversation.source, head)
 end
 
+local function ledger_path()
+  local state = makima.env.state_dir()
+  return state and makima.fs.joinpath(state, LEDGER_FILE)
+end
+
 local function read_ledger(path)
   local text = makima.fs.read(path)
   local ok, ledger = pcall(makima.json.decode, text or "")
   return ok and type(ledger) == "table" and ledger or {}
+end
+
+-- Another makima may have saved since this one read, so what either of them
+-- imported stays imported.
+local function save_ledger(path, ledger)
+  for key, saved in pairs(read_ledger(path)) do
+    local ours = ledger[key]
+    if not ours or (saved.imported and not ours.imported) then
+      ledger[key] = saved
+    end
+  end
+  local ok, err = makima.fs.atomic_write(path, makima.json.encode(ledger))
+  if not ok then
+    makima.log.warn("cannot save " .. path .. ": " .. tostring(err))
+  end
 end
 
 local function pending_conversations(ledger, cwd)
@@ -303,18 +346,14 @@ end
 local pass_lock = makima.async.semaphore(1)
 
 local function inherit_project(cwd)
-  local state = makima.env.state_dir()
-  if not state or not cwd then
+  local path = ledger_path()
+  if not path or not cwd then
     return
   end
   local permit = pass_lock:acquire()
-  local path = makima.fs.joinpath(state, LEDGER_FILE)
   local ledger = read_ledger(path)
   local function save()
-    local ok, err = makima.fs.atomic_write(path, makima.json.encode(ledger))
-    if not ok then
-      makima.log.warn("cannot save " .. path .. ": " .. tostring(err))
-    end
+    save_ledger(path, ledger)
   end
 
   if options.memories then
@@ -330,6 +369,22 @@ local function inherit_project(cwd)
     end
   end
   save()
+  permit:release()
+end
+
+-- What `/inherit` imported by hand goes into the ledger too, or a launch with
+-- `sessions` on would bring back a chat the user deleted since.
+local function remember_imported(conversations)
+  local path = ledger_path()
+  if not path or #conversations == 0 then
+    return
+  end
+  local permit = pass_lock:acquire()
+  local ledger = read_ledger(path)
+  for _, conversation in ipairs(conversations) do
+    ledger[conversation.path] = { imported = true, mtime = conversation.mtime }
+  end
+  save_ledger(path, ledger)
   permit:release()
 end
 
@@ -393,9 +448,9 @@ local function build_plan(cwd)
   end
   local configured = H.makima_mcp_names(cwd)
   local mcp = {}
-  for name, server in pairs(H.mcp_servers(cwd)) do
-    server.name = name
-    if not configured[name] then
+  -- With `mcp` on, they start from where they are already.
+  for _, server in ipairs(options.mcp and {} or H.mcp_servers(cwd)) do
+    if server.target and not configured[server.name] then
       mcp[#mcp + 1] = server
     end
   end
@@ -413,29 +468,40 @@ end
 
 -- -- import actions ----------------------------------------------------------
 
+-- Each server goes to the `mcp.toml` of its `target`.
 local function import_mcp(servers)
   if #servers == 0 then
     return nil, "no new MCP servers found"
   end
-  local dir = makima.env.config_dir()
-  if not dir then
-    return nil, "cannot resolve makima config dir"
-  end
-  local path = makima.fs.joinpath(dir, "mcp.toml")
-  local by_name = {}
+  local by_target = {}
   for _, server in ipairs(servers) do
-    by_name[server.name] = server
+    by_target[server.target] = by_target[server.target] or {}
+    by_target[server.target][server.name] = server
   end
-  local existing = makima.fs.read(path) or ""
-  local merged, added = H.merge_mcp_toml(existing, by_name)
+  local merged = {}
+  for path, by_name in pairs(by_target) do
+    local existing, err = read_own(path)
+    if not existing then
+      return nil, err
+    end
+    merged[path] = { H.merge_mcp_toml(existing, by_name) }
+  end
+  local added = {}
+  for path, result in pairs(merged) do
+    local text, names = result[1], result[2]
+    if #names > 0 then
+      makima.fs.mkdir(makima.fs.dirname(path), { parents = true })
+      local ok, err = makima.fs.atomic_write(path, text)
+      if not ok then
+        return nil, "write error: " .. tostring(err)
+      end
+      table.move(names, 1, #names, #added + 1, added)
+    end
+  end
   if #added == 0 then
     return nil, "already configured"
   end
-  makima.fs.mkdir(dir, { parents = true })
-  local ok, err = makima.fs.atomic_write(path, merged)
-  if not ok then
-    return nil, "write error: " .. tostring(err)
-  end
+  table.sort(added)
   return added
 end
 
@@ -456,9 +522,16 @@ end
 -- transcript names, so a chat resumes where it belongs.
 local function import_project_conversations(cwd)
   local conversations = H.list_conversations(cwd, nil, true)
-  return tally_line("conversations", conversations, function(conversation)
-    return import_conversation(conversation, cwd) ~= nil
+  local imported = {}
+  local tally = tally_line("conversations", conversations, function(conversation)
+    local id, detail = import_conversation(conversation, cwd)
+    if id or detail == ALREADY_IMPORTED then
+      imported[#imported + 1] = conversation
+    end
+    return id ~= nil
   end)
+  remember_imported(imported)
+  return tally
 end
 
 -- Imports every conversation on the machine, each into the project it recorded.
@@ -469,14 +542,17 @@ local function import_every_conversation()
   local conversations = H.list_conversations(nil, nil, false)
   local done, skipped_dup, skipped = 0, 0, 0
   local reasons = {}
+  local imported = {}
   for _, conversation in ipairs(conversations) do
     -- The second return is the title on success and an error on failure, so
     -- only the id (and a successful call) says which happened.
     local id, reason = import_conversation(conversation, nil, true)
     if id then
       done = done + 1
+      imported[#imported + 1] = conversation
     elseif reason == ALREADY_IMPORTED then
       skipped_dup = skipped_dup + 1
+      imported[#imported + 1] = conversation
     else
       -- A chat with no project, an unreadable one and an oversized one are
       -- different outcomes, so each is reported rather than summed.
@@ -484,6 +560,7 @@ local function import_every_conversation()
       reasons[tostring(reason)] = (reasons[tostring(reason)] or 0) + 1
     end
   end
+  remember_imported(imported)
   local summary =
     string.format("conversations: %d imported, %d already imported, %d skipped", done, skipped_dup, skipped)
   local details = {}
@@ -591,8 +668,8 @@ local function run_picker(cwd)
   local plan = build_plan(cwd)
   local items = {
     { label = "Rules (" .. #plan.rules .. ")", detail = "foreign rule files makima does not load itself" },
-    { label = "Skills (" .. #plan.skills .. ")", detail = "copy into this project's .claude/skills" },
-    { label = "MCP servers (" .. #plan.mcp .. ")", detail = "take them over: append to ~/.config/makima/mcp.toml" },
+    { label = "Skills (" .. #plan.skills .. ")", detail = "copy into this project's .makima/skills" },
+    { label = "MCP servers (" .. #plan.mcp .. ")", detail = "copy one into makima's mcp.toml" },
     {
       label = "Memories (" .. #plan.memories .. ")",
       detail = "what Claude Code and oh-my-pi remember of this project",
@@ -617,12 +694,12 @@ local function run_picker(cwd)
       return skill.description ~= "" and skill.description or skill.location
     end)
   elseif event.index == 3 then
-    local added, err = import_mcp(plan.mcp)
-    if added then
-      announce("Added " .. table.concat(added, ", ") .. " to mcp.toml. Restart makima to connect.")
-    else
-      announce("MCP import: " .. tostring(err))
-    end
+    -- Where it comes from and where it goes, and none of its values.
+    pick_and_apply(cwd, plan.mcp, function(server)
+      return import_mcp({ server })
+    end, function(server)
+      return server.origin .. " to " .. server.target
+    end)
   elseif event.index == 4 then
     pick_and_apply(cwd, plan.memories, function(memory)
       return import_memory(memory, cwd)
@@ -638,7 +715,11 @@ local function run_picker(cwd)
       conversation.age = conversation.mtime > 0 and makima.time.at(math.floor(conversation.mtime)) or nil
     end
     pick_and_apply(cwd, plan.conversations, function(conversation)
-      return import_conversation(conversation, cwd)
+      local id, detail = import_conversation(conversation, cwd)
+      if id or detail == ALREADY_IMPORTED then
+        remember_imported({ conversation })
+      end
+      return id, detail
     end, function(conversation)
       return project_line(conversation.cwd)
     end)

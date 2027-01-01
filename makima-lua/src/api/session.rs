@@ -107,6 +107,8 @@ struct ImportOpts {
     cwd: String,
     title: String,
     updated_at: u64,
+    #[serde(default)]
+    created_at: Option<u64>,
 }
 
 from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts, ImportOpts);
@@ -416,6 +418,7 @@ async fn set_title(
 ///   `cwd` (string) directory it belongs to.
 ///   `title` (string) name in the session list.
 ///   `updated_at` (integer) unix seconds of its last activity.
+///   Optional: `created_at` (integer) unix seconds of its first activity, `updated_at` if left out.
 /// @return (string|nil, string|nil) Id of the new session, or nil and an error.
 /// @example
 /// local id, err = makima.session.import({
@@ -454,7 +457,7 @@ fn save_imported(
     session.id = id;
     session.replace_messages(messages);
     session.set_title(opts.title);
-    session.created_at = opts.updated_at;
+    session.created_at = opts.created_at.unwrap_or(opts.updated_at);
     session.updated_at = opts.updated_at;
     Ok(store_new(state_dir, &session)?.then_some(id))
 }

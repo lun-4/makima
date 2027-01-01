@@ -11,6 +11,8 @@ local M = {}
 -- The largest transcript we are willing to read into Lua memory (see the
 -- plugin's memory cap). Listing never reads bodies, so this only gates import.
 M.MAX_TRANSCRIPT_BYTES = 24 * 1024 * 1024
+-- The longest name Agent Skills allows.
+local MAX_SKILL_NAME = 64
 -- The skill folders of other agents that makima does not read by itself: under
 -- the home directory, and under each folder of the project.
 M.SKILL_DIRS = {
@@ -175,103 +177,25 @@ local function scan_skills(root, into, seen)
   end
 end
 
--- Flattens an arbitrary on-disk MCP server entry to the shape makima writes
--- into its own `mcp.toml`: `{ command = {...} }` or `{ url, headers }`.
--- Returns nil for an entry we cannot express (bad transport, no endpoint).
-local function normalize_mcp(server)
-  if type(server) ~= "table" then
-    return nil
+-- Where `/inherit` copies a skill: `<cwd>/.makima/skills/<name>/SKILL.md`. The
+-- name comes from a file someone else wrote, so it must be one plain folder
+-- name, and no folder on the way may be a link that leads elsewhere. Nil and
+-- the reason otherwise.
+function M.skill_target(cwd, name)
+  if type(name) ~= "string" or #name > MAX_SKILL_NAME or not name:match("^[%w][%w._%-]*$") then
+    return nil, "not a plain folder name: " .. tostring(name)
   end
-  if server.enabled == false or server.disabled == true then
-    return nil
-  end
-  local command = server.command
-  if type(command) == "table" then
-    command = { table.unpack(command) }
-  elseif type(command) == "string" then
-    command = { command }
-  end
-  if command and #command > 0 then
-    for _, arg in ipairs(server.args or {}) do
-      command[#command + 1] = tostring(arg)
-    end
-    local environment = {}
-    for key, value in pairs(server.env or server.environment or {}) do
-      if type(value) == "string" then
-        environment[key] = value
-      end
-    end
-    return { command = command, environment = next(environment) and environment or nil }
-  end
-  local url = server.url or server.serverUrl
-  if type(url) == "string" and url:match("^https?://") then
-    local headers = {}
-    for key, value in pairs(server.headers or {}) do
-      if type(value) == "string" then
-        headers[key] = value
-      end
-    end
-    return { url = url, headers = next(headers) and headers or nil }
-  end
-  return nil
-end
-
--- Reads `mcpServers` (Claude/Cursor/Windsurf/Gemini style) or `mcp.servers`
--- (VS Code style) from one JSON file and merges into `into`.
-local function add_json_mcp(into, path)
-  local data = read_json(path)
-  if not data then
-    return
-  end
-  local servers = data.mcpServers or (data.mcp and data.mcp.servers) or data.servers
-  if type(servers) ~= "table" then
-    return
-  end
-  for name, server in pairs(servers) do
-    if into[name] == nil then
-      local normalized = normalize_mcp(server)
-      if normalized then
-        into[name] = normalized
-      end
+  local path = cwd
+  for _, part in ipairs({ ".makima", "skills", name, "SKILL.md" }) do
+    path = join(path, part)
+    local meta, err = makima.fs.metadata(path)
+    if err then
+      return nil, "cannot check " .. path .. ": " .. tostring(err)
+    elseif meta and meta.is_symlink then
+      return nil, path .. " is a link"
     end
   end
-end
-
--- Codex keeps MCP servers as `[mcp_servers.<name>]` in a TOML file. There is
--- no TOML decoder in the Lua API, so only the fields a server needs are
--- scraped: command, args, url, and inline env.
-local function add_toml_mcp(into, path)
-  local text = read(path)
-  if not text then
-    return
-  end
-  local current
-  for line in text:gmatch("([^\n]*)") do
-    local section = line:match("^%s*%[mcp_servers%.([%w%-_]+)%]")
-    if section then
-      current = section
-      into[current] = into[current] or {}
-    elseif current then
-      local command = line:match('^%s*command%s*=%s*"([^"]*)"')
-      local url = line:match('^%s*url%s*=%s*"([^"]*)"')
-      local args = line:match("^%s*args%s*=%s*%[(.*)%]")
-      if command then
-        into[current].command = { command }
-      elseif url then
-        into[current].url = url
-      elseif args then
-        local list = {}
-        for arg in args:gmatch('"([^"]*)"') do
-          list[#list + 1] = arg
-        end
-        if into[current].command then
-          for _, arg in ipairs(list) do
-            into[current].command[#into[current].command + 1] = arg
-          end
-        end
-      end
-    end
-  end
+  return path
 end
 
 -- TOML basic-string quoting. `string.format("%q", s)` emits Lua escapes
@@ -351,106 +275,18 @@ function M.merge_mcp_toml(existing, servers)
   return table.concat(out, "\n") .. "\n", names
 end
 
--- Every MCP server discoverable on this machine, keyed by a sanitized name.
--- Earlier sources win, so the user's own makima config always beats a
--- foreign one (the caller adds makima's servers first).
+-- The servers `/inherit` can copy, each with the `mcp.toml` it goes to: those
+-- the user's other agents start everywhere go to makima's global one, and
+-- those they keep for this project alone to the project's. The discovery is
+-- the one `plugins.inherit.mcp` uses, so nothing a repository ships, nothing
+-- of another project and nothing turned off is among them.
 function M.mcp_servers(cwd)
-  local sides = {}
-  local h = home()
-  local function side(name)
-    sides[name] = sides[name] or {}
-    return sides[name]
+  local global = makima.env.config_dir()
+  local servers = makima.mcp.inheritable(cwd) or {}
+  for _, server in ipairs(servers) do
+    server.target = server.project and join(cwd, ".makima", "mcp.toml") or (global and join(global, "mcp.toml"))
   end
-
-  if h then
-    local claude = env("CLAUDE_CONFIG_DIR") or join(h, ".claude")
-    add_json_mcp(side("claude"), join(claude, "mcp.json"))
-    local desktop = read_json(join(h, ".claude.json"))
-    if desktop and type(desktop.mcpServers) == "table" then
-      local into = side("claude")
-      for name, server in pairs(desktop.mcpServers) do
-        if into[name] == nil then
-          local normalized = normalize_mcp(server)
-          if normalized then
-            into[name] = normalized
-          end
-        end
-      end
-    end
-    if desktop and type(desktop.projects) == "table" then
-      local into = side("claude")
-      for _, project in pairs(desktop.projects) do
-        if type(project) == "table" and type(project.mcpServers) == "table" then
-          for name, server in pairs(project.mcpServers) do
-            if into[name] == nil then
-              local normalized = normalize_mcp(server)
-              if normalized then
-                into[name] = normalized
-              end
-            end
-          end
-        end
-      end
-    end
-    add_json_mcp(side("cursor"), join(h, ".cursor", "mcp.json"))
-    add_json_mcp(side("windsurf"), join(h, ".codeium", "windsurf", "mcp_config.json"))
-    add_json_mcp(side("gemini"), join(h, ".gemini", "settings.json"))
-    add_toml_mcp(side("codex"), join(h, ".codex", "config.toml"))
-    local copilot = env("COPILOT_HOME") or join(h, ".copilot")
-    add_json_mcp(side("copilot"), join(copilot, "mcp-config.json"))
-    add_json_mcp(side("opencode"), join(h, ".config", "opencode", "opencode.json"))
-    add_json_mcp(side("omp"), join(h, ".omp", "agent", "mcp.json"))
-  end
-
-  -- Cline keeps its MCP settings in the VS Code global storage of whichever
-  -- editor is installed.
-  local editors = editor_config_dir()
-  if editors then
-    for _, editor in ipairs({ "Code", "Code - Insiders", "VSCodium", "Cursor" }) do
-      add_json_mcp(
-        side("cline"),
-        join(editors, editor, "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
-      )
-    end
-  end
-
-  local into = {}
-  local order = {
-    "claude",
-    "cursor",
-    "windsurf",
-    "vscode",
-    "gemini",
-    "codex",
-    "copilot",
-    "cline",
-    "opencode",
-    "omp",
-  }
-  order[#order + 1] = "project"
-  local project = side("project")
-  add_json_mcp(project, join(cwd, ".mcp.json"))
-  add_json_mcp(project, join(cwd, "mcp.json"))
-  add_json_mcp(project, join(cwd, ".vscode", "mcp.json"))
-  add_json_mcp(project, join(cwd, ".cursor", "mcp.json"))
-  add_json_mcp(project, join(cwd, ".gemini", "settings.json"))
-  add_json_mcp(project, join(cwd, ".claude", "mcp.json"))
-  add_json_mcp(project, join(cwd, ".claude", ".mcp.json"))
-
-  for _, name in ipairs(order) do
-    for server_name, server in pairs(sides[name] or {}) do
-      local sanitized = server_name:gsub("[^%w%-]", "-"):sub(1, 40)
-      if sanitized == "" then
-        sanitized = "server"
-      end
-      if into[sanitized] == nil then
-        into[sanitized] = server
-        into[sanitized].origin_source = name
-        into[sanitized].origin_name = server_name
-      end
-    end
-  end
-  return into
+  return servers
 end
 
 -- MCP server entries makima itself already declares, so the planner never
@@ -458,10 +294,8 @@ end
 function M.makima_mcp_names(cwd)
   local names = {}
   local function add_from(path)
-    if not is_file(path) then
-      return
-    end
-    local text = read(path)
+    -- One that cannot be read is refused when the import writes.
+    local text = read(path) or ""
     for name in text:gmatch("%[mcp%.([%w%-_]+)%]") do
       names[name] = true
     end

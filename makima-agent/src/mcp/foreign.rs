@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -40,10 +40,12 @@ const TOML_EXTENSION: &str = "toml";
 const SSE_TRANSPORT: &str = "sse";
 const AUTHORIZATION: &str = "Authorization";
 
-pub(super) struct ForeignServer {
+pub struct ForeignServer {
     pub name: String,
     pub config: RawServerConfig,
     pub origin: PathBuf,
+    /// Declared for the project in `cwd` alone, not for every project.
+    pub project: bool,
 }
 
 /// Servers stay untyped here so one malformed entry does not cost the file.
@@ -154,8 +156,11 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let text = match fs::read_to_string(path) {
+fn parse<T: DeserializeOwned>(
+    path: &Path,
+    read: impl FnOnce(&Path) -> IoResult<String>,
+) -> Option<T> {
+    let text = match read(path) {
         Ok(text) => text,
         Err(error) => {
             if error.kind() != ErrorKind::NotFound {
@@ -186,7 +191,8 @@ fn editor_config_dir(home: &Path) -> PathBuf {
     })
 }
 
-fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
+/// Every file `discover` reads, for a caller that reads them itself.
+pub fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
     let editors = editor_config_dir(home);
     CONFIG_FILES.iter().map(|file| home.join(file)).chain(
         CLINE_EDITORS
@@ -195,21 +201,35 @@ fn config_files(home: &Path) -> impl Iterator<Item = PathBuf> {
     )
 }
 
-/// Every server the user's other agents would start in `cwd`. The first file to
-/// use a name keeps it.
 pub(super) fn discover(home: &Path, cwd: &Path) -> Vec<ForeignServer> {
+    discover_with(home, cwd, |path| fs::read_to_string(path))
+}
+
+/// Every server the user's other agents would start in `cwd`, with each of
+/// `config_files` read by {read}. The first file to use a name keeps it.
+pub fn discover_with(
+    home: &Path,
+    cwd: &Path,
+    mut read: impl FnMut(&Path) -> IoResult<String>,
+) -> Vec<ForeignServer> {
     let cwd = cwd.to_string_lossy();
     let mut found: Vec<ForeignServer> = Vec::new();
     for path in config_files(home) {
-        let Some(file) = read::<ForeignFile>(&path) else {
+        let Some(file) = parse::<ForeignFile>(&path, &mut read) else {
             continue;
         };
         let project_servers = file
             .projects
             .into_iter()
             .filter(|(dir, project)| !project.servers.is_empty() && dirs_equal(dir, &cwd))
-            .flat_map(|(_, project)| project.servers);
-        for (raw_name, value) in project_servers.chain(file.servers).chain(file.mcp) {
+            .flat_map(|(_, project)| project.servers)
+            .map(|server| (server, true));
+        let user_servers = file
+            .servers
+            .into_iter()
+            .chain(file.mcp)
+            .map(|server| (server, false));
+        for ((raw_name, value), project) in project_servers.chain(user_servers) {
             let name = sanitize_name(&raw_name);
             if !is_valid_server_name(&name) || found.iter().any(|server| server.name == name) {
                 continue;
@@ -226,6 +246,7 @@ pub(super) fn discover(home: &Path, cwd: &Path) -> Vec<ForeignServer> {
                     name,
                     config: RawServerConfig::runtime(transport),
                     origin: path.clone(),
+                    project,
                 });
             }
         }

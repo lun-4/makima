@@ -423,6 +423,7 @@ fn merge_inherited(config: &mut McpConfig, servers: Vec<ForeignServer>) {
         name,
         config: mut server,
         origin,
+        ..
     } in servers
     {
         let Entry::Vacant(slot) = config.mcp.entry(name) else {
@@ -851,6 +852,7 @@ enabled = true
             name: name.into(),
             config: stdio_raw(&[program]),
             origin: PathBuf::from("/other/mcp.json"),
+            project: false,
         }
     }
 

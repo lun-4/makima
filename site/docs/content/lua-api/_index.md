@@ -116,6 +116,7 @@ The rules:
 | [`makima.keymap`](#makima-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`makima.log`](#makima-log) | Structured logging for plugins. |
 | [`makima.match`](#makima-match) | Fuzzy matching via nucleo, the same matcher makima's built-in pickers use. |
+| [`makima.mcp`](#makima-mcp) | MCP servers from elsewhere. |
 | [`makima.api.mode`](#makima-api-mode) | `makima.api.mode`: define, override and list agent modes. |
 | [`makima.model`](#makima-model) | Model catalog reads that address no agent. |
 | [`makima.net`](#makima-net) | HTTP clients: a guarded `request` for web content and a raw, streaming |
@@ -4070,7 +4071,8 @@ makima.fs.metadata({path})
 
 Get metadata for the file or directory at {path}.
 Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
-and `mtime` (number, fractional seconds since the Unix epoch; absent when the
+`is_symlink` (boolean, whether {path} itself is a symbolic link; the other
+fields describe its target), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
 filesystem does not report a modification time).
 If {path} does not exist, returns nil with no error.
 
@@ -5279,6 +5281,46 @@ result as a boolean predicate for `table.sort`:
 **Returns:** (`integer`) -1, 0, or 1.
 
 
+## makima.mcp {#makima-mcp}
+
+MCP servers from elsewhere. makima's own come from `mcp.toml`, and
+`/mcp` shows them.
+
+```lua
+local servers = makima.mcp.inheritable(makima.uv.cwd())
+```
+
+---
+
+### `makima.mcp.inheritable()` {#makima-mcp-inheritable}
+
+```lua
+makima.mcp.inheritable({cwd})
+```
+
+The MCP servers the user's other coding agents would start in {cwd}, read
+the way makima reads them when `plugins.inherit.mcp` is on: from their
+config under the home directory, never from a file a repository ships. A
+server one of them turned off is not among them, and neither is one they
+keep for another project.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{cwd}` (`string`) Project directory.
+
+**Returns:** (`table[]?`, `string?`) Servers, or nil and an error. Each has `name`, `origin` (the file that declares it), `project` (true when only {cwd} has it), and either `command` (array) with an optional `environment`, or `url` with optional `headers`.
+
+**Example:**
+
+```lua
+for _, server in ipairs(makima.mcp.inheritable(makima.uv.cwd()) or {}) do
+  print(server.name, server.origin)
+end
+```
+
+
 ## makima.api.mode {#makima-api-mode}
 
 `makima.api.mode`: define, override and list agent modes. Built-in
@@ -6157,6 +6199,9 @@ stay deleted.
   - `cwd` (`string`) directory it belongs to.
   - `title` (`string`) name in the session list.
   - `updated_at` (`integer`) unix seconds of its last activity.
+
+  Optional: `created_at` (integer) unix seconds of its first activity, `updated_at` if left out.
+
 
 **Returns:** (`string|nil`, `string|nil`) Id of the new session, or nil and an error.
 

@@ -77,6 +77,8 @@ impl FsBackend for RealFs {
                     size: meta.len(),
                     is_file: meta.is_file(),
                     is_dir: meta.is_dir(),
+                    is_symlink: std::fs::symlink_metadata(&path)
+                        .is_ok_and(|link| link.file_type().is_symlink()),
                     mtime: meta.modified().ok(),
                 })
             })

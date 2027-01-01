@@ -67,6 +67,8 @@ pub struct FsMeta {
     pub size: u64,
     pub is_file: bool,
     pub is_dir: bool,
+    /// The path itself is a symbolic link; the other fields are of its target.
+    pub is_symlink: bool,
     pub mtime: Option<std::time::SystemTime>,
 }
 
@@ -125,6 +127,7 @@ struct Metadata {
     size: u64,
     is_file: bool,
     is_dir: bool,
+    is_symlink: bool,
     mtime: Option<f64>,
 }
 
@@ -136,6 +139,7 @@ impl From<FsMeta> for Metadata {
             size: meta.size,
             is_file: meta.is_file,
             is_dir: meta.is_dir,
+            is_symlink: meta.is_symlink,
             mtime: meta
                 .mtime
                 .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
@@ -255,7 +259,7 @@ fn string_list(value: Value, err: &str) -> LuaResult<Vec<String>> {
 
 pub(crate) struct FsBackendHandle(pub(crate) std::sync::Arc<dyn FsBackend>);
 
-fn backend(lua: &Lua) -> LuaResult<std::sync::Arc<dyn FsBackend>> {
+pub(crate) fn backend(lua: &Lua) -> LuaResult<std::sync::Arc<dyn FsBackend>> {
     lua.app_data_ref::<FsBackendHandle>()
         .map(|h| std::sync::Arc::clone(&h.0))
         .ok_or_else(|| mlua::Error::runtime(NO_FS_BACKEND))
@@ -350,7 +354,8 @@ async fn read_bytes(
 
 /// Get metadata for the file or directory at {path}.
 /// Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
-/// and `mtime` (number, fractional seconds since the Unix epoch; absent when the
+/// `is_symlink` (boolean, whether {path} itself is a symbolic link; the other
+/// fields describe its target), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
 /// filesystem does not report a modification time).
 /// If {path} does not exist, returns nil with no error.
 ///
