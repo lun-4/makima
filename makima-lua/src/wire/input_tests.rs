@@ -661,7 +661,7 @@ fn a_dormant_child_takes_input_once_it_woke() {
 fn a_closed_child_takes_no_input() {
     let fixture = Fixture::new();
     let child = fixture.child();
-    assert!(fixture.client.input(child.id()).is_some());
+    until(&fixture.client, child.id(), |_| true);
     child.close_subtree().unwrap();
     in_time(async {
         let is_open = |state: Arc<InputState>| !state.lifecycle.is_over();

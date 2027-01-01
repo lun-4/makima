@@ -3,6 +3,7 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,13 +38,14 @@ use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanS
 use makima_storage::session_lock;
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
 use makima_storage::sessions::StoredMode;
+use smol::future::poll_once;
 use test_case::test_case;
 
 use super::super::EventLoop;
 use super::super::lock::LOCK_LOST_MSG;
 use super::super::tests::{
-    catch_up, connect, open_client, preparer, pump_until, set_preparer, show_client,
-    shutdown_manager, sync_preparer, with_event_loop,
+    catch_up, connect, preparer, pump_until, set_preparer, show_client, shutdown_manager,
+    sync_preparer, with_event_loop,
 };
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -2677,13 +2679,19 @@ fn an_implementation_starts_without_the_client_that_approved_it() {
     with_event_loop(|event_loop| {
         let (index, _, requests, _host) = setup(event_loop);
         let port = event_loop.ctx.lua_event_handle.clone();
-        let other = open_client(event_loop, index, &port, |_| {});
         let (checkpoint, gate) = Held::new();
         hook_root_checkpoint(event_loop, index, RootCheckpoint::HoldSaved(gate));
         approve(event_loop, index, false);
         checkpoint.entered();
-        show_client(&mut event_loop.sessions[index], other);
+        // A port follows a session once, so the worker lets go of the client that approved as soon as
+        // it hears of this one. The new one has the journal only once the save is through.
+        let session_id = event_loop.sessions[index].id().to_string();
+        let mut subscribing = pin!(port.subscribe(session_id));
+        assert!(smol::block_on(poll_once(&mut subscribing)).is_none());
+        port.sync().unwrap().recv_timeout(WAIT).unwrap();
         checkpoint.release();
+        let other = smol::block_on(subscribing).unwrap();
+        show_client(&mut event_loop.sessions[index], other);
         let (model, _, _, _) = requests.recv_timeout(WAIT).unwrap();
         assert_eq!(model, model_id(TARGET_MODEL));
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();

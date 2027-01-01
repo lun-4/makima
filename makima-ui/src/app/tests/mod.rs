@@ -588,6 +588,7 @@ fn running_root_app() -> (App, flume::Receiver<AgentInput>) {
         .unwrap();
     app.record_run_start(run_id);
     rx.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.hear_until_now();
     (app, rx)
 }
 
