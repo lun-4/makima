@@ -703,6 +703,21 @@ fn merge_delta(envelope: &mut Envelope, next: Envelope) -> Option<Envelope> {
     }
 }
 
+#[cfg(test)]
+fn as_values(message: JournalMessage<&RawValue, &RawValue>) -> JournalMessage<Value, Value> {
+    let value = |record: &RawValue| serde_json::from_str(record.get()).expect("a record is JSON");
+    match message {
+        JournalMessage::Start { after_ord } => JournalMessage::Start { after_ord },
+        JournalMessage::Stored { ord, record } => JournalMessage::Stored {
+            ord,
+            record: value(record),
+        },
+        JournalMessage::CaughtUp(head) => JournalMessage::CaughtUp(head),
+        JournalMessage::Live(record) => JournalMessage::Live(value(record)),
+        JournalMessage::Saved { ord, later } => JournalMessage::Saved { ord, later },
+    }
+}
+
 /// `None` for the end of a replay, which the answer to the request reports.
 pub(super) fn encode_journal(
     session_id: &str,
@@ -1033,6 +1048,26 @@ impl SessionReceiver {
         self.hand(Passed::Journal(Box::new(message)));
     }
 
+    /// A record of the journal, {bytes} long, of which this end keeps only its place. The client reads it.
+    pub(super) fn recorded(&mut self, event: JournalEvent<&RawValue>, bytes: usize) {
+        if !self.started {
+            return;
+        }
+        let JournalEvent {
+            ord, live, record, ..
+        } = event;
+        let message = match live {
+            true => JournalMessage::Live(record),
+            false => {
+                self.common.loaded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                JournalMessage::Stored { ord, record }
+            }
+        };
+        self.place.follow(&message);
+        #[cfg(test)]
+        self.hand(Passed::Journal(Box::new(as_values(message))));
+    }
+
     /// Fails for what nobody could show. Whether it can be read is up to the client.
     pub(super) fn asked(&self, request: Request) -> Result<(), RpcError> {
         // The new stream asks again.
@@ -1081,18 +1116,15 @@ impl SessionReceiver {
                 self.journal(JournalMessage::Start { after_ord });
             }
             JOURNAL => {
-                let JournalEvent {
-                    session_id: _,
-                    ord,
-                    live,
-                    record,
-                } = read::<JOURNAL>(params)?;
-                if live {
-                    self.journal(JournalMessage::Live(record));
-                } else {
-                    self.common.loaded_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    self.journal(JournalMessage::Stored { ord, record });
-                }
+                let event = read::<JOURNAL>(params)?;
+                let record = serde_json::value::to_raw_value(&event.record)?;
+                let event = JournalEvent {
+                    session_id: event.session_id,
+                    ord: event.ord,
+                    live: event.live,
+                    record: &*record,
+                };
+                self.recorded(event, bytes);
             }
             JOURNAL_SAVED => {
                 let JournalSaved { ord, later, .. } = read::<JOURNAL_SAVED>(params)?;

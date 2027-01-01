@@ -13,18 +13,18 @@ use std::time::{Duration, Instant};
 use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HINTS, JOURNAL_START, KEYMAPS, MCP_LIST, MODES_LIST,
-    Mark, Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST,
-    TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT,
-    WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
+    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HINTS, JOURNAL, JOURNAL_START, KEYMAPS, MCP_LIST,
+    MODES_LIST, Mark, Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE,
+    SYNC, TOAST, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND,
+    WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Message, Notification, Outline,
-    Request, RequestId, Response, RpcError,
+    Request, RequestId, Response, RpcError, method_of,
 };
 use makima_protocol::session::{SESSION_REFUSED_CODE, SessionReply};
-use makima_protocol::subscribe::{SessionParams, SubscribeParams};
+use makima_protocol::subscribe::{JournalEvent, SessionParams, SubscribeParams};
 use makima_protocol::ui;
 use makima_protocol::window::{
     WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen, WindowResync,
@@ -33,6 +33,7 @@ use makima_protocol::window::{
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use smol::Timer;
 use smol::future::{or, pending};
 
@@ -136,6 +137,13 @@ pub(super) struct Client {
     link: u64,
     /// The sessions whose agents this client let run.
     activated: HashSet<String>,
+}
+
+/// A line of a journal, with the record as it came.
+#[derive(Deserialize)]
+struct JournalLine<'a> {
+    #[serde(borrow)]
+    params: JournalEvent<&'a RawValue>,
 }
 
 #[derive(Clone, Copy)]
@@ -878,6 +886,13 @@ impl Client {
     }
 
     async fn on_line(&mut self, line: &str) -> Result<(), CodecError> {
+        // The session reads the record, so nothing here builds it.
+        if method_of(line) == Some(JOURNAL)
+            && let Ok(JournalLine { params }) = serde_json::from_str(line)
+        {
+            self.on_journal_line(params, line);
+            return Ok(());
+        }
         let message = match Message::decode(line) {
             Ok(message) => message,
             Err(error) => return self.on_unreadable(line, &error),
@@ -934,6 +949,18 @@ impl Client {
                 Ok(())
             }
         }
+    }
+
+    fn on_journal_line(&mut self, event: JournalEvent<&RawValue>, line: &str) {
+        let Some((_, receiver)) = self.sessions.get_mut(&event.session_id) else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        receiver.holds(true);
+        receiver.recorded(event, line.len());
+        receiver.pass(line);
+        #[cfg(debug_assertions)]
+        receiver.holds(false);
     }
 
     fn on_notification(
