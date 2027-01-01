@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use makima_client::{Call, Failure, Raw, Time};
-use ukai_protocol::REVOKED_THREADS_GO_ON;
+use ukai_protocol::{KEPT_ENROLL_AGAIN, REVOKED_THREADS_GO_ON};
 
 use crate::{
     action::RevokeAction,
@@ -102,11 +102,13 @@ impl Asking {
     }
 
     fn view(&self) -> Option<Revocation> {
+        let keeps = !self.chosen(LET_IN, true).is_empty();
         Some(Revocation {
             machine: self.machine.clone(),
             name: self.name.clone(),
             fates: self.decided.fates.clone()?,
             goes_on: REVOKED_THREADS_GO_ON.to_owned(),
+            after_keeping: keeps.then(|| KEPT_ENROLL_AGAIN.to_owned()),
             is_asking: self.asked.is_some(),
         })
     }
@@ -268,6 +270,19 @@ mod tests {
         let last = shown(desk).pop().flatten().expect("it is open");
         let fates = last.fates.into_iter();
         fates.map(|fate| (fate.key, fate.is_kept)).collect()
+    }
+
+    #[test]
+    fn keeping_a_machine_says_that_it_may_have_to_be_enrolled_again() {
+        let mut desk = opened();
+        let impact = json!({ "introduced": ["phone"], "revoked": ["old"] });
+        desk.answer(IMPACT_OF, &impact);
+        let after_keeping = |desk: &mut Desk| shown(desk).pop().flatten().unwrap().after_keeping;
+        assert_eq!(after_keeping(&mut desk), None);
+        choose(&mut desk, "out old", false);
+        assert_eq!(after_keeping(&mut desk), None);
+        choose(&mut desk, "in phone", true);
+        assert_eq!(after_keeping(&mut desk).as_deref(), Some(KEPT_ENROLL_AGAIN));
     }
 
     #[test]
