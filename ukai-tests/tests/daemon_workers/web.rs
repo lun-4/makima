@@ -1161,7 +1161,7 @@ fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
 /// So a page that forgets can tell whether its login still counts.
 #[test]
 fn a_browser_hears_that_its_login_ended_before_the_daemon_hangs_up() {
-    let desk = Machine::new();
+    let mut desk = Machine::new();
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
     let token = page.eval(TOKEN_OF_PAGE);
@@ -1181,7 +1181,7 @@ fn a_browser_hears_that_its_login_ended_before_the_daemon_hangs_up() {
 /// The notice is beside what a page shows that is not logged in.
 #[test]
 fn a_browser_that_forgets_without_its_daemon_says_that_its_login_still_counts() {
-    let desk = Machine::new();
+    let mut desk = Machine::new();
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
     let Machine {
