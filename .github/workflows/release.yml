@@ -202,12 +202,14 @@ jobs:
       - run: rg --version && rustc --version && node --version
       # What `just test` does with a page that is there, but for the tests of the web client in a browser,
       # which need a Chrome. macOS allows 256 open files, which some tests need more than, and its folder
-      # for temporary files lies behind a link.
+      # for temporary files lies behind a link. 64 tests at once starve each other until their hang guards fire.
       - run: |
           ulimit -n 65536
           TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)
           export TMPDIR
           cargo nextest run --workspace -E 'not (package(ukai-tests) & test(/::web::/))'
+        env:
+          NEXTEST_TEST_THREADS: 16
 
   upload:
     name: Upload archives
