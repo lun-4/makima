@@ -325,7 +325,7 @@ impl PluginHost {
         self.inner
             .lanes
             .tx
-            .send(Request::SetShell(config.agent.shell.into()))
+            .send(Request::SetShell(config.agent.shell.clone().into()))
             .map_err(|_| PluginError::HostDead)?;
         self.load_builtins(&config.plugins)
     }

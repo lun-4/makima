@@ -5,7 +5,6 @@ mod args;
 mod commands;
 mod daemon;
 mod elsewhere;
-mod old_places;
 mod sessions;
 
 use std::env;
@@ -58,12 +57,8 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>, program: Program) -> R
     } = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let state = StateDir::resolve().context("resolve state directory")?;
     match command {
-        None => {
-            old_places::check(&state)?;
-            threads(state, storage_server.or(program.storage_server))
-        }
+        None => threads(state, storage_server.or(program.storage_server)),
         Some(Command::Daemon(args)) => {
-            old_places::check(&state)?;
             let ConfigFlags { no_plugins, no_jit } = program.config_flags;
             let config = (program.config)(ConfigFlags {
                 no_plugins: no_plugins || args.no_plugins,
@@ -73,9 +68,6 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>, program: Program) -> R
             daemon::daemon(&state, args)
         }
         Some(command) => {
-            if matches!(command, Command::Check) {
-                old_places::check(&state)?;
-            }
             commands::on_stdio(|input, out| commands::run(command, &state, input, out))
         }
     }

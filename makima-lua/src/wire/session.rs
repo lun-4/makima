@@ -703,6 +703,21 @@ fn merge_delta(envelope: &mut Envelope, next: Envelope) -> Option<Envelope> {
     }
 }
 
+#[cfg(test)]
+fn as_values(message: JournalMessage<&RawValue, &RawValue>) -> JournalMessage<Value, Value> {
+    let value = |record: &RawValue| serde_json::from_str(record.get()).expect("a record is JSON");
+    match message {
+        JournalMessage::Start { after_ord } => JournalMessage::Start { after_ord },
+        JournalMessage::Stored { ord, record } => JournalMessage::Stored {
+            ord,
+            record: value(record),
+        },
+        JournalMessage::CaughtUp(head) => JournalMessage::CaughtUp(head),
+        JournalMessage::Live(record) => JournalMessage::Live(value(record)),
+        JournalMessage::Saved { ord, later } => JournalMessage::Saved { ord, later },
+    }
+}
+
 /// `None` for the end of a replay, which the answer to the request reports.
 pub(super) fn encode_journal(
     session_id: &str,
@@ -1033,6 +1048,26 @@ impl SessionReceiver {
         self.hand(Passed::Journal(Box::new(message)));
     }
 
+    /// A record of the journal, {bytes} long, of which this end keeps only its place. The client reads it.
+    pub(super) fn recorded(&mut self, event: JournalEvent<&RawValue>, bytes: usize) {
+        if !self.started {
+            return;
+        }
+        let JournalEvent {
+            ord, live, record, ..
+        } = event;
+        let message = match live {
+            true => JournalMessage::Live(record),
+            false => {
+                self.common.loaded_bytes.fetch_add(bytes, Ordering::Relaxed);
+                JournalMessage::Stored { ord, record }
+            }
+        };
+        self.place.follow(&message);
+        #[cfg(test)]
+        self.hand(Passed::Journal(Box::new(as_values(message))));
+    }
+
     /// Fails for what nobody could show. Whether it can be read is up to the client.
     pub(super) fn asked(&self, request: Request) -> Result<(), RpcError> {
         // The new stream asks again.
@@ -1081,18 +1116,15 @@ impl SessionReceiver {
                 self.journal(JournalMessage::Start { after_ord });
             }
             JOURNAL => {
-                let JournalEvent {
-                    session_id: _,
-                    ord,
-                    live,
-                    record,
-                } = read::<JOURNAL>(params)?;
-                if live {
-                    self.journal(JournalMessage::Live(record));
-                } else {
-                    self.common.loaded_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    self.journal(JournalMessage::Stored { ord, record });
-                }
+                let event = read::<JOURNAL>(params)?;
+                let record = serde_json::value::to_raw_value(&event.record)?;
+                let event = JournalEvent {
+                    session_id: event.session_id,
+                    ord: event.ord,
+                    live: event.live,
+                    record: &*record,
+                };
+                self.recorded(event, bytes);
             }
             JOURNAL_SAVED => {
                 let JournalSaved { ord, later, .. } = read::<JOURNAL_SAVED>(params)?;
@@ -1267,12 +1299,50 @@ fn ends() -> (SessionReceiver, Inbound) {
     (receiver, Inbound { lines, bodies })
 }
 
+/// A client whose journal is still on its way, and when it is all there.
+pub struct Following {
+    pub client: SessionClient,
+    pub replayed: Replayed,
+}
+
+/// Answers once the client has all of the journal, or the worker refused it. Then no lines come.
+pub struct Replayed(flume::Receiver<Result<(), String>>);
+
+impl Replayed {
+    #[cfg(debug_assertions)]
+    pub(super) fn already() -> Self {
+        let (reply, answer) = flume::bounded(1);
+        let _ = reply.send(Ok(()));
+        Self(answer)
+    }
+
+    pub async fn wait(&self) -> Result<(), String> {
+        let answer = self.0.recv_async().await;
+        answer.unwrap_or_else(|_| Err(WORKER_GONE.into()))
+    }
+
+    /// Of what a selector {heard}. It may tell that the worker let go of the channel while the
+    /// answer that it sent before is still in there.
+    fn answer(&self, heard: Result<Result<(), String>, flume::RecvError>) -> Result<(), String> {
+        heard
+            .or_else(|_| self.0.recv())
+            .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+    }
+}
+
+/// What comes while a journal is read out.
+pub enum Replaying {
+    Line(Passed),
+    /// No line waits. Those that came with the answer may still.
+    Answered(Result<(), String>),
+}
+
 impl SessionClient {
-    pub(super) async fn over_wire(
+    pub(super) fn over_wire(
         queue: Arc<CallQueue>,
         session_id: String,
         subscription: u64,
-    ) -> Result<Self, String> {
+    ) -> Following {
         let (receiver, inbound) = ends();
         let (reply, answer) = flume::bounded(1);
         let client = Self(Arc::new(ClientEnd {
@@ -1291,11 +1361,10 @@ impl SessionClient {
             receiver,
             reply,
         })));
-        answer
-            .recv_async()
-            .await
-            .unwrap_or_else(|_| Err(WORKER_GONE.into()))?;
-        Ok(client)
+        Following {
+            client,
+            replayed: Replayed(answer),
+        }
     }
 
     fn drive(&self) {
@@ -1348,6 +1417,30 @@ impl SessionClient {
             },
         )
         .await
+    }
+
+    /// The next line of the journal that {replayed} tells of, or the answer once no line waits.
+    pub fn replaying(&self, replayed: &Replayed) -> Replaying {
+        let gone = || Err(WORKER_GONE.into());
+        let lines = &self.0.inbound.lines;
+        if let Ok(line) = self.try_line() {
+            return Replaying::Line(line);
+        }
+        match replayed.0.try_recv() {
+            Ok(answer) => return Replaying::Answered(answer),
+            Err(flume::TryRecvError::Disconnected) => return Replaying::Answered(gone()),
+            Err(flume::TryRecvError::Empty) => {}
+        }
+        flume::Selector::new()
+            .recv(lines, |line| match line {
+                Ok(line) => Replaying::Line(line),
+                // Refused: the answer says why.
+                Err(_) => Replaying::Answered(replayed.answer(replayed.0.recv())),
+            })
+            .recv(&replayed.0, |answer| {
+                Replaying::Answered(replayed.answer(answer))
+            })
+            .wait()
     }
 
     /// As [`Self::try_line`], for a caller that draws and waited since then. It has little time.
@@ -1504,4 +1597,30 @@ pub fn event_line(session_id: &str, envelope: &Envelope) -> Option<String> {
         subagent: subagent.map(|it| SubagentEntry::New(Box::new(wire_subagent(it)))),
     };
     notice::<SESSION_EVENT>(&params).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const REFUSED: &str = "refused";
+
+    /// A selector may hear that the worker let go of the channel after it sent the answer.
+    #[test_case(Some(Ok(())), Ok(()) ; "a_success")]
+    #[test_case(Some(Err(REFUSED.into())), Err(REFUSED.into()) ; "a_refusal")]
+    #[test_case(None, Err(WORKER_GONE.into()) ; "nothing")]
+    fn an_answer_that_waits_is_not_lost_to_the_end_of_its_channel(
+        sent: Option<Result<(), String>>,
+        expected: Result<(), String>,
+    ) {
+        let (reply, answer) = flume::bounded(1);
+        if let Some(sent) = sent {
+            reply.send(sent).unwrap();
+        }
+        drop(reply);
+        let heard = Err(flume::RecvError::Disconnected);
+        assert_eq!(Replayed(answer).answer(heard), expected);
+    }
 }

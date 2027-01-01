@@ -62,6 +62,10 @@ pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
 pub const DEFAULT_IDENTITY_NAME: &str = "makima";
 pub const DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS: u64 = 600;
 const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
+const SHELL_AUTO: &str = "auto";
+const SHELL_CMD: &str = "cmd";
+const SHELL_POWERSHELL: &str = "powershell";
+const SHELL_ERR: &str = "shell must be auto, cmd, powershell, or the path of an executable";
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -634,13 +638,41 @@ pub enum NotificationMethod {
 /// Which shell runs `bash` tool commands on Windows. Unix always uses bash.
 /// The tool is named after bash and its prompts assume it, so `auto` picks
 /// Git Bash when Git for Windows is installed and cmd.exe otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum Shell {
     #[default]
     Auto,
     Cmd,
     Powershell,
+    Path(PathBuf),
+}
+
+impl TryFrom<String> for Shell {
+    type Error = &'static str;
+
+    /// A bare name is no path: `PATH` often finds the launcher of WSL for
+    /// `bash`, and a typo of `powershell` should not pass as a program.
+    fn try_from(shell: String) -> Result<Self, Self::Error> {
+        match shell.as_str() {
+            SHELL_AUTO => Ok(Self::Auto),
+            SHELL_CMD => Ok(Self::Cmd),
+            SHELL_POWERSHELL => Ok(Self::Powershell),
+            path if path.contains(['/', '\\']) => Ok(Self::Path(shell.into())),
+            _ => Err(SHELL_ERR),
+        }
+    }
+}
+
+impl From<Shell> for String {
+    fn from(shell: Shell) -> Self {
+        match shell {
+            Shell::Auto => SHELL_AUTO.into(),
+            Shell::Cmd => SHELL_CMD.into(),
+            Shell::Powershell => SHELL_POWERSHELL.into(),
+            Shell::Path(path) => path.to_string_lossy().into_owned(),
+        }
+    }
 }
 
 file_config! {
@@ -1181,7 +1213,7 @@ pub struct AgentConfig {
         default = Shell::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it"
+        desc = "Windows shell for the bash tool: auto (Git Bash when Git for Windows is installed, else cmd), cmd, powershell, or the path of an executable; Unix ignores it"
     )]
     pub shell: Shell,
 

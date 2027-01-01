@@ -1281,10 +1281,12 @@ fn a_device_is_added_from_the_page() {
     page.click("Copy the command");
     let command = page.eval("window.copied");
     let command = command.as_str().unwrap();
-    let ticket = command.split(' ').next_back().unwrap();
-    assert!(ticket.contains(&relay.url()), "{ticket}");
+    let url = page.eval("document.querySelector('.invitation .command').textContent");
+    let url = url.as_str().unwrap();
+    let phone_ticket = url.strip_prefix(&format!("{phone_page}#")).unwrap();
+    assert!(phone_ticket.contains(&relay.url()), "{phone_ticket}");
+    assert!(!command.contains(phone_ticket), "{command}");
 
-    let url = format!("{phone_page}#{ticket}");
     let code = QrCode::with_error_correction_level(url, EcLevel::L).unwrap();
     let modules: Vec<bool> = code
         .to_colors()
@@ -1297,7 +1299,7 @@ fn a_device_is_added_from_the_page() {
     assert!(width.as_f64().unwrap() > LEAST_WIDTH, "{width}");
 
     let ticket = command.to_owned();
-    let _: Enrolled = laptop.ask(&Request::Enroll { ticket });
+    laptop.ask::<()>(&Request::Enroll { ticket });
     page.wait_for_text("is one of your devices now");
     page.wait_until("document.querySelector('.dialog') === null");
 
@@ -1318,9 +1320,12 @@ fn a_device_is_added_from_the_page() {
 #[test]
 fn a_code_without_a_relay_says_why_a_browser_cannot_use_it() {
     let mut desk = Machine::new();
-    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
+    let Invitation { phone_ticket, .. } = desk.ask(&Request::Invite {});
     let browser = Browser::start();
-    let page = browser.open(&format!("{}#{ticket}", page_elsewhere()), Screen::Phone);
+    let page = browser.open(
+        &format!("{}#{phone_ticket}", page_elsewhere()),
+        Screen::Phone,
+    );
     page.wait_for_text("This code names no relay");
     drop(browser);
     desk.stop();

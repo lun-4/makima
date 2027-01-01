@@ -490,6 +490,7 @@ pub struct Revocation {
     pub name: String,
     pub fates: Vec<Fate>,
     pub goes_on: String,
+    pub after_keeping: Option<String>,
     pub is_asking: bool,
 }
 
