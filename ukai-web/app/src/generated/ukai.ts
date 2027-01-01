@@ -13,6 +13,8 @@ export const REFUSED_CODE = -32001;
 
 export const FAILED_CODE = -32000;
 
+export const LOGIN_BYTES = 8;
+
 export const PRIMARY_OFFLINE_CODE = -32002;
 
 export const CONFIRM_CODE = -32004;
