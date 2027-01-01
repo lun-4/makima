@@ -1199,9 +1199,11 @@ fn a_browser_that_forgets_without_its_daemon_says_that_its_login_still_counts() 
     Machine::with(home).stop();
 }
 
-/// One browser has one login, so that Forget ends all that it had.
+/// One browser has one login, so that Forget ends all that it had. A tab that was open goes on
+/// with the new one.
 #[test]
 fn a_browser_that_logs_in_again_ends_the_login_that_it_had() {
+    const TITLE: &str = "after the new login";
     let mut desk = Machine::new();
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
@@ -1219,6 +1221,13 @@ fn a_browser_that_logs_in_again_ends_the_login_that_it_had() {
         "{refused}"
     );
     assert_quiet(&again);
+    // The daemon hung up on the first tab, so only a new connection brings the thread there.
+    start_threads(&mut desk, &[TITLE]);
+    page.wait_for_text(TITLE);
+    page.reload();
+    page.wait_for_text(TITLE);
+    assert_eq!(page.eval(TOKEN_OF_PAGE), now);
+    assert_quiet_but_for_the_link(&page);
     drop(browser);
     desk.stop();
 }
