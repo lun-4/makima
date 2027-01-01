@@ -119,8 +119,12 @@ impl App {
     /// Whether the session is still as a new one starts: no content, no
     /// draft, and the default mode.
     pub(crate) fn is_blank(&self) -> bool {
-        let saved = self.saved();
-        !saved.has_content() && saved.draft(None).is_none() && self.root_mode() == Mode::Build
+        Self::is_blank_as(self.saved(), self.root_mode())
+    }
+
+    /// As [`Self::is_blank`], before the app has the session.
+    pub(crate) fn is_blank_as(saved: SavedSession<'_>, mode: Mode) -> bool {
+        !saved.has_content() && saved.draft(None).is_none() && mode == Mode::Build
     }
 
     pub(super) fn session_cost(&self) -> Option<f64> {

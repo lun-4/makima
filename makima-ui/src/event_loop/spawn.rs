@@ -17,8 +17,8 @@ use makima_lua::{
 use crate::agent::RuntimeChannels;
 #[cfg(test)]
 use crate::agent::live::LiveSession;
-use crate::app::App;
 use crate::app::outbox::Outbox;
+use crate::app::{App, Mode};
 use crate::command_runtime::CommandRuntime;
 use crate::components::arg_completion::ThemeCompletion;
 use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
@@ -212,6 +212,7 @@ impl TabCtx {
             return Err(eyre!(UNREAD_ERR));
         }
         let config = outbox.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
+        let resumed = !App::is_blank_as(saved, Mode::from(&config.mode));
         let mut app = App::prepare(
             config,
             &self.config,
@@ -238,14 +239,16 @@ impl TabCtx {
             #[cfg(test)]
             live: LiveSession::of(self.host(), session_id),
         };
+        // Before the saved parts are shown, so that their calls are left to the restore.
+        if resumed {
+            app.hold_draft();
+        }
         handles.apply_to_app(&mut app, outbox);
-        let resumed = !app.is_blank();
         Ok(SessionRuntime::new(
             session_id,
             self.clone(),
             app,
             handles,
-            resumed,
             warnings,
         ))
     }
