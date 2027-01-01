@@ -7,7 +7,7 @@
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use makima_domain::{ThinkingConfig, ThinkingLevels};
-use makima_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
+use makima_json::{FromJson, RawRef, Read, Reader, Spanned, from_str, record, tagged};
 use serde::Serialize;
 
 use crate::values::Raw;
@@ -49,53 +49,88 @@ impl<T> Default for Maybe<T> {
 
 impl<'json, T: FromJson<'json>> FromJson<'json> for Maybe<T> {
     fn read(reader: &mut Reader<'json>) -> Read<Self> {
-        let raw = RawRef::<'json>::read(reader)?;
-        Ok(Self(from_str(raw.text()).ok()))
+        reader.attempt().map(Self)
+    }
+}
+
+/// A field that only the conversations show. Another shape costs only them.
+pub(crate) type Shown<T> = Option<Maybe<T>>;
+
+/// What a [`Shown`] field is, or nothing if it has another shape.
+pub(crate) fn shown<T>(field: Shown<T>) -> Option<Option<T>> {
+    match field {
+        None => Some(None),
+        Some(Maybe(it)) => it.map(Some),
     }
 }
 
 record! {
     /// Of `makima_protocol::subscribe::JournalEvent`.
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct Entry {
+    pub(crate) struct Entry<'a> {
         pub(crate) ord: Option<u64>,
         pub(crate) is_live = "live": bool = default,
-        pub(crate) record: Maybe<Record>,
+        pub(crate) record: Spanned<'a, Maybe<Record<'a>>>,
     }
 }
 
+/// A message, and what it was written as.
+pub(crate) type Said<'a> = Spanned<'a, Maybe<Message>>;
+
 tagged! {
-    /// Of `makima_storage::sessions::SessionRecord`.
+    /// Of `makima_storage::sessions::SessionRecord`, all that there are. It is read once for the
+    /// conversations, for what the model gets, and for what else is saved. Each takes what it needs,
+    /// so a part that not all of them need may be missing or unreadable, and the rest still counts.
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum Record by "t" {
-        "group" => Group { records: Vec<Maybe<Record>> },
-        "agent" => Agent { agent = "d": AgentRecord },
+    pub(crate) enum Record<'a> by "t" {
+        "header" => Header { cwd: Maybe<String> = default, parent: Option<RawRef<'a>> },
+        "group" => Group { records: Vec<Maybe<Record<'a>>> },
+        "agent" => Agent { agent = "d": Spanned<'a, AgentRecord> },
         // Only in the journals of old makimas one of them is missing.
-        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Message },
-        "input" => Input { state = "d": InputRecord, messages: Vec<(String, Message)> },
+        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Said<'a> },
+        "input" => Input { state = "d": StateRecord<'a>, messages: Vec<(String, Said<'a>)> },
         "compaction" => Compaction {
             agent: String,
             ids: Vec<String> = default,
-            messages: Vec<Message> = default,
+            messages: Option<Vec<Said<'a>>>,
         },
         "fork" => Fork {
             agent: String,
             target: Option<String>,
-            note_id: String,
-            note: String = default,
+            note_id: Option<String>,
+            note: Option<String>,
+            draft = "input_draft": Option<String>,
+            cleared = "cleared_turns": Vec<String> = default,
         },
-        "post" => Post { posted = "d": Posted },
-        "state" => State { state = "d": StateRecord },
+        "history" => History,
+        "post" => Post { posted = "d": Maybe<Posted> = default },
+        "state" => State { state = "d": StateRecord<'a> },
         // Of a makima from before calls had records of their own.
-        "out" => Out { call = "id": String },
-        "call" => Call { id: String, op = "d": CallOp },
-        "usage" => Usage { models = "usage_by_model": Vec<ModelSpent> = default },
-        "meta" => Meta {
-            title: Option<String>,
-            context_size: Option<u32>,
-            models = "usage_by_model": Vec<ModelSpent> = default,
+        "out" => Out { call = "id": String, output = "d": Option<RawRef<'a>> },
+        "call" => Call { id: String, op = "d": Spanned<'a, Maybe<CallOp>> },
+        "draft" => Draft {
+            agent: Option<String>,
+            text: Option<String>,
+            pictures = "images": Vec<RawRef<'a>> = default,
+            keeps_pictures = "keeps_images": bool = default,
         },
         "title" => Title { title: String },
+        "usage" => Usage {
+            total = "token_usage": Maybe<TokensUsed> = default,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
+        "meta" => Meta {
+            title: Option<String>,
+            parent: Option<RawRef<'a>>,
+            updated_at: u64 = default,
+            context_size: Option<u32>,
+            total = "token_usage": Maybe<TokensUsed> = default,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+            draft = "input_draft": Option<String>,
+            pictures = "draft_images": Vec<RawRef<'a>> = default,
+            drafts = "child_drafts": BTreeMap<String, String> = default,
+            all_pictures = "child_draft_images": BTreeMap<String, Vec<RawRef<'a>>> = default,
+        },
     }
 }
 
@@ -105,14 +140,14 @@ tagged! {
     pub(crate) enum CallOp by "op" {
         "opened" => Opened {
             parent: Option<String>,
-            tool: String,
-            summary: String = default,
-            children: Option<String>,
+            tool: Shown<String>,
+            summary: Shown<String>,
+            children: Maybe<String> = default,
         },
         "ended" => Ended {
-            is_error: bool = default,
-            annotation: Option<String>,
-            usage: Option<String>,
+            is_error: Shown<bool>,
+            annotation: Shown<String>,
+            usage: Shown<String>,
             output: Maybe<OutputLines> = default,
         },
     }
@@ -141,38 +176,6 @@ impl<'json> FromJson<'json> for OutputLines {
             Ok(())
         })?;
         Ok(Self(lines))
-    }
-}
-
-tagged! {
-    /// The same records, for who wants the messages as they are.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum Told by "t" {
-        "group" => Group { records: Vec<Maybe<Told>> },
-        "agent" => Agent { agent = "d": AgentRecord },
-        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Raw },
-        "input" => Input { state = "d": InputRecord, messages: Vec<(String, Raw)> },
-        "compaction" => Compaction {
-            agent: String,
-            ids: Vec<String> = default,
-            messages: Vec<Raw>,
-        },
-        "fork" => Fork {
-            agent: String,
-            target: Option<String>,
-            note_id: String,
-            note: String,
-        },
-        "post" => Post { posted = "d": Posted },
-        "title" => Title { title: String },
-        "usage" => Usage {
-            total = "token_usage": TokensUsed,
-            models = "usage_by_model": Vec<ModelSpent> = default,
-        },
-        "meta" => Meta {
-            total = "token_usage": TokensUsed,
-            models = "usage_by_model": Vec<ModelSpent> = default,
-        },
     }
 }
 
@@ -219,13 +222,6 @@ record! {
         pub(crate) id: String,
         pub(crate) parent: Option<String>,
         pub(crate) label: Option<String>,
-    }
-}
-
-record! {
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct InputRecord {
-        pub(crate) agent: Option<String>,
     }
 }
 
@@ -310,41 +306,144 @@ record! {
 }
 
 record! {
+    /// Of `makima_storage::session_state::StoredStateRecord`. An input record has no need of a change for
+    /// the conversations.
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct StateRecord {
+    pub(crate) struct StateRecord<'a> {
         pub(crate) agent: Option<String>,
         pub(crate) generation: u64 = default,
-        pub(crate) change: Change,
+        pub(crate) change: Option<Maybe<Spanned<'a, StateChange<'a>>>>,
     }
 }
 
 tagged! {
+    /// Of `makima_storage::session_state::StateChange`, all that there are. What only some readers need
+    /// may be missing.
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum Change by "kind" {
+    pub(crate) enum StateChange<'a> by "kind" {
         "turn" => Turn { result: TurnResult },
         "admitted" => Admitted { turn: String },
         "turn_input" => TurnInput {
             turn: String,
-            input: Option<TurnAsk>,
+            input: Option<Maybe<TurnAsk>>,
             promoted: Option<String>,
             preambles: Vec<String> = default,
-            // The last message before it.
             after = "after_message": Option<String>,
-            // What the turn runs under, which can be newer than what it was let in with.
             generation = "policy_generation": Option<u64>,
         },
         "config" => Config {
-            model: ModelName,
+            model: Option<ModelName>,
             thinking: Option<Thinking>,
-            is_fast = "fast": bool,
-            mode: ModeName,
+            is_fast = "fast": Option<bool>,
+            mode: Option<ModeName>,
         },
         "background_call" => Job {
-            id: String,
+            id: Option<String>,
             call: Option<JobCall>,
             result: Option<JobResult>,
         },
-        "plugin" => Plugin { key: String, value: Option<Raw> },
+        "plugin" => Plugin { key: String, value: Option<RawRef<'a>> },
+        "input_hold" => Hold,
+        "preamble" => Preamble { id: Option<String> },
+        "joined_input" => Joined,
+        "rules" => Rules,
+        "context" => Context,
+        "delivery" => Delivery,
+        "compaction" => Compaction,
+        "compact_queued" => CompactQueued,
+        "compact_settled" => CompactSettled,
+    }
+}
+
+/// What the conversations take of a [`StateChange`].
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Change<'a> {
+    Turn {
+        result: TurnResult,
+    },
+    Admitted {
+        turn: String,
+    },
+    TurnInput {
+        turn: String,
+        input: Option<TurnAsk>,
+        promoted: Option<String>,
+        preambles: Vec<String>,
+        // The last message before it.
+        after: Option<String>,
+        // What the turn runs under, which can be newer than what it was let in with.
+        generation: Option<u64>,
+    },
+    Config {
+        model: ModelName,
+        thinking: Option<Thinking>,
+        is_fast: bool,
+        mode: ModeName,
+    },
+    Job {
+        id: String,
+        call: Option<JobCall>,
+        result: Option<JobResult>,
+    },
+    Plugin {
+        key: String,
+        value: Option<RawRef<'a>>,
+    },
+    Unknown,
+}
+
+impl<'a> StateChange<'a> {
+    /// `None` if it lacks what they need.
+    pub(crate) fn for_conversations(self) -> Option<Change<'a>> {
+        Some(match self {
+            Self::Turn { result } => Change::Turn { result },
+            Self::Admitted { turn } => Change::Admitted { turn },
+            Self::TurnInput {
+                turn,
+                input,
+                promoted,
+                preambles,
+                after,
+                generation,
+            } => Change::TurnInput {
+                turn,
+                input: match input {
+                    Some(Maybe(None)) => return None,
+                    input => input.and_then(|Maybe(ask)| ask),
+                },
+                promoted,
+                preambles,
+                after,
+                generation,
+            },
+            Self::Config {
+                model,
+                thinking,
+                is_fast,
+                mode,
+            } => Change::Config {
+                model: model?,
+                thinking,
+                is_fast: is_fast?,
+                mode: mode?,
+            },
+            Self::Job { id, call, result } => Change::Job {
+                id: id?,
+                call,
+                result,
+            },
+            Self::Plugin { key, value } => Change::Plugin { key, value },
+            Self::Hold
+            | Self::Preamble { .. }
+            | Self::Joined
+            | Self::Rules
+            | Self::Context
+            | Self::Delivery
+            | Self::Compaction
+            | Self::CompactQueued
+            | Self::CompactSettled
+            | Self::Unknown => Change::Unknown,
+        })
     }
 }
 
@@ -473,6 +572,7 @@ record! {
         pub(crate) outcome: TurnOutcome,
         /// What it wrote last.
         pub(crate) text: Maybe<Payload> = default,
+        pub(crate) duration = "duration_ms": u64 = default,
     }
 }
 
@@ -499,6 +599,7 @@ record! {
         pub(crate) reason: Option<String>,
         /// Only of a turn that failed.
         pub(crate) failure: Option<TurnFailure>,
+        pub(crate) status: Option<String>,
     }
 }
 
@@ -2124,13 +2225,19 @@ mod tests {
             live,
             record: json!({ "t": "title", "title": NAME }),
         };
+        let written = to_string(&written).unwrap();
+        let Entry {
+            ord: read_ord,
+            is_live,
+            record,
+        } = from_str(&written).unwrap();
         let title = NAME.to_owned();
-        let expected = Entry {
-            ord,
-            is_live: live,
-            record: Maybe(Some(Record::Title { title })),
-        };
-        assert_read(&written, expected);
+        assert_eq!((read_ord, is_live), (ord, live));
+        assert_eq!(record.it, Maybe(Some(Record::Title { title })));
+        assert_eq!(
+            record.raw.text(),
+            to_string(&json!({ "t": "title", "title": NAME })).unwrap()
+        );
     }
 
     const ENTRY: QueueEntryId = QueueEntryId::Submission(4);

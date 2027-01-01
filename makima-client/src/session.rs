@@ -79,7 +79,7 @@ use crate::{
 
 #[cfg(any(test, feature = "saved"))]
 use crate::{
-    saved::{RawEntry, Saved},
+    saved::Saved,
     states::{Latest, States},
 };
 
@@ -383,17 +383,6 @@ impl Session {
     pub fn is_told_again(&mut self) {
         if let Some(states) = &mut self.states {
             states.told_again();
-        }
-    }
-
-    fn keep(&mut self, out: &mut Out, params: &Raw) {
-        let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
-        if journal.saved().is_none() {
-            return;
-        }
-        match read(out, JOURNAL, params) {
-            Some(RawEntry { record }) => journal.save(out, record),
-            None => journal.save_gap(),
         }
     }
 }
@@ -995,10 +984,6 @@ impl Session {
         params: &Raw,
     ) {
         let out = &mut *turn.out;
-        #[cfg(any(test, feature = "saved"))]
-        if method == JOURNAL {
-            self.keep(out, params);
-        }
         match method {
             JOURNAL_START => {
                 if let Some(ReplayStart { after_ord }) = read(out, method, params) {
@@ -1013,14 +998,20 @@ impl Session {
                     record,
                 }) = read(out, method, params)
                 else {
+                    #[cfg(any(test, feature = "saved"))]
+                    self.coming.as_mut().unwrap_or(&mut self.journal).save_gap();
                     return;
                 };
                 self.cursor.received(ord, is_live);
+                #[cfg(any(test, feature = "saved"))]
+                let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
+                #[cfg(any(test, feature = "saved"))]
+                journal.save(out, record.raw, &record.it);
                 if let Some(coming) = &mut self.coming {
-                    coming.apply(out, record);
+                    coming.apply(out, record.it);
                     return;
                 }
-                let change = self.journal.apply(out, record);
+                let change = self.journal.apply(out, record.it);
                 if self.has_fields {
                     for agent in &change.went_back {
                         let agent = agent.clone();

@@ -4,7 +4,7 @@
 //!
 //! [`Journal`]: super::journal::Journal
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, iter};
 
 use makima_json::from_str;
 use serde::Serialize;
@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::{
     out::{Out, json},
     values::Raw,
-    wire::{Maybe, ModelSpent, TokensUsed, Told, cost_of},
+    wire::{Maybe, ModelSpent, Record, TokensUsed, cost_of},
 };
 
 const UNREADABLE: &str = "a record does not decode";
@@ -24,6 +24,11 @@ const TEXT: &str = "text";
 struct Moment {
     before: Option<usize>,
     message: Raw,
+}
+
+pub(crate) fn unreadable(out: &mut Out) -> bool {
+    out.log(UNREADABLE.to_owned());
+    false
 }
 
 /// Of one agent.
@@ -122,7 +127,10 @@ impl Spent {
 impl Transcript {
     /// A record as the daemon reads it out, in their order. Tells whether it could be read.
     pub fn read(&mut self, out: &mut Out, record: &str) -> bool {
-        self.take(out, Maybe(from_str(record).ok()))
+        match from_str(record) {
+            Ok(Maybe(Some(record))) => self.take(out, &record),
+            _ => unreadable(out),
+        }
     }
 
     /// Absent until the session has one of its own.
@@ -199,81 +207,106 @@ impl Transcript {
         json(&Usage { total, models })
     }
 
-    fn take(&mut self, out: &mut Out, record: Maybe<Told>) -> bool {
-        let Maybe(Some(record)) = record else {
-            out.log(UNREADABLE.to_owned());
-            return false;
-        };
+    /// Tells whether it could be read.
+    pub(crate) fn take(&mut self, out: &mut Out, record: &Record<'_>) -> bool {
         match record {
-            Told::Group { records } => {
+            Record::Group { records } => {
                 let mut are_read = true;
                 for record in records {
-                    are_read &= self.take(out, record);
+                    are_read &= match record {
+                        Maybe(Some(record)) => self.take(out, record),
+                        Maybe(None) => unreadable(out),
+                    };
                 }
                 return are_read;
             }
-            Told::Agent { agent } => {
+            Record::Agent { agent } => {
+                let agent = &agent.it;
                 if agent.parent.is_none() && !self.is_root_sure {
                     self.is_root_sure = true;
                     // Old journals name nobody before this.
                     if let Some(nameless) = self.agents.remove("") {
                         self.agents.insert(agent.id.clone(), nameless);
                     }
-                    self.root = Some(agent.id);
+                    self.root = Some(agent.id.clone());
                 }
             }
-            Told::Message { id, agent, message } => {
-                let agent = agent.or_else(|| self.root.clone()).unwrap_or_default();
-                self.of(agent).add(id, message);
+            Record::Message { id, agent, message } => {
+                let agent = agent.clone().or_else(|| self.root.clone());
+                self.of(agent.unwrap_or_default())
+                    .add(id.clone(), message.raw.into());
             }
-            Told::Input { state, messages } => {
-                if let Some(agent) = state.agent {
+            Record::Input { state, messages } => {
+                if let Some(agent) = &state.agent {
                     for (id, message) in messages {
-                        self.of(agent.clone()).add(Some(id), message);
+                        self.of(agent.clone())
+                            .add(Some(id.clone()), message.raw.into());
                     }
                 }
             }
-            Told::Compaction {
+            Record::Compaction {
                 agent,
                 ids,
                 messages,
             } => {
-                let of = self.of(agent);
+                let Some(messages) = messages else {
+                    return unreadable(out);
+                };
+                let of = self.of(agent.clone());
                 of.begin_anew();
-                let ids = ids.into_iter().map(Some).chain(std::iter::repeat(None));
+                let ids = ids.iter().cloned().map(Some).chain(iter::repeat(None));
                 for (id, message) in ids.zip(messages) {
-                    of.add(id, message);
+                    of.add(id, message.raw.into());
                 }
             }
-            Told::Fork {
+            Record::Fork {
                 agent,
                 target,
                 note_id,
                 note,
+                ..
             } => {
+                let (Some(note_id), Some(note)) = (note_id, note) else {
+                    return unreadable(out);
+                };
                 let note = Note {
                     role: USER,
                     content: [NoteText {
                         kind: TEXT,
-                        text: &note,
+                        text: note,
                     }],
                     kind: OBSERVATION,
                 };
-                let of = self.of(agent);
+                let of = self.of(agent.clone());
                 of.go_back(target.as_deref());
-                of.add(Some(note_id), from_str(&json(&note)).unwrap_or_default());
+                of.add(
+                    Some(note_id.clone()),
+                    from_str(&json(&note)).unwrap_or_default(),
+                );
             }
             // The model does not get it, but whoever it is of may be the first one.
-            Told::Post { posted } => {
-                if let Some(agent) = posted.agent {
-                    self.of(agent);
+            Record::Post { posted } => {
+                let Maybe(Some(posted)) = posted else {
+                    return unreadable(out);
+                };
+                if let Some(agent) = &posted.agent {
+                    self.of(agent.clone());
                 }
             }
-            Told::Title { title } => self.title = Some(title),
-            Told::Usage { total, models } | Told::Meta { total, models } => {
-                (self.total, self.models) = (total, models);
+            Record::Title { title } => self.title = Some(title.clone()),
+            Record::Usage { total, models } | Record::Meta { total, models, .. } => {
+                let Maybe(Some(total)) = total else {
+                    return unreadable(out);
+                };
+                (self.total, self.models) = (*total, models.clone());
             }
-            Told::Unknown => {}
+            Record::Header { .. }
+            | Record::History
+            | Record::State { .. }
+            | Record::Out { .. }
+            | Record::Call { .. }
+            | Record::Draft { .. }
+            | Record::Unknown => {}
         }
         true
     }

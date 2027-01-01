@@ -102,13 +102,9 @@ impl SessionRuntime {
         ctx: TabCtx,
         mut app: App,
         handles: RuntimeChannels,
-        resumed: bool,
         warnings: Vec<String>,
     ) -> Self {
         app.login_picker.use_browser_of(&ctx.env);
-        if resumed {
-            app.hold_draft();
-        }
         Self {
             id,
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -215,11 +211,12 @@ impl SessionRuntime {
             self.app.notify(Notice::warn(warning));
         }
         if restores {
-            // The worker counts before it lets them run, also when it is busy.
-            // A daemon let them run before this client came.
+            // The worker counts before it lets them run, also when it is busy,
+            // and the first frame does not wait for it. A daemon let them run
+            // before this client came.
             let runs_already = self.ctx.worker.state().is_daemons;
             self.app
-                .ask(SessionCalls::interrupted, move |app, interrupted| {
+                .ask_later(SessionCalls::interrupted, move |app, interrupted| {
                     let Interrupted { turns, calls } = interrupted
                         .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
                         .unwrap_or_default();
