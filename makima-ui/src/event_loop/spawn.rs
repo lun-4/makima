@@ -10,8 +10,8 @@ use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelId, ModelPolicy};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
-    OpenedSession, SessionClient, ToastReader,
+    BarReader, CloseReason, Following, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
+    OpenedSession, ToastReader,
 };
 
 use crate::agent::RuntimeChannels;
@@ -54,7 +54,7 @@ pub(super) struct TabCtx {
 /// A session this client follows, before it has a tab.
 struct Followed {
     opened: OpenedSession,
-    client: SessionClient,
+    following: Following,
 }
 
 /// What a worker has to tell when it starts.
@@ -177,7 +177,7 @@ impl TabCtx {
         let id = opened.session_id;
         let port = self.lua_event_handle.clone();
         let attached = match self.follow(opened).await {
-            // Reading a long transcript takes a while, so it is done here.
+            // Reading a long journal takes a while, so it is done here, while the worker reads it out.
             Ok(followed) => smol::unblock(move || self.runtime(followed)).await,
             Err(error) => Err(eyre!(error)),
         };
@@ -189,12 +189,15 @@ impl TabCtx {
 
     async fn follow(&self, opened: OpenedSession) -> Result<Followed, String> {
         let port = &self.lua_event_handle;
-        let client = port.subscribe(opened.session_id.to_string()).await?;
-        Ok(Followed { opened, client })
+        let following = port.follow(opened.session_id.to_string()).await?;
+        Ok(Followed { opened, following })
     }
 
     fn runtime(&self, followed: Followed) -> Result<SessionRuntime> {
-        let Followed { opened, client } = followed;
+        let Followed {
+            opened,
+            following: Following { client, replayed },
+        } = followed;
         let OpenedSession {
             session_id,
             root,
@@ -203,7 +206,7 @@ impl TabCtx {
             warnings,
             lease: _,
         } = opened;
-        let outbox = Outbox::of(&client);
+        let outbox = Outbox::replayed(&client, &replayed).map_err(|error| eyre!(error))?;
         let saved = outbox.saved();
         if saved.is_unread() {
             return Err(eyre!(UNREAD_ERR));

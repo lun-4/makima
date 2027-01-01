@@ -837,8 +837,12 @@ impl Client {
         } else if let Some((subscription, reply)) = self.subscribing.remove(id) {
             let head = response.into_result().map_err(|error| error.message);
             // Somebody may have subscribed to the same session after that.
-            let mut sessions = self.sessions.values_mut();
-            let receiver = sessions.find(|(current, _)| *current == subscription);
+            let is_ours = |(current, _): &(u64, SessionReceiver)| *current == subscription;
+            // Its lines end, so whoever hears them stops.
+            if head.is_err() {
+                self.sessions.retain(|_, session| !is_ours(session));
+            }
+            let receiver = self.sessions.values_mut().find(|session| is_ours(session));
             let _ = reply.send(head.map(|head| {
                 if let Some((_, receiver)) = receiver {
                     receiver.caught_up(head);

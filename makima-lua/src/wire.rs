@@ -99,7 +99,7 @@ use link::{Connection, Peer, in_process};
 pub use passed::Passed;
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
-pub use session::{SessionClient, WORKER_GONE};
+pub use session::{Following, Replayed, Replaying, SessionClient, WORKER_GONE};
 pub use session_call::CommandEvent;
 #[cfg(test)]
 use session_call::Prompt;

@@ -1299,12 +1299,41 @@ fn ends() -> (SessionReceiver, Inbound) {
     (receiver, Inbound { lines, bodies })
 }
 
+/// A client whose journal is still on its way, and when it is all there.
+pub struct Following {
+    pub client: SessionClient,
+    pub replayed: Replayed,
+}
+
+/// Answers once the client has all of the journal, or the worker refused it. Then no lines come.
+pub struct Replayed(flume::Receiver<Result<(), String>>);
+
+impl Replayed {
+    pub(super) fn already() -> Self {
+        let (reply, answer) = flume::bounded(1);
+        let _ = reply.send(Ok(()));
+        Self(answer)
+    }
+
+    pub async fn wait(&self) -> Result<(), String> {
+        let answer = self.0.recv_async().await;
+        answer.unwrap_or_else(|_| Err(WORKER_GONE.into()))
+    }
+}
+
+/// What comes while a journal is read out.
+pub enum Replaying {
+    Line(Passed),
+    /// No line waits. Those that came with the answer may still.
+    Answered(Result<(), String>),
+}
+
 impl SessionClient {
-    pub(super) async fn over_wire(
+    pub(super) fn over_wire(
         queue: Arc<CallQueue>,
         session_id: String,
         subscription: u64,
-    ) -> Result<Self, String> {
+    ) -> Following {
         let (receiver, inbound) = ends();
         let (reply, answer) = flume::bounded(1);
         let client = Self(Arc::new(ClientEnd {
@@ -1323,11 +1352,10 @@ impl SessionClient {
             receiver,
             reply,
         })));
-        answer
-            .recv_async()
-            .await
-            .unwrap_or_else(|_| Err(WORKER_GONE.into()))?;
-        Ok(client)
+        Following {
+            client,
+            replayed: Replayed(answer),
+        }
     }
 
     fn drive(&self) {
@@ -1380,6 +1408,30 @@ impl SessionClient {
             },
         )
         .await
+    }
+
+    /// The next line of the journal that {replayed} tells of, or the answer once no line waits.
+    pub fn replaying(&self, replayed: &Replayed) -> Replaying {
+        let gone = || Err(WORKER_GONE.into());
+        let lines = &self.0.inbound.lines;
+        if let Ok(line) = self.try_line() {
+            return Replaying::Line(line);
+        }
+        match replayed.0.try_recv() {
+            Ok(answer) => return Replaying::Answered(answer),
+            Err(flume::TryRecvError::Disconnected) => return Replaying::Answered(gone()),
+            Err(flume::TryRecvError::Empty) => {}
+        }
+        flume::Selector::new()
+            .recv(lines, |line| match line {
+                Ok(line) => Replaying::Line(line),
+                // Refused: the answer says why.
+                Err(_) => Replaying::Answered(replayed.0.recv().unwrap_or_else(|_| gone())),
+            })
+            .recv(&replayed.0, |answer| {
+                Replaying::Answered(answer.unwrap_or_else(|_| gone()))
+            })
+            .wait()
     }
 
     /// As [`Self::try_line`], for a caller that draws and waited since then. It has little time.

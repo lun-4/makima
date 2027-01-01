@@ -24,8 +24,8 @@ use makima_client::{
 use makima_domain::id::AgentId;
 use makima_lua::orchestration::ModelListing;
 use makima_lua::{
-    AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, InputState, Passed,
-    SessionCalls, SessionClient, SessionState, ShownConfig, Telling, WORKER_GONE, asked,
+    AnswerKey, AskAnswer, AskNews, Asking, CommandEvent, EventReader, InputState, Passed, Replayed,
+    Replaying, SessionCalls, SessionClient, SessionState, ShownConfig, Telling, WORKER_GONE, asked,
 };
 use makima_providers::{ImageMediaType, ImageSource};
 use serde_json::Value;
@@ -198,6 +198,20 @@ impl Outbox {
     pub(crate) fn of(client: &SessionClient) -> Self {
         let id = client.session_id().to_owned();
         Self::new(id, Box::new(client.clone()))
+    }
+
+    /// With all of the journal, which it hears while the worker reads it out. Fails if the worker refused it.
+    pub(crate) fn replayed(client: &SessionClient, replayed: &Replayed) -> Result<Self, String> {
+        let mut outbox = Self::of(client);
+        let answer = loop {
+            match client.replaying(replayed) {
+                Replaying::Line(passed) => outbox.hear(passed),
+                Replaying::Answered(answer) => break answer,
+            }
+        };
+        // What came with the answer.
+        outbox.hear_all();
+        answer.map(|()| outbox)
     }
 
     fn new(session_id: String, lines: Box<dyn Lines>) -> Self {
