@@ -521,7 +521,7 @@ private fun Composer(client: Client, thread: OpenThread, pick: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (thread.isHeld) Chip("Go on writing", Icons.edit, onClick = thread::unhold)
-            if (thread.isEarlier) Chip("Back to the draft", Icons.back, onClick = thread::unrecall)
+            if (thread.isEarlier) Chip("Back to the draft", Icons.back, enabled = !thread.isHeld, onClick = thread::unrecall)
             thread.pictures.forEach { AttachedPicture(it, thread) }
         }
     }

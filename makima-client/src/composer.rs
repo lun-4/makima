@@ -443,7 +443,9 @@ impl Composer {
     /// What was written is in the field again, as behind the newest earlier message.
     pub(crate) fn unrecall(&mut self) {
         let front = self.front();
-        if let Some(aside) = front.recalled.take() {
+        if !front.is_held
+            && let Some(aside) = front.recalled.take()
+        {
             let written = front.back(aside);
             let caret = written.len();
             front.writing.change(written, caret);
@@ -705,6 +707,7 @@ mod tests {
     const DATA: &str = "aW1n";
     const TYPED: &str = "typed";
     const BACK: &str = "back";
+    const EARLIER: &str = "earlier";
 
     fn picture(media_type: &str) -> Picture {
         Picture {
@@ -947,6 +950,21 @@ mod tests {
             (TYPED, 1)
         );
         assert!(!draft.is_earlier);
+    }
+
+    #[test]
+    fn an_earlier_message_that_waits_for_its_picture_stays_chosen() {
+        let mut out = Out::default();
+        let mut composer = typing(TYPED);
+        composer.remembers(vec![EARLIER.to_owned()]);
+        composer.recall(true);
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.send(&mut out, None);
+        composer.unrecall();
+        composer.attached(&mut out, 1, DATA.to_owned());
+        assert_eq!(composer.due().as_deref(), Some(MAIN));
+        assert_eq!(composer.take(MAIN).text, EARLIER);
+        assert_eq!(text(&composer), TYPED);
     }
 
     #[test]
