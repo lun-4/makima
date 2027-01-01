@@ -34,6 +34,9 @@ local IGNORED = {
   accDescr = true,
 }
 local ENTITIES = { quot = '"', amp = "&", lt = "<", gt = ">", nbsp = " " }
+-- `#59;` is a `;` in a sequence diagram, where that would end the statement.
+local MAX_CHARACTER = 0x10FFFF
+local SURROGATES_FROM, SURROGATES_TO = 0xD800, 0xDFFF
 local MAX_NODES = 100
 local MAX_EDGES = 150
 local TOO_LARGE = "it is too large to draw"
@@ -45,12 +48,20 @@ local OPENINGS = { [string.byte("[")] = 1, [string.byte("(")] = 1, [string.byte(
 local CLOSINGS = { [string.byte("]")] = 1, [string.byte(")")] = 1, [string.byte("}")] = 1 }
 local QUOTE, PIPE, SEMICOLON = string.byte('"'), string.byte("|"), string.byte(";")
 
+local function entity(name)
+  local code = tonumber(name:match("^%d+$") or "")
+  if code and code <= MAX_CHARACTER and (code < SURROGATES_FROM or code > SURROGATES_TO) then
+    return utf8.char(code)
+  end
+  return ENTITIES[name]
+end
+
 local function plain(label)
   label = trim(label)
   label = label:match('^"(.*)"$') or label
   label = label:match("^`(.*)`$") or label
   label = label:gsub("<%s*[bB][rR]%s*/?>", "\n"):gsub("\\n", "\n")
-  label = label:gsub("</?%a[^<>]*>", ""):gsub("[&#](%w+);", ENTITIES)
+  label = label:gsub("</?%a[^<>]*>", ""):gsub("[&#](%w+);", entity)
   return trim(label)
 end
 M.plain = plain

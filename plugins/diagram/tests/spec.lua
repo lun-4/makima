@@ -395,6 +395,21 @@ case("directives_between_semicolons_are_left_out", function()
   )
 end)
 
+case("a_semicolon_ends_a_message_as_in_mermaid", function()
+  local drawn = picture("sequenceDiagram; A->>B: request; B-->>A: response;")
+  eq(drawn, picture("sequenceDiagram\nA->>B: request\nB-->>A: response"))
+  has(drawn, "response")
+  has(picture("sequenceDiagram\nloop every; A->>B: one#59; two; end"), "one; two")
+end)
+
+case("the_data_of_a_participant_is_not_part_of_its_id", function()
+  local drawn = picture('sequenceDiagram\nparticipant DB@{ "type": "database" }\nAPI->>DB: query')
+  eq(drawn, picture("sequenceDiagram\nparticipant DB\nAPI->>DB: query"))
+  has(picture('sequenceDiagram\nparticipant DB@{ "type": "database", "alias": "Store" }\nA->>DB: x'), "│ Store │")
+  has(picture("sequenceDiagram\nparticipant DB@{ type: queue; alias: Jobs } as Store; A->>DB: x"), "│ Store │")
+  unreadable("sequenceDiagram\nparticipant DB@{ type: database\nA->>DB: x")
+end)
+
 local PAN_WIDTH = 40
 local WIDER = 400
 local HEIGHT = 20

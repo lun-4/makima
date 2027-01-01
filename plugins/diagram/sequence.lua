@@ -19,6 +19,8 @@ local FRAME_STYLE = "dim"
 -- How far an arrow from a participant to itself goes out.
 local SELF_WIDTH = 4
 local FRAME_TEXT_AT = 3
+local SEMICOLON, HASH, AT = string.byte(";"), string.byte("#"), string.byte("@")
+local CONFIG_OPENING = "@{"
 
 local IGNORED = {
   autonumber = true,
@@ -67,6 +69,44 @@ local function find_arrow(line)
   return best, at
 end
 
+-- The statements of {line}. As in Mermaid, a `;` ends one even in a text, but
+-- not as the end of an entity such as `#59;`, nor in the `@{ … }` of a participant.
+local function statements(line)
+  local found, start, at = {}, 1, 1
+  while at <= #line do
+    local byte = string.byte(line, at)
+    if byte == HASH then
+      at = line:match("^#%w+;()", at) or at + 1
+    elseif byte == AT and line:sub(at, at + 1) == CONFIG_OPENING then
+      at = (line:find("}", at, true) or #line) + 1
+    else
+      if byte == SEMICOLON then
+        found[#found + 1] = line:sub(start, at - 1)
+        start = at + 1
+      end
+      at = at + 1
+    end
+  end
+  found[#found + 1] = line:sub(start)
+  return found
+end
+
+-- `DB@{ "type": "database" } as Label` without its data, and the `alias` that the
+-- data can give in place of the label. Nil when the data has no end.
+local function without_data(rest)
+  local opening = rest:find(CONFIG_OPENING, 1, true)
+  if not opening then
+    return rest
+  end
+  local closing = rest:find("}", opening, true)
+  if not closing then
+    return
+  end
+  local data = rest:sub(opening + #CONFIG_OPENING, closing - 1)
+  local alias = data:match('alias["\']?%s*:%s*"([^"]*)"') or data:match("alias%s*:%s*([^,;\n]+)")
+  return rest:sub(1, opening - 1) .. rest:sub(closing + 1), alias
+end
+
 -- `A as Label` as the id and the label, word by word: a pattern with spaces
 -- around `as` tries each way to share a run of spaces between them.
 local function read_alias(rest)
@@ -111,14 +151,27 @@ local function parse(lines)
     end
     return by_id[id]
   end
+  local found = {}
   for _, line in ipairs(lines) do
+    for _, statement in ipairs(statements(line)) do
+      statement = text_lines.trim(statement)
+      if statement ~= "" then
+        found[#found + 1] = statement
+      end
+    end
+  end
+  for _, line in ipairs(found) do
     local keyword = line:match("^%a+") or ""
     local rest = line:sub(#keyword + 1)
     local arrow, at = find_arrow(line)
     if (keyword == "participant" or keyword == "actor") and rest:match("^%s") then
-      local id, label = read_alias(text_lines.trim(rest))
-      local found = actor(id)
-      found.label = plain(label or found.label)
+      local declared, alias = without_data(rest)
+      if not declared then
+        return nil, unreadable(line)
+      end
+      local id, label = read_alias(text_lines.trim(declared))
+      local named = actor(id)
+      named.label = plain(label or alias or named.label)
     elseif (keyword == "Note" or keyword == "note") and rest:match("^%s") then
       local side, ids, text = read_note(rest)
       if not ids then
