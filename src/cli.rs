@@ -146,7 +146,7 @@ pub struct Cli {
     pub max_turns: Option<u32>,
 
     /// US dollars a headless run may spend. Once its agents together reach
-    /// it, no new request is sent and the run fails.
+    /// it, no new request is sent, and a run that still needs one fails.
     #[arg(long, value_name = "USD", value_parser = parse_budget)]
     pub max_budget_usd: Option<f64>,
 
