@@ -356,6 +356,7 @@ mod tests {
     #[test_case(StoreError::Busy, "makima.db is busy: another makima kept it locked", json!("Busy"))]
     #[test_case(StoreError::Io("e".into()), "storage: e", json!({"Io": "e"}))]
     #[test_case(StoreError::SchemaTooNew { found: 3, supported: 2 }, "makima.db was upgraded by a newer makima (schema 3, this build supports 2); update makima", json!({"SchemaTooNew": {"found": 3, "supported": 2}}))]
+    #[test_case(StoreError::SchemaRetired { found: 7 }, "the file has schema 7 of an older makima, which this build no longer reads", json!({"SchemaRetired": {"found": 7}}))]
     #[test_case(StoreError::NoSpace { path: "p".into(), needed: 1 << 20, free: 0 }, "p has to be upgraded, which needs about 1 MiB of free disk space, and 0 MiB are free; nothing was changed. Free some space and start makima again", json!({"NoSpace": {"path": "p", "needed": 1 << 20, "free": 0}}))]
     #[test_case(StoreError::LeaseLost { session_id: "s".into() }, "session s lease is held by another makima", json!({"LeaseLost": {"session_id": "s"}}))]
     #[test_case(StoreError::OpenElsewhere, "session is open in another terminal; close it there first", json!("OpenElsewhere"))]

@@ -15,7 +15,19 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
-const MIGRATIONS: &[Migration] = &[Migration::new(schema)];
+/// 0.8.0 counted to 7 in a format that is not read any more, so a file of it stands before a retired
+/// step and is refused, however many steps come after.
+const MIGRATIONS: &[Migration] = &[
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    Migration::new(schema),
+];
+const RETIRED: Migration = Migration::retired();
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
 const GUARDED: &str = "guarded";
@@ -131,10 +143,9 @@ impl UkaiStore {
     /// Opens or creates `ukai.db` under `root`, readable by its owner only.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
         let conn = open_private(root, UKAI_DB_FILE, MIGRATIONS).map_err(|error| match error {
-            StoreError::SchemaTooNew { .. } => StoreError::Io(format!(
-                "{} {OTHER_FORMAT}",
-                root.join(UKAI_DB_FILE).display()
-            )),
+            StoreError::SchemaTooNew { .. } | StoreError::SchemaRetired { .. } => StoreError::Io(
+                format!("{} {OTHER_FORMAT}", root.join(UKAI_DB_FILE).display()),
+            ),
             error => error,
         })?;
         Ok(Self {
@@ -497,9 +508,11 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
 
+    const LAST_OF_0_8_0: u32 = 7;
     const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
     const TOKEN: &str = "device-token";
     const PHONE: &str = "phone";
@@ -607,12 +620,13 @@ mod tests {
         assert_eq!(reopen(&dir, store).device_of(TOKEN).unwrap(), None);
     }
 
-    #[test]
-    fn a_newer_database_is_refused_untouched() {
+    #[test_case(MIGRATIONS.len() as u32 + 1 ; "newer")]
+    #[test_case(LAST_OF_0_8_0 ; "of_0_8_0")]
+    #[test_case(1 ; "of_an_older_build")]
+    fn a_database_of_another_format_is_refused(version: u32) {
         let (dir, store) = store();
-        let newer = MIGRATIONS.len() as u32 + 1;
         let conn = store.conn.lock_unpoisoned();
-        conn.pragma_update(None, "user_version", newer).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
         drop(conn);
         drop(store);
         let refused = UkaiStore::open(&dir.path().join("ukai")).err().unwrap();
