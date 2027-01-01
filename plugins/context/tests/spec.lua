@@ -22,6 +22,7 @@ local HISTORY = {
       text(tokens(20)),
       { type = "tool_use", id = "t1", name = "read", input = { path = "/src/a.rs", limit = 10 } },
       { type = "tool_use", id = "t2", name = "bash", input = { command = "ls\nls" } },
+      { type = "tool_use", id = "t3", name = "task_wait", input = { task_id = "t-7", timeout = 30 } },
     },
   },
   {
@@ -29,6 +30,7 @@ local HISTORY = {
     content = {
       { type = "tool_result", tool_use_id = "t1", content = tokens(3000) },
       { type = "tool_result", tool_use_id = "t2", content = tokens(10) },
+      { type = "tool_result", tool_use_id = "t3", content = tokens(5) },
       { type = "tool_result", tool_use_id = "gone", content = tokens(1) },
     },
   },
@@ -71,7 +73,9 @@ case("parts_are_split_by_what_put_them_there", function()
   eq(parts[1].label, breakdown.FIXED)
   eq(largest[1].summary, "/src/a.rs")
   eq(largest[2].summary, "ls")
-  eq(largest[3].summary, "", "a call that is gone from the history")
+  eq(largest[3].tool, "task_wait")
+  eq(largest[3].summary, "task_id t-7", "a call without a telling field is named by its first value")
+  eq(largest[4].summary, "", "a call that is gone from the history")
 end)
 
 case("an_estimate_over_the_count_leaves_no_rest", function()
@@ -89,6 +93,11 @@ case("rows_fit_and_the_bar_is_as_wide_as_they_are", function()
   for _, line in ipairs(lines) do
     assert(makima.ui.display_width(line) <= WIDTH, line)
   end
+end)
+
+case("the_share_of_the_window_is_rounded_down_as_in_the_status_bar", function()
+  local screen = shown(context_view.rows({ size = 8900, window = 196600 }, {}, {}, WIDTH))
+  has(screen, "~8.9k of 197k tokens, 4%")
 end)
 
 case("a_model_without_a_known_window_has_no_share_of_it", function()

@@ -18,9 +18,10 @@ function M.tokens(count)
   return string.format("%.1fm", count / 1000000)
 end
 
+-- Rounded down, as the status bar does, so both say the same.
 local function percent(part, whole)
   local share = part / whole * 100
-  return share > 0 and share < 1 and "<1%" or string.format("%.0f%%", share)
+  return share > 0 and share < 1 and "<1%" or string.format("%d%%", math.floor(share))
 end
 
 -- {text} in exactly {width} cells.

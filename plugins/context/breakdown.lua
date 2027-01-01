@@ -28,13 +28,23 @@ local function first_line(text)
   return text:match("[^\n]*")
 end
 
+-- Without a telling field, the first plain value by name, such as the task
+-- that `task_wait` waits for.
 local function summary(input)
   for _, field in ipairs(TELLING_FIELDS) do
     if type(input[field]) == "string" then
       return first_line(input[field])
     end
   end
-  return ""
+  local fields = {}
+  for field, value in pairs(input) do
+    if type(field) == "string" and (type(value) == "string" or type(value) == "number") then
+      fields[#fields + 1] = field
+    end
+  end
+  table.sort(fields)
+  local field = fields[1]
+  return field and field .. " " .. first_line(tostring(input[field])) or ""
 end
 
 -- Returns `parts`, a list of { label, tokens } with the largest first, and
