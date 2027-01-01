@@ -54,10 +54,12 @@ const NO_PROGRAMS: [&str; 5] = [
 const KEYS: [&str; 5] = ["config", "--list", "--show-scope", "--name-only", "-z"];
 /// Of the keys that [`KEYS`] lists, those that the command line set.
 const COMMAND_SCOPE: &str = "command";
-/// Sections of the config whose every key git reads without running a program.
-const HARMLESS_SECTIONS: [&str; 4] = ["advice", "color", "status", "user"];
-/// Keys as section and name, without a subsection, that git reads without running a program.
-const HARMLESS_KEYS: [(&str, &str); 37] = [
+/// Sections of the config whose every key git reads without running a program. Git never reads `lfs`:
+/// git-lfs only runs as a filter or a hook, and neither is let through.
+const HARMLESS_SECTIONS: [&str; 5] = ["advice", "color", "lfs", "status", "user"];
+/// Keys as section and name, without a subsection, that git reads without running a program. Some
+/// are only written by tools beside git (gh, glab, VS Code), and git never reads them.
+const HARMLESS_KEYS: [(&str, &str); 51] = [
     ("core", "repositoryformatversion"),
     ("core", "filemode"),
     ("core", "bare"),
@@ -74,8 +76,11 @@ const HARMLESS_KEYS: [(&str, &str); 37] = [
     ("core", "trustctime"),
     ("core", "untrackedcache"),
     ("core", "longpaths"),
+    ("core", "sparsecheckout"),
+    ("core", "sparsecheckoutcone"),
     ("extensions", "objectformat"),
     ("extensions", "refstorage"),
+    ("extensions", "worktreeconfig"),
     ("index", "version"),
     ("init", "defaultbranch"),
     ("remote", "url"),
@@ -84,14 +89,25 @@ const HARMLESS_KEYS: [(&str, &str); 37] = [
     ("remote", "push"),
     ("remote", "prune"),
     ("remote", "tagopt"),
+    ("remote", "gh-resolved"),
+    ("remote", "glab-resolved"),
+    ("remote", "glab-resolved-base"),
+    ("remote", "glab-resolved-head"),
+    ("remote", "github-pr-remote"),
     ("branch", "remote"),
     ("branch", "merge"),
     ("branch", "rebase"),
     ("branch", "pushremote"),
     ("branch", "description"),
+    ("branch", "vscode-merge-base"),
+    ("branch", "github-pr-owner-number"),
     ("submodule", "url"),
     ("submodule", "active"),
     ("pull", "rebase"),
+    ("pull", "ff"),
+    ("maintenance", "auto"),
+    ("maintenance", "strategy"),
+    ("rerere", "enabled"),
     ("push", "default"),
     ("push", "autosetupremote"),
     ("fetch", "prune"),
@@ -360,7 +376,6 @@ mod tests {
     #[cfg(unix)]
     use makima_domain::LockExt;
     use tempfile::TempDir;
-    #[cfg(unix)]
     use test_case::test_case;
     use ukai_protocol::WORK_NOT_KNOWN;
 
@@ -447,6 +462,28 @@ mod tests {
         fs::write(path.join("new/one"), "1").unwrap();
         fs::write(path.join("new/two"), "2").unwrap();
         assert_eq!(unsaved_work(path, LIMIT), in_words(2, 1));
+    }
+
+    #[test_case("remote.upstream.gh-resolved", "base", true ; "gh picked the base repository")]
+    #[test_case("remote.origin.glab-resolved-base", "base", true ; "glab picked the base repository")]
+    #[test_case("remote.origin.github-pr-remote", "true", true ; "a remote of a pull request in vs code")]
+    #[test_case("branch.main.vscode-merge-base", "origin/main", true ; "vs code kept a merge base")]
+    #[test_case("branch.main.github-pr-owner-number", "a#b#1", true ; "vs code tied a branch to a pull request")]
+    #[test_case("lfs.repositoryformatversion", "0", true ; "git lfs")]
+    #[test_case("lfs.https://example.com/info/lfs.access", "basic", true ; "git lfs with a url")]
+    #[test_case("core.sparsecheckout", "true", true ; "a sparse checkout")]
+    #[test_case("core.sparsecheckoutcone", "true", true ; "a sparse checkout in cone mode")]
+    #[test_case("extensions.worktreeconfig", "true", true ; "a config of each worktree")]
+    #[test_case("maintenance.strategy", "incremental", true ; "git maintenance")]
+    #[test_case("remote.origin.promisor", "true", false ; "a promisor remote")]
+    #[test_case("remote.origin.partialclonefilter", "blob:none", false ; "a partial clone filter")]
+    #[test_case("remote.origin.uploadpack", "true", false ; "a program for fetching")]
+    fn a_key_that_tools_write_is_known_to_run_no_program(key: &str, value: &str, is_counted: bool) {
+        let folder = repository();
+        run(folder.path(), &["config", key, value]);
+        let said = unsaved_work(folder.path(), LIMIT);
+        assert_eq!(said == in_words(0, 1), is_counted, "{said}");
+        assert!(is_counted || said.starts_with(WORK_NOT_KNOWN), "{said}");
     }
 
     #[test]
