@@ -556,6 +556,8 @@ fn cancel_preserves_descendant_chats_and_indices() {
 
     let actions = app.handle_cancel();
     assert!(matches!(actions.as_slice(), [Action::CancelAgent]));
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert!(!app.task_picker.is_open());
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 1);

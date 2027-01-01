@@ -1227,6 +1227,12 @@ fn cancel_app(app: &mut App) {
     let agent = app.selected_agent_id().unwrap();
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
+    hear_the_stop(app, agent);
+}
+
+/// Waits until the app heard the worker answer the stop of {agent}. A key waits for that answer only
+/// for one turn, and shows the stop once it comes.
+fn hear_the_stop(app: &mut App, agent: AgentId) {
     wait_for(
         || {
             app.hear_until_now();

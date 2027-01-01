@@ -1386,6 +1386,8 @@ fn streaming_cancel_wins_over_quit_override() {
         matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Ctrl+C is overridden"
     );
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(
@@ -1427,6 +1429,8 @@ fn streaming_cancel_wins_over_esc_override() {
         matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Esc is overridden"
     );
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert_eq!(app.status, Status::Idle);
     assert!(
         !actions

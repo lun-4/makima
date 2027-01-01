@@ -573,6 +573,8 @@ fn ctrl_c_while_streaming_cancels_instead_of_quitting() {
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(matches!(&actions[0], Action::CancelAgent));
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert!(app.run_id > cancelled_run);
     assert_eq!(app.status, Status::Idle);
     assert_ne!(app.exit_request, ExitRequest::Success);
