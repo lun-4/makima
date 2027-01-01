@@ -2188,6 +2188,6 @@ fn a_journal_that_the_worker_refuses_says_why() {
 
     let (heard, answer) = replay(&client, &replayed);
 
-    assert!(!heard.iter().any(is_posted));
+    assert!(!heard.iter().any(|passed| matches!(passed, Passed::Line(_))));
     assert_eq!(answer, Err(UNKNOWN_SESSION.into()));
 }
