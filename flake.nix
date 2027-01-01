@@ -149,6 +149,7 @@
                       ./makima-json
                       ./makima-protocol
                       ./ukai-core
+                      ./ukai-directory
                       ./ukai-protocol
                     ]
               );

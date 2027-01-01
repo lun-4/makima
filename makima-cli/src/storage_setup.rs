@@ -227,7 +227,7 @@ pub fn take_owned_token() -> io::Result<()> {
 /// Without one of its own, a command could look into the daemon just as well, and whoever debugs
 /// makima may want to look into its workers.
 #[cfg(target_os = "linux")]
-fn is_in_pid_namespace() -> bool {
+pub fn is_in_pid_namespace() -> bool {
     /// `PROC_PID_INIT_INO` of the kernel.
     const OF_THE_MACHINE: &str = "pid:[4026531836]";
     fs::read_link("/proc/self/ns/pid").is_ok_and(|it| it.as_os_str() != OF_THE_MACHINE)

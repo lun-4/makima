@@ -8,7 +8,9 @@ type Change = fn(&Transaction) -> rusqlite::Result<()>;
 
 /// One step of a schema. `user_version` counts those that a database had.
 pub struct Migration {
-    pub(super) run: Change,
+    /// `None` for a step of a format that no build reads any more: a new file passes it, and one
+    /// that stands before it is refused.
+    pub(super) run: Option<Change>,
     /// The table that is written anew, which can take as much disk space again.
     pub(super) rewrites: Option<&'static str>,
 }
@@ -16,15 +18,22 @@ pub struct Migration {
 impl Migration {
     pub const fn new(run: Change) -> Self {
         Self {
-            run,
+            run: Some(run),
             rewrites: None,
         }
     }
 
     pub const fn rewriting(table: &'static str, run: Change) -> Self {
         Self {
-            run,
+            run: Some(run),
             rewrites: Some(table),
+        }
+    }
+
+    pub const fn retired() -> Self {
+        Self {
+            run: None,
+            rewrites: None,
         }
     }
 }
@@ -244,13 +253,16 @@ fn run_migrations(
     let found = user_version(&tx)?;
     refuse_newer(found, supported)?;
     let pending = &migrations[found as usize..];
+    if found > 0 && pending.iter().any(|migration| migration.run.is_none()) {
+        return Err(StoreError::SchemaRetired { found });
+    }
     // Nobody else writes from here on, so the file is as the snapshot has it.
     if found > 0 && !pending.is_empty() {
         check_space(&tx, pending, disk)?;
         snapshot(&tx, found, disk);
     }
-    for migration in pending {
-        (migration.run)(&tx)?;
+    for run in pending.iter().filter_map(|migration| migration.run) {
+        run(&tx)?;
     }
     tx.pragma_update(None, "user_version", supported)?;
     Ok(tx.commit()?)
@@ -337,8 +349,9 @@ mod tests {
         let mut conn = open(path, Role::Write).unwrap();
         prepare_file(&conn).unwrap();
         let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).unwrap();
-        for migration in &MIGRATIONS[..version as usize] {
-            (migration.run)(&tx).unwrap();
+        let steps = MIGRATIONS[..version as usize].iter();
+        for run in steps.filter_map(|migration| migration.run) {
+            run(&tx).unwrap();
         }
         tx.execute_batch(rows).unwrap();
         tx.pragma_update(None, "user_version", version).unwrap();

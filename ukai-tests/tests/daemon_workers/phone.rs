@@ -38,8 +38,8 @@ fn with_relay(home: Home, relay: &TestRelay) -> Machine {
 }
 
 fn ticket(machine: &mut Machine) -> String {
-    let Invitation { ticket, .. } = machine.ask(&Request::Invite {});
-    ticket
+    let Invitation { phone_ticket, .. } = machine.ask(&Request::Invite {});
+    phone_ticket
 }
 
 #[derive(Default)]
@@ -659,6 +659,8 @@ fn a_phone_catches_up_after_a_lost_link() {
     let turn = desk.home.provider.next_turn();
     app.open(&id);
     app.wait_link(&ThreadLink::Ready);
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    near.wait_ready();
     // In the middle of an answer, what was missed is marked until the whole of it comes. What came
     // before it goes when the link broke before the machine had saved the last record.
     turn.say("before, ");
@@ -667,6 +669,9 @@ fn a_phone_catches_up_after_a_lost_link() {
     app.wait_thread_lost();
     assert_eq!(app.open.live.text, "before, ");
     turn.say("meanwhile, ");
+    // Missed only once the worker said it.
+    near.wait_text("meanwhile, ");
+    drop(near);
     desk.host.daemon.set_reachable(true);
     app.wait_link(&ThreadLink::Ready);
     turn.say("after, ");
@@ -938,11 +943,11 @@ fn a_phone_works_without_a_relay() {
     let store = Arc::default();
     let mut app = App::new(&store);
     let problem = |needs_relay| {
-        let text = invitation.ticket.clone();
+        let text = invitation.phone_ticket.clone();
         app.core.ticket_problem(text, needs_relay)
     };
     assert!(problem(true).is_some() && problem(false).is_none());
-    app.enroll(&invitation.command()).unwrap();
+    app.enroll(&invitation.phone_ticket).unwrap();
     app.wait_connected(&desk.node);
     let id = app.start(PROMPT);
     let turn = desk.home.provider.next_turn();

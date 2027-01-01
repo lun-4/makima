@@ -249,9 +249,10 @@ function AddDevice(props: { invitation: Invitation; known: string[]; close: () =
       <div className="invitation">
         {invitation.qr.length > 0 && <QrCode rows={invitation.qr} label="QR code that adds a device" />}
         <p>
-          <b>A phone:</b> scan the code with the ukai app
-          {invitation.url ? " or the camera." : ", or paste the command below into the web client there."}
+          <b>A phone:</b> scan the code with the ukai app{invitation.url && " or the camera"}, or paste this into
+          the web client there:
         </p>
+        <code className="command">{invitation.url ?? invitation.phone_ticket}</code>
         <p>
           <b>A machine:</b> run this there, with a daemon running:
         </p>
@@ -272,7 +273,7 @@ export function Revoking() {
   const shell = useShell();
   const revocation = useView(({ revocation }) => revocation);
   if (!revocation) return null;
-  const { name, fates, goes_on, is_asking } = revocation;
+  const { name, fates, goes_on, after_keeping, is_asking } = revocation;
   const close = () => shell.act({ revoke: "close" });
   return (
     <Dialog title={`Revoke ${name}?`} close={close}>
@@ -280,8 +281,8 @@ export function Revoking() {
       {fates.length > 0 && (
         <>
           <p>
-            What came in through it goes with it, and what was revoked by those that go stays out, unless you say
-            something else.
+            Machines that only it leads to go with it for good, and what was revoked by those that go stays out,
+            unless you say something else.
           </p>
           <div className="checks">
             {fates.map(({ key, label, is_kept }) => (
@@ -295,6 +296,7 @@ export function Revoking() {
               </label>
             ))}
           </div>
+          {after_keeping && <p>{after_keeping}</p>}
         </>
       )}
       <Decide close={close} yes="Revoke" go={() => shell.act({ revoke: "confirm" })} bad disabled={is_asking} />
@@ -363,10 +365,11 @@ export function Machines({ ask }: { ask: Ask }) {
               <span className="name">{name}</span>
               <span className="dim path">{id.slice(0, 16)}</span>
               <span className="state">
-                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : (problem ?? "offline")]
+                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : "offline"]
                   .filter(Boolean)
                   .join(", ")}
               </span>
+              {problem && <span className="about">{problem}</span>}
             </span>
             {/* The daemon refuses it from a phone. */}
             {shell.isServed && !answers && (

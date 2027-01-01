@@ -4,8 +4,8 @@
 //! A daemon that has to die runs in a process of its own, which is this test
 //! binary again (`daemon_process`). Time that decides anything is injected.
 //!
-//! Linux only: the tests look at the workers in `/proc`.
-#![cfg(target_os = "linux")]
+//! Linux and macOS: the tests look into the workers (`support/processes.rs`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/browser.rs"]
 mod browser;
@@ -15,6 +15,8 @@ mod fleet;
 mod follower;
 #[path = "daemon_workers/plugins.rs"]
 mod plugins;
+#[path = "support/processes.rs"]
+mod processes;
 #[path = "../../tests/support/programs.rs"]
 mod programs;
 #[path = "daemon_workers/rc.rs"]
@@ -25,11 +27,10 @@ mod terminal;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -40,6 +41,8 @@ use std::time::{Duration, Instant};
 use event_listener::Listener;
 use flume::RecvTimeoutError;
 use makima_agent::RESTART_TOOL_INTERRUPTION;
+#[cfg(target_os = "linux")]
+use makima_cli::storage_setup;
 use makima_domain::id::MakimaId;
 use makima_protocol::hello::PROTOCOL_VERSION;
 use makima_protocol::method::{JOURNAL, QUESTION, SUBSCRIBE};
@@ -56,10 +59,12 @@ use test_case::test_case;
 use ukai_daemon::{
     Access, Attachment, Daemon, IDLE_LIMIT, IsThere, LaunchRequest, LaunchSpec, MODELS_LIFETIME,
     Mount, NO_PROVIDER, NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE,
-    PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web,
-    WorkerOptions, is_there,
+    PluginLimits, PluginOptions, Relay, STUCK, Spawner, ThreadError, ThreadInfo, ThreadState,
+    Threads, Web, WorkerOptions, is_there,
 };
 use ukai_store::UkaiStore;
+
+use crate::processes::{is_paused, is_running};
 
 static PROGRAM: LazyLock<String> = LazyLock::new(ukai_tests::program);
 const APP_DIR: &str = makima_storage::paths::APP_NAME;
@@ -89,8 +94,23 @@ const STORE_TOKEN: &str = "the token of the store";
 const FIRST_PORT: u16 = 20_000;
 const PORTS: u16 = 12_000;
 const HOMES_PER_TEST: u16 = 8;
+/// Homes are not below `TMPDIR`, whose path can be long: theirs is on screen, and wraps where a list expects
+/// none.
+const HOMES_IN: &str = "/tmp";
 const STARTED: &str = "thread started: ";
 const READY: &str = "the daemon is ready";
+/// The capability of the kernel to look into any process.
+#[cfg(target_os = "linux")]
+const CAP_SYS_PTRACE: u32 = 19;
+#[cfg(target_os = "linux")]
+const HIDDEN_WORKERS: &str = "left out: the workers are in a PID namespace of their own, as in a container, and hide from a \
+     test without CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE)";
+/// Set where the tests that look into workers must run, as in CI: there, hidden workers fail them.
+#[cfg(target_os = "linux")]
+const REQUIRE_WORKER_INSPECTION_ENV: &str = "MAKIMA_TEST_REQUIRE_WORKER_INSPECTION";
+/// nextest keeps what a test that passes writes, so a test that leaves itself out says so here.
+#[cfg(target_os = "linux")]
+const TERMINAL: &str = "/dev/tty";
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(10);
@@ -299,15 +319,18 @@ fn serve(
     thread::park();
 }
 
-/// Keeps `port` from the other tests until this process ends. It is free while a daemon restarts, and
-/// even another test that only tries it would then be in the way.
+/// Keeps the TCP `port` from the tests of every user and run on this machine until this process ends, by
+/// holding the UDP port of the same number, which they try first. The TCP port is free while a daemon
+/// restarts, and even another test that only tries it would then be in the way.
 fn reserve(port: u16) -> bool {
-    let name = UnixAddr::from_abstract_name(format!("makima-test-port-{port}")).unwrap();
-    let Ok(reservation) = UnixListener::bind_addr(&name) else {
+    let Ok(reservation) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
         return false;
     };
+    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+        return false;
+    }
     mem::forget(reservation);
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    true
 }
 
 /// Where one makima keeps everything, and the ports of its store and its web client. A daemon that
@@ -417,18 +440,15 @@ fn until_there(file: &str) -> String {
 /// What runs in a folder, or with its home there, besides this process.
 fn processes_in(folder: &Path) -> Vec<u32> {
     let home = format!("HOME={}", folder.display());
-    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
-    let lives_in = |process: fs::DirEntry| {
-        let pid = process.file_name().to_str()?.parse::<u32>().ok()?;
-        let env = fs::read(process.path().join("environ")).unwrap_or_default();
+    let lives_in = |pid: &u32| {
+        let env = processes::environment(*pid).unwrap_or_default();
         let lives_there = env
             .split(|byte| *byte == 0)
             .any(|variable| variable.strip_suffix(b"/").unwrap_or(variable) == home.as_bytes());
-        let works_there =
-            fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(folder));
-        (pid != process::id() && (lives_there || works_there)).then_some(pid)
+        let works_there = processes::folder(*pid).is_some_and(|cwd| cwd.starts_with(folder));
+        *pid != process::id() && (lives_there || works_there)
     };
-    processes.filter_map(lives_in).collect()
+    processes::all().into_iter().filter(lives_in).collect()
 }
 
 fn end_processes_in(folder: &Path) {
@@ -461,7 +481,7 @@ impl Home {
     }
 
     fn without_provider() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(HOMES_IN).unwrap();
         let place = Place::new(fs::canonicalize(root.path()).unwrap());
         for dir in [place.config(), place.ukai_config(), place.project()] {
             fs::create_dir_all(dir).unwrap();
@@ -534,6 +554,8 @@ struct Pace {
     idle_poll: Duration,
     /// How it looks for folders.
     is_there: IsThere,
+    /// How long it waits for a plugin to answer what a thread waits for.
+    call: Duration,
 }
 
 impl Default for Pace {
@@ -542,6 +564,7 @@ impl Default for Pace {
             patience: PATIENCE,
             idle_poll: OFTEN,
             is_there: Arc::new(is_there),
+            call: PluginLimits::default().call,
         }
     }
 }
@@ -640,7 +663,13 @@ impl Host {
                 idle_poll: pace.idle_poll,
                 patience: pace.patience,
             },
-            plugins: place.plugins(),
+            plugins: PluginOptions {
+                limits: PluginLimits {
+                    call: pace.call,
+                    ..PluginLimits::default()
+                },
+                ..place.plugins()
+            },
             web: Web {
                 listen: Some((Ipv4Addr::LOCALHOST, place.2).into()),
                 phone_page,
@@ -870,37 +899,41 @@ fn poll_until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-/// The letter that Linux has for what a process or a thread does. `None` when it is gone.
-fn state_of(process: &Path) -> Option<char> {
-    let stat = fs::read_to_string(process.join("stat")).ok()?;
-    stat.rsplit(") ").next()?.chars().next()
-}
-
-fn is_running(pid: u32) -> bool {
-    // A zombie is over: its parent only did not look yet.
-    state_of(Path::new(&format!("/proc/{pid}"))).is_some_and(|state| state != 'Z')
-}
-
-fn is_paused(pid: u32) -> bool {
-    let mut threads = fs::read_dir(format!("/proc/{pid}/task")).unwrap();
-    threads.all(|thread| state_of(&thread.unwrap().path()).is_none_or(|state| state == 'T'))
-}
-
 fn signal(pid: u32, signal: i32) {
     // SAFETY: no memory is involved.
     let sent = unsafe { libc::kill(pid as i32, signal) };
     assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
-fn open_files(pid: u32) -> Vec<PathBuf> {
-    fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .filter_map(|file| fs::read_link(file.unwrap().path()).ok())
-        .collect()
+/// A worker in a PID namespace of its own keeps the other processes of its user out
+/// (`take_owned_token`). Only `CAP_SYS_PTRACE` lets a test look into it then.
+#[cfg(target_os = "linux")]
+fn can_look_into_workers() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let effective = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+    let effective = u64::from_str_radix(effective.unwrap().trim(), 16).unwrap();
+    let can = !storage_setup::is_in_pid_namespace() || effective & 1 << CAP_SYS_PTRACE != 0;
+    if !can {
+        assert!(
+            env::var_os(REQUIRE_WORKER_INSPECTION_ENV).is_none(),
+            "{REQUIRE_WORKER_INSPECTION_ENV} is set, and the tests that look into workers cannot: {HIDDEN_WORKERS}"
+        );
+        let test = thread::current().name().unwrap_or_default().to_owned();
+        eprintln!("{test} {HIDDEN_WORKERS}");
+        if let Ok(mut terminal) = OpenOptions::new().write(true).open(TERMINAL) {
+            let _ = writeln!(terminal, "{test} {HIDDEN_WORKERS}");
+        }
+    }
+    can
+}
+
+#[cfg(not(target_os = "linux"))]
+fn can_look_into_workers() -> bool {
+    true
 }
 
 fn has_database_open(pid: u32) -> bool {
-    open_files(pid).iter().any(|file| {
+    processes::open_files(pid).iter().any(|file| {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         name.starts_with(DB_FILE)
     })
@@ -944,8 +977,14 @@ fn a_daemon_outlives_the_shell_of_a_closed_terminal_until_it_has_saved() {
     shell.env_clear().envs(home.place.env());
     let (mut window, mut shell) = terminal::spawn_in_terminal(shell);
     window.write_all(script.as_bytes()).unwrap();
+    // macOS keeps little of what a terminal shows, and the shell waits until that is read.
+    // SAFETY: the descriptor is open.
+    unsafe { libc::fcntl(window.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     let says = |text| fs::read_to_string(&said).is_ok_and(|said| said.contains(text));
-    poll_until("the daemon", || says("ukai daemon ready"));
+    poll_until("the daemon", || {
+        let _ = io::copy(&mut window, &mut io::sink());
+        says("ukai daemon ready")
+    });
     let daemon = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
 
     drop(window);
@@ -1050,6 +1089,9 @@ fn daemon_process() {
 
 #[test]
 fn db_modes() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     let host = Host::start(&home.place);
     let (session, turn) = host.asking(&home);
@@ -1615,6 +1657,9 @@ fn a_crashed_worker_is_replaced_by_the_next_client() {
 /// Nobody knows of the thread, so its worker has to go.
 #[test]
 fn a_thread_that_cannot_be_recorded_leaves_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = Home::new();
     let host = Host::start(&home.place);
     let store = UkaiStore::open(&home.place.ukai()).unwrap();
