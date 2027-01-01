@@ -21,7 +21,7 @@ use crate::{
     questions::BROKEN,
     time::Pauses,
     values::StreamId,
-    view::{Contact, Copying, Machine, Project, Thread, View},
+    view::{Contact, Copying, Machine, Notice, Project, Thread, View},
     wire::{
         CopyState, END_LOGIN, EndLoginOf, LIST_NODES, LIST_PROJECTS, LIST_THREADS, News, Node,
         ProjectInfo, ThreadInfo, Welcome,
@@ -33,8 +33,9 @@ const ALIVE_LIMIT: Duration = Duration::from_secs(4);
 /// How long the daemon may take to end the login of a browser that forgets its token.
 const LOG_OUT_LIMIT: Duration = Duration::from_secs(10);
 const NEWS: &str = "an event of the daemon";
-const NOT_REACHED: &str = "The daemon was not reached";
-const NOT_CONFIRMED: &str = "The daemon did not say that it ended the login";
+const NOT_REACHED: &str = "The daemon was not reached, so it still lets this browser in";
+const NOT_CONFIRMED: &str =
+    "The daemon did not say that it ended the login, so it may still let this browser in";
 
 /// What a request is about.
 #[derive(Clone, Copy)]
@@ -218,7 +219,10 @@ impl Daemon {
         } = heard
         {
             let answer = answer.map(drop).map_err(|failure| {
-                format!("The daemon did not end the login ({})", failure.message)
+                format!(
+                    "The daemon did not end the login ({}), so it still lets this browser in",
+                    failure.message
+                )
             });
             self.logged_out(turn, answer);
         }
@@ -448,13 +452,20 @@ impl Daemon {
     }
 }
 
-/// A notice that {login} of this browser still counts on the daemon, and {why}.
+/// A notice that {login} of this browser counts on the daemon, as {why} says.
+///
+/// It stays, as the page forgot the token and cannot tell the login again.
 fn still_let_in(turn: &mut Turn<'_>, why: &str, login: &str) {
     let text = format!(
-        "{why}, so it still lets this browser in. End its login there with makima ukai web \
-         --log-out {login}, or the logins of all browsers with makima ukai web --log-out."
+        "{why}. End its login there with makima ukai web --log-out {login}, or the logins of \
+         all browsers with makima ukai web --log-out."
     );
-    turn.out.notice(text, true);
+    turn.out.tell(Notice {
+        text,
+        is_error: true,
+        thread: None,
+        is_kept: true,
+    });
 }
 
 impl Part for Daemon {

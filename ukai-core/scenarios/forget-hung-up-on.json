@@ -12,6 +12,6 @@
     {"on": "main", "expect": {"method": "_ukai/web/end_login", "params": {"login": null}}, "as": "end"},
     {"on": "main", "closed": false},
     {"on": "main", "cut": "the daemon hung up"},
-    {"see": {"notices": [{"text": {"has": "makima ukai web --log-out"}, "is_error": true}]}}
+    {"see": {"notices": [{"text": {"has": "so it may still let this browser in. End its login there with makima ukai web --log-out"}, "is_error": true, "is_kept": true}]}}
   ]
 }

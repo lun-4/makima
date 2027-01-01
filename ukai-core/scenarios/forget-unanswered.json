@@ -15,6 +15,6 @@
     {"see": {"notices": []}},
     {"wait": 1000},
     {"on": "main", "closed": true},
-    {"see": {"notices": [{"text": {"has": "makima ukai web --log-out"}, "is_error": true}]}}
+    {"see": {"notices": [{"text": {"has": "so it may still let this browser in. End its login there with makima ukai web --log-out"}, "is_error": true, "is_kept": true}]}}
   ]
 }

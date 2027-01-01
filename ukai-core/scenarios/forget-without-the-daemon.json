@@ -10,7 +10,7 @@
     {"include": "parts/lists.json"},
     {"daemon": "gone"},
     {"user": "forget"},
-    {"see": {"notices": [{"text": {"has": "makima ukai web --log-out 255d27335e18a183,"}, "is_error": true}]}},
+    {"see": {"notices": [{"text": {"has": "makima ukai web --log-out 255d27335e18a183,"}, "is_error": true, "is_kept": true}]}},
     {"on": "main", "never": {"method": "_ukai/web/end_login"}}
   ]
 }

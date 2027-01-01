@@ -13,6 +13,6 @@
     {"on": "main", "closed": false},
     {"on": "main", "answer": "end", "error": {"code": -32601, "message": "unknown method _ukai/web/end_login"}},
     {"on": "main", "closed": true},
-    {"see": {"notices": [{"text": {"has": "unknown method"}, "is_error": true}]}}
+    {"see": {"notices": [{"text": {"has": "end_login), so it still lets this browser in"}, "is_error": true, "is_kept": true}]}}
   ]
 }
