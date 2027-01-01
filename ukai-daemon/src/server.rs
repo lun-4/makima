@@ -713,13 +713,17 @@ async fn converse(
         });
         let read = async {
             while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
-                let answer = match asks_for_channel(&line) {
-                    Some((id, asked)) => {
-                        let ask::OpenThread {
+                let answer = match heard(&line) {
+                    Heard::Nothing => None,
+                    Heard::Broken(error) => Some(respond(None, Err(error))),
+                    Heard::Asked(
+                        id,
+                        Ok(Request::OpenThread {
                             machine,
                             thread,
                             worker_protocol,
-                        } = asked;
+                        }),
+                    ) => {
                         let opening = Opening {
                             thread,
                             client: guest.name.clone(),
@@ -730,10 +734,11 @@ async fn converse(
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
                     }
-                    None => {
+                    Heard::Asked(id, request) => {
                         let (shared, is_owner) = (shared.clone(), guest.is_owner);
                         let node = guest.node;
-                        smol::unblock(move || answer(&line, is_owner, node, &shared)).await
+                        let answer = move || answer(id, request, is_owner, node, &shared);
+                        Some(smol::unblock(answer).await)
                     }
                 };
                 let Some(answer) = answer else {
@@ -772,32 +777,27 @@ async fn converse(
     Ok(())
 }
 
-fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
-    let Ok(Message::Request(request)) = Message::decode(line) else {
-        return None;
-    };
-    match parse(&request) {
-        Ok(Request::OpenThread {
-            machine,
-            thread,
-            worker_protocol,
-        }) => Some((
-            request.id,
-            ask::OpenThread {
-                machine,
-                thread,
-                worker_protocol,
-            },
-        )),
-        _ => None,
-    }
+/// A line of a client, read once.
+enum Heard {
+    /// Needs no answer.
+    Nothing,
+    /// Is no message.
+    Broken(RpcError),
+    Asked(RequestId, Result<Request, serde_json::Error>),
 }
 
-fn parse(request: &RpcRequest) -> Result<Request, serde_json::Error> {
-    serde_json::from_value(json!({
-        "method": request.method,
-        "params": if request.params.is_null() { json!({}) } else { request.params.clone() },
-    }))
+fn heard(line: &str) -> Heard {
+    let request = match Message::decode(line) {
+        Ok(Message::Request(request)) => request,
+        Ok(Message::Notification(_) | Message::Response(_)) => return Heard::Nothing,
+        Err(error) => return Heard::Broken(RpcError::new(INVALID_REQUEST, error.to_string())),
+    };
+    let RpcRequest {
+        id, method, params, ..
+    } = request;
+    let params = if params.is_null() { json!({}) } else { params };
+    let request = serde_json::from_value(json!({ "method": method, "params": params }));
+    Heard::Asked(id, request)
 }
 
 /// Who said hello.
@@ -922,24 +922,21 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
     encode(response.map(Message::Response)).unwrap_or_default()
 }
 
-/// `None` for what needs no answer.
-fn answer(line: &str, is_owner: bool, client: Option<NodeId>, shared: &Shared) -> Option<String> {
-    let request = match Message::decode(line) {
-        Ok(Message::Request(request)) => request,
-        Ok(Message::Notification(_) | Message::Response(_)) => return None,
-        Err(error) => {
-            let error = RpcError::new(INVALID_REQUEST, error.to_string());
-            return Some(respond(None, Err(error)));
-        }
-    };
-    let result = match parse(&request) {
+fn answer(
+    id: RequestId,
+    request: Result<Request, serde_json::Error>,
+    is_owner: bool,
+    client: Option<NodeId>,
+    shared: &Shared,
+) -> String {
+    let result = match request {
         Ok(request) if request.is(Mark::OwnerOnly) && !is_owner => {
             Err(RequestError::OwnerOnly.into())
         }
         Ok(request) => smol::block_on(perform(request, client, shared)).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
-    Some(respond(Some(request.id), result))
+    respond(Some(id), result)
 }
 
 /// Does what a client asks, which may be another node. Blocks between its awaits too.
