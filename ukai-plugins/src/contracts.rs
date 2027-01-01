@@ -513,11 +513,13 @@ impl Arguments {
     }
 }
 
-fn json(value: &impl Serialize) -> Result<Json, String> {
+/// What goes to a plugin.
+pub fn json(value: &impl Serialize) -> Result<Json, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
-fn parsed<T: DeserializeOwned>(value: Json, what: &str) -> Result<T, String> {
+/// What a plugin gave, as the contract declares it, or why it is not.
+pub fn parsed<T: DeserializeOwned>(value: Json, what: &str) -> Result<T, String> {
     serde_json::from_value(value).map_err(|error| format!("{what} is not as declared: {error}"))
 }
 
