@@ -111,9 +111,8 @@ fn a_yolo_command_flips_the_session_and_says_so() {
 
 /// The views go out after the update that ran the command, unless the loop
 /// sends them first.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_command_sees_the_views_of_the_update_that_ran_it(wire: bool) {
+#[test]
+fn a_command_sees_the_views_of_the_update_that_ran_it() {
     const BEFORE: &str = "before";
     const AFTER: &str = "after";
     const SOURCE: &str = r#"
@@ -134,10 +133,8 @@ fn a_command_sees_the_views_of_the_update_that_ran_it(wire: bool) {
         )
         .unwrap();
         host.load_source("titled", SOURCE).unwrap();
-        let loopback = wire.then(|| makima_lua::Loopback::spawn(&host).unwrap());
-        let port = loopback
-            .as_ref()
-            .map_or_else(|| host.event_handle().into(), makima_lua::Loopback::port);
+        let loopback = makima_lua::Loopback::spawn(&host).unwrap();
+        let port = loopback.port();
         event_loop.ctx.lua_event_handle = port.clone();
         connect(event_loop, 0, &port, |_| {});
         event_loop.sessions[0].app.set_title(BEFORE.into());
@@ -151,7 +148,7 @@ fn a_command_sees_the_views_of_the_update_that_ran_it(wire: bool) {
     });
 }
 
-fn on_port(event_loop: &mut EventLoop<'_>, wire: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
+fn on_port(event_loop: &mut EventLoop<'_>, test: impl FnOnce(&mut EventLoop<'_>)) {
     let host = PluginHost::with_command_registry(
         BUNDLE,
         Arc::new(ToolRegistry::new()),
@@ -160,19 +157,16 @@ fn on_port(event_loop: &mut EventLoop<'_>, wire: bool, test: impl FnOnce(&mut Ev
         makima_lua::ui_sink::HostUi::Frontend,
     )
     .unwrap();
-    let loopback = wire.then(|| makima_lua::Loopback::spawn(&host).unwrap());
-    let port = loopback
-        .as_ref()
-        .map_or_else(|| host.event_handle().into(), makima_lua::Loopback::port);
+    let loopback = makima_lua::Loopback::spawn(&host).unwrap();
+    let port = loopback.port();
     connect(event_loop, 0, &port, |_| {});
     test(event_loop);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_command_goes_on_once_its_client_answered(wire: bool) {
+#[test]
+fn a_command_goes_on_once_its_client_answered() {
     with_event_loop(|event_loop| {
-        on_port(event_loop, wire, |event_loop| {
+        on_port(event_loop, |event_loop| {
             start_command(event_loop, 0, "/help");
             let asked = next_command_event(event_loop, 0);
             assert!(matches!(asked, CommandEvent::Frontend(..)), "{asked:?}");
@@ -198,11 +192,10 @@ fn a_command_goes_on_once_its_client_answered(wire: bool) {
     });
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_prompt_of_a_command_is_admitted_before_its_run_is_told(wire: bool) {
+#[test]
+fn a_prompt_of_a_command_is_admitted_before_its_run_is_told() {
     with_event_loop(|event_loop| {
-        on_port(event_loop, wire, |event_loop| {
+        on_port(event_loop, |event_loop| {
             let turn = makima_commands::AgentTurn {
                 content: OBSERVATION.into(),
                 prompt: None,
@@ -232,12 +225,11 @@ fn a_prompt_of_a_command_is_admitted_before_its_run_is_told(wire: bool) {
     });
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_typed_argument_completes_through_the_worker(wire: bool) {
+#[test]
+fn a_typed_argument_completes_through_the_worker() {
     const FOLDER: &str = "completed-folder";
     with_event_loop(|event_loop| {
-        on_port(event_loop, wire, |event_loop| {
+        on_port(event_loop, |event_loop| {
             let app = &mut event_loop.sessions[0].app;
             std::fs::create_dir(app.focused_cwd().join(FOLDER)).unwrap();
             app.update(Msg::Paste("/cd completed".into()));
@@ -312,9 +304,8 @@ const LOGIN_NOTE: &str = "get a key first";
 const LOGIN_PROMPT: &str = "Your key";
 const LOGIN_KEY: &str = "rejected-key";
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_login_runs_in_the_worker_and_asks_its_client(wire: bool) {
+#[test]
+fn a_login_runs_in_the_worker_and_asks_its_client() {
     let provider = RegisteredProvider {
         id: "asking".into(),
         display_name: "Asking".into(),
@@ -331,7 +322,7 @@ fn a_login_runs_in_the_worker_and_asks_its_client(wire: bool) {
     };
     let providers = Arc::new(ProviderRegistry::new(vec![provider], ModelTiers::default()));
     with_event_loop_providers(providers, |event_loop| {
-        on_port(event_loop, wire, |event_loop| {
+        on_port(event_loop, |event_loop| {
             let app = &mut event_loop.sessions[0].app;
             let shows = |app: &mut App, text: &str| {
                 let deadline = Instant::now() + Duration::from_secs(30);

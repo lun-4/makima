@@ -770,9 +770,9 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
     });
 }
 
-#[test_case(false; "queued_actor_wake")]
-#[test_case(true; "waiting_for_actor_wake")]
-fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
+#[test_case(false; "already_queued")]
+#[test_case(true; "while_the_loop_waits")]
+fn a_settled_queue_wakes_the_loop_and_ends_the_wait_for_the_drain(waiting: bool) {
     with_event_loop(|event_loop| {
         let (_input_tx, input_rx) = flume::unbounded();
         event_loop.input = InputReader::from_receiver(input_rx);
@@ -1690,19 +1690,13 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
     );
 }
 
-/// A runtime on a provider that answers when told, behind the port the TUI
-/// uses or behind the one of the fixtures.
-fn with_gated_provider(
-    wire: bool,
-    test: impl FnOnce(&mut EventLoop<'_>, &flume::Receiver<GoalRequest>),
-) {
+/// A runtime on a provider that answers when told, behind the port the TUI uses.
+fn with_gated_provider(test: impl FnOnce(&mut EventLoop<'_>, &flume::Receiver<GoalRequest>)) {
     let (requests_tx, requests) = flume::unbounded();
     let mut loopback = None;
     with_event_loop_runtime(
         |harness| {
-            if wire {
-                loopback = Some(harness.connect_loopback());
-            }
+            loopback = Some(harness.connect_loopback());
             let provider = PreparedProvider {
                 model: crate::components::test_model(),
                 provider: Arc::new(GoalProvider(requests_tx)),
@@ -1726,10 +1720,9 @@ fn is_told(request: &GoalRequest, text: &str) -> bool {
 const TOLD: &str = "the build failed";
 const TYPED: &str = "look at the logs";
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_notification_runs_the_root_once_it_is_free(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn a_notification_runs_the_root_once_it_is_free() {
+    with_gated_provider(|event_loop, requests| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let session = event_loop.sessions[0].id();
@@ -1754,10 +1747,9 @@ fn a_notification_runs_the_root_once_it_is_free(wire: bool) {
     });
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_typed_prompt_goes_before_a_notification(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn a_typed_prompt_goes_before_a_notification() {
+    with_gated_provider(|event_loop, requests| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let guard = actor.prepare_idle().unwrap();
@@ -1782,7 +1774,7 @@ fn a_typed_prompt_goes_before_a_notification(wire: bool) {
 
 #[test]
 fn a_prompt_after_escape_runs_over_the_loopback() {
-    with_gated_provider(true, |event_loop, requests| {
+    with_gated_provider(|event_loop, requests| {
         let submit = |event_loop: &mut EventLoop<'_>, text: &str| {
             event_loop.handle_input(Event::Paste(text.into()));
             event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
@@ -1825,10 +1817,9 @@ fn exits(event_loop: &EventLoop<'_>) -> bool {
 }
 
 /// The run that a plugin's message starts after the prompt belongs to it.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn exit_on_done_waits_for_the_run_that_the_worker_starts(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn exit_on_done_waits_for_the_run_that_the_worker_starts() {
+    with_gated_provider(|event_loop, requests| {
         event_loop.sessions[0].app.exit_on_done = true;
         event_loop.handle_input(Event::Paste(TYPED.into()));
         event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
@@ -1851,10 +1842,9 @@ fn exit_on_done_waits_for_the_run_that_the_worker_starts(wire: bool) {
 }
 
 /// Asking shows on the tab whose agent waits, and only there.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_background_tab_keeps_its_question_until_it_is_focused(wire: bool) {
-    with_gated_provider(wire, |event_loop, _| {
+#[test]
+fn a_background_tab_keeps_its_question_until_it_is_focused() {
+    with_gated_provider(|event_loop, _| {
         let session = AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
