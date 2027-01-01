@@ -1043,7 +1043,7 @@ fn ends_own_login(page: &Page, token: &str) -> String {
                     if (lines.push(text) === 1) say({});
                 }});
             }};
-            socket.onclose = () => read.then(() => done(lines.join('\\n')));
+            socket.onclose = () => read.then(() => done(lines.join('')));
         }})",
         json!(hello.to_string()),
         json!(end.to_string()),
