@@ -363,6 +363,15 @@ impl Page {
         self.call("DOM.setFileInputFiles", &files);
     }
 
+    /// The file chooser that the page opens shows no dialog, and stays open until files are given
+    /// with [`Self::attach`].
+    pub fn intercept_file_chooser(&self) {
+        self.call(
+            "Page.setInterceptFileChooserDialog",
+            &json!({ "enabled": true }),
+        );
+    }
+
     pub fn reload(&self) {
         self.loads_anew(|| {
             self.call("Page.reload", &json!({}));

@@ -18,7 +18,8 @@ function Preview({ thread, picture, remove }: { thread: string; picture: Attache
   );
 }
 
-export function Composer({ here }: { here: Here }) {
+/** `choose` says whether the browser's file chooser is open over the thread. */
+export function Composer({ here, choose }: { here: Here; choose: (isChoosing: boolean) => void }) {
   const { id, thread, tell } = here;
   const { pictures: files } = useShell();
   const { field, choices, pictures, is_held } = thread.draft;
@@ -30,6 +31,20 @@ export function Composer({ here }: { here: Here }) {
   const { is_working } = thread.status;
 
   useEffect(() => files.follow(id, pictures), [files, id, pictures]);
+  useEffect(() => {
+    const input = picker.current;
+    if (!input) return;
+    const done = () => choose(false);
+    const ends = ["change", "cancel"] as const;
+    for (const end of ends) input.addEventListener(end, done);
+    // Where no cancel comes, the window gets the focus back.
+    addEventListener("focus", done);
+    return () => {
+      for (const end of ends) input.removeEventListener(end, done);
+      removeEventListener("focus", done);
+      done();
+    };
+  }, [choose]);
 
   const key = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     const box = event.currentTarget;
@@ -98,7 +113,14 @@ export function Composer({ here }: { here: Here }) {
         </p>
       )}
       <div className="line">
-        <button type="button" aria-label="Attach an image" onClick={() => picker.current?.click()}>
+        <button
+          type="button"
+          aria-label="Attach an image"
+          onClick={() => {
+            choose(true);
+            picker.current?.click();
+          }}
+        >
           +
         </button>
         <input

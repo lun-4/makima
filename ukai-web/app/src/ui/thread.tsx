@@ -637,6 +637,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
   const info = useView(({ threads }) => threads.find((other) => other.id === id));
   const project = useView(({ projects }) => projects.find((other) => other.id === info?.project)?.name);
   const [own, setOwn] = useState<BuiltinAction>();
+  const [isChoosing, setChoosing] = useState(false);
   const tell = useCallback((act: SessionAction) => shell.tell(id, act), [shell, id]);
   const here = { id, thread, tell };
   useEffect(() => {
@@ -645,7 +646,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
   }, [shell, id]);
   const windows = surfaces(thread, "window").filter(([, window]) => floats(window));
   const covers = (["picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
-  const isCovered = own !== undefined || windows.length + covers.length > 0;
+  const isCovered = own !== undefined || isChoosing || windows.length + covers.length > 0;
   useEffect(() => tell({ cover: { is_covered: isCovered } }), [tell, isCovered]);
   useKeymaps(here, isCovered || thread.dialog !== null);
   const title = thread.title || info?.title || "Thread";
@@ -703,7 +704,7 @@ export function ThreadView({ id, back, ask }: { id: string; back: () => void; as
       {thread.dialog && !waits && <CoreDialog key={thread.dialog.id} here={here} dialog={thread.dialog} />}
       <Hints thread={thread} />
       <Panels here={here} />
-      {!isReadOnly && <Composer here={here} />}
+      {!isReadOnly && <Composer here={here} choose={setChoosing} />}
       <Bar here={here} row="bottom" />
       <Above here={here} own={own} close={() => setOwn(undefined)} />
     </section>

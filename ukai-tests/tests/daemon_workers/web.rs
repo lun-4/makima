@@ -636,6 +636,46 @@ fn an_answer_right_after_a_menu_closes_does_not_count() {
     desk.stop();
 }
 
+/// What came up behind the browser's file chooser is not answered by a click right after it closes.
+#[test]
+fn an_answer_right_after_a_file_is_chosen_does_not_count() {
+    let takes = format!("{ALLOW}?.matches(':disabled') === false");
+    let mut desk = Machine::new();
+    let providers = desk.home.place.config().join("providers.toml");
+    let config = fs::read_to_string(&providers).unwrap();
+    fs::write(providers, format!("{config}supports_vision = true\n")).unwrap();
+    desk.home.set_init(PLUGIN);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.intercept_file_chooser();
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/menu");
+    page.click("Ask before a tool runs");
+    page.wait_until_gone("Ask before a tool runs");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+
+    page.click("Attach an image");
+    turn.call("bash", &json!({ "command": "echo it ran" }));
+    page.wait_until(&takes);
+    page.eval(&format!(
+        "void addEventListener('change', () => {{ {ALLOW}.click(); }}, {{ once: true }})"
+    ));
+    let picture = desk.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === true"));
+    page.wait_until(&takes);
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// A plugin's panel, such as the one with the todos, stands above the field and takes nothing from the
 /// conversation.
 #[test]
