@@ -3,8 +3,13 @@
 
 Opening counts from the start of the process to the moment that the last line of the chat is
 written to the terminal. Memory is the peak resident set (VmHWM) a few seconds later. Runs go by
-turns over the binaries, so that drift of the machine hits all of them, and the medians are
-reported.
+turns over the binaries, so that drift of the machine hits all of them, and the medians and the
+spreads are reported.
+
+The terminal answers what makima asks it (device attributes, status and the place of the cursor),
+as a real one does, and says that it has true colour, so that no time goes into waiting for an
+answer that never comes. A folder that asks to be trusted fails the run, as that question waits
+for the user.
 
 Each binary first opens the session once on a copy of the state that `long_session` wrote, which
 imports or upgrades it, and every measured run then starts from a fresh copy of that.
@@ -30,6 +35,9 @@ import termios
 import time
 
 LAST_LINE = b"QZXJ-LAST-LINE-OF-THE-CHAT"
+# Drawn before the chat, where it waits for the user.
+TRUST_CARD = b"Folder Trust"
+LONGEST_SIGN = max(len(LAST_LINE), len(TRUST_CARD))
 TERM_ROWS, TERM_COLS = 50, 200
 SETTLE_SECONDS = 3.0
 QUIT_SECONDS = 10.0
@@ -37,6 +45,14 @@ DEFAULT_TIMEOUT = 120.0
 DEFAULT_RUNS = 7
 KIB_PER_MIB = 1024
 CTRL_C = b"\x03"
+# What makima asks the terminal, and what a terminal without pictures answers.
+ANSWERS = {
+    b"\x1b[>c": b"\x1b[>1;10;0c",
+    b"\x1b[c": b"\x1b[?62;22c",
+    b"\x1b[5n": b"\x1b[0n",
+    b"\x1b[6n": b"\x1b[1;1R",
+}
+LONGEST_QUESTION = max(map(len, ANSWERS))
 # Without the tools of the user, such as the CLI that a provider asks whether it is logged in.
 PATH = "/usr/bin:/bin"
 
@@ -50,7 +66,7 @@ def peak_rss(pid):
 
 
 def environment(root):
-    env = dict(os.environ, TERM="xterm-256color", HOME=root, PATH=PATH)
+    env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", HOME=root, PATH=PATH)
     for pair in os.environ.get("OPENPROBE_ENV", "").split():
         name, value = pair.split("=", 1)
         env[name] = value
@@ -59,25 +75,54 @@ def environment(root):
     return env
 
 
-def drain(fd, seconds):
+class Terminal:
+    """Answers the questions in what makima writes, also where one spans two reads."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.tail = b""
+
+    def read(self):
+        chunk = os.read(self.fd, 1 << 16)
+        seen = self.tail + chunk
+        asked = sorted(
+            (at, question)
+            for question in ANSWERS
+            for at in find_all(seen, question)
+            if at + len(question) > len(self.tail)
+        )
+        for _, question in asked:
+            os.write(self.fd, ANSWERS[question])
+        self.tail = seen[-(LONGEST_QUESTION - 1) :]
+        return chunk
+
+
+def find_all(text, part):
+    at = text.find(part)
+    while at >= 0:
+        yield at
+        at = text.find(part, at + 1)
+
+
+def drain(terminal, seconds):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        ready, _, _ = select.select([fd], [], [], max(0.0, end - time.monotonic()))
+        ready, _, _ = select.select([terminal.fd], [], [], max(0.0, end - time.monotonic()))
         if ready:
             try:
-                os.read(fd, 1 << 16)
+                terminal.read()
             except OSError:
                 return
 
 
-def quit_and_reap(pid, fd):
+def quit_and_reap(pid, terminal):
     """Ends makima as a user would, so that it lets go of its session."""
     for _ in range(2):
         try:
-            os.write(fd, CTRL_C)
+            os.write(terminal.fd, CTRL_C)
         except OSError:
             break
-        drain(fd, QUIT_SECONDS / 2)
+        drain(terminal, QUIT_SECONDS / 2)
         done, _ = os.waitpid(pid, os.WNOHANG)
         if done:
             return
@@ -95,6 +140,7 @@ def run_once(binary, root, session, cwd, timeout):
         os.chdir(cwd)
         os.execve(binary, [binary, "-c", session], env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", TERM_ROWS, TERM_COLS, 0, 0))
+    terminal = Terminal(fd)
     seen = b""
     everything = []
     opened = None
@@ -104,11 +150,13 @@ def run_once(binary, root, session, cwd, timeout):
             if not ready:
                 continue
             try:
-                chunk = os.read(fd, 1 << 16)
+                chunk = terminal.read()
             except OSError:
                 break
             everything.append(chunk)
-            seen = seen[-len(LAST_LINE) :] + chunk
+            seen = seen[-LONGEST_SIGN:] + chunk
+            if TRUST_CARD in seen:
+                raise RuntimeError(f"{cwd} asks to be trusted, measure in a folder that does not")
             if LAST_LINE in seen:
                 opened = time.monotonic() - start
                 break
@@ -117,10 +165,10 @@ def run_once(binary, root, session, cwd, timeout):
             with open(dump, "wb") as f:
                 f.write(b"".join(everything))
             raise RuntimeError(f"{binary} did not show the last line within {timeout}s, see {dump}")
-        drain(fd, SETTLE_SECONDS)
+        drain(terminal, SETTLE_SECONDS)
         peak = peak_rss(pid)
     finally:
-        quit_and_reap(pid, fd)
+        quit_and_reap(pid, terminal)
         os.close(fd)
     return opened, peak
 
@@ -163,9 +211,10 @@ def main():
         opened = statistics.median(o for o, _ in runs)
         peak = statistics.median(p for _, p in runs)
         spread = max(o for o, _ in runs) - min(o for o, _ in runs)
+        peak_spread = max(p for _, p in runs) - min(p for _, p in runs)
         print(
             f"{binary:50} opening median={opened:6.3f}s spread={spread:5.3f}s "
-            f"memory median={peak / KIB_PER_MIB:7.1f}MiB"
+            f"memory median={peak / KIB_PER_MIB:7.1f}MiB spread={peak_spread / KIB_PER_MIB:5.1f}MiB"
         )
     if not args.keep:
         shutil.rmtree(work)
