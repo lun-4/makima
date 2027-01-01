@@ -52,6 +52,7 @@ const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
 const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
+const FEEDBACK: &str = "left, but slowly";
 /// Into a file, in `$EDITOR`.
 const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
@@ -1165,6 +1166,10 @@ fn an_empty_thread_has_a_splash() {
 }
 
 fn question() -> Ask {
+    asked(false)
+}
+
+fn asked(takes_many: bool) -> Ask {
     let option = |label: &str| view::QuestionOption {
         label: label.to_owned(),
         description: None,
@@ -1174,17 +1179,21 @@ fn question() -> Ask {
         from: None,
         questions: vec![view::Question {
             text: "Which way?".to_owned(),
-            takes_many: false,
+            takes_many,
             options: vec![option("left"), option("right")],
         }],
     }
 }
 
 fn answer(label: &str) -> SessionAction {
+    answer_with(label, None)
+}
+
+fn answer_with(label: &str, feedback: Option<&str>) -> SessionAction {
     SessionAction::Answer {
         ask: "ask".to_owned(),
         answers: Some(vec![vec![label.to_owned()]]),
-        feedback: None,
+        feedback: feedback.map(str::to_owned),
     }
 }
 
@@ -1196,6 +1205,19 @@ fn a_question_is_answered() {
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
     assert_eq!(screen.told(), [answer("right")]);
+}
+
+#[test]
+fn the_message_on_the_review_tab_goes_with_the_answers() {
+    let mut screen = opened();
+    screen.part(SessionPart::Asks(vec![asked(true)]));
+    for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::Down] {
+        screen.key(code);
+    }
+    screen.keys(FEEDBACK);
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [answer_with("left", Some(FEEDBACK))]);
 }
 
 impl Screen {
