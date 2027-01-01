@@ -51,7 +51,9 @@ def peak_rss(pid):
 
 def environment(root):
     env = dict(os.environ, TERM="xterm-256color", HOME=root, PATH=PATH)
-    env.update(pair.split("=", 1) for pair in os.environ.get("OPENPROBE_ENV", "").split())
+    for pair in os.environ.get("OPENPROBE_ENV", "").split():
+        name, value = pair.split("=", 1)
+        env[name] = value
     for name in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{name}_HOME"] = os.path.join(root, name.lower())
     return env
