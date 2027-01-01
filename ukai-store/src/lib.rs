@@ -15,9 +15,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
-/// 0.8.0 counted to 7 in a format that is not read any more, so a file of it stands before a retired
-/// step and is refused, however many steps come after.
+/// 0.8.0 counted to 7 in a format that is not read any more. The eighth step is retired too, so a
+/// file of it stands before a retired step and is refused, however many steps come after.
 const MIGRATIONS: &[Migration] = &[
+    RETIRED,
     RETIRED,
     RETIRED,
     RETIRED,
