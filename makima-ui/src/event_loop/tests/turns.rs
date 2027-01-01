@@ -463,6 +463,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 let leave_when_done = |event_loop: &mut EventLoop<'_>, leave| {
                     event_loop.sessions[0].app.exit_on_done = leave;
                     event_loop.sessions[0].sync_hold();
+                    event_loop.settle_calls();
                 };
                 leave_when_done(event_loop, true);
                 ordinary.finish.send(()).unwrap();
