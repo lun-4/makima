@@ -78,6 +78,7 @@ import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.ToolState
 import pm.l4.ukai.Client
+import pm.l4.ukai.Cover
 import pm.l4.ukai.Follow
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Row as Line
@@ -102,7 +103,10 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
     val info = client.world?.threads?.find { it.id == thread.id }
     // Out here, as an ask takes the place of the composer while the user picks.
     val files = LocalContext.current.contentResolver
-    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
+    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) {
+        thread.cover(Cover.PICKER, isCovered = false)
+        client.attach(thread, files, it)
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Look.colors.background).statusBarsPadding()) {
         val tallestAsk = maxHeight * ASK_SHARE
         val tallestWaiting = maxHeight * WAITING_SHARE
@@ -119,7 +123,10 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
             Agents(thread)
             key(thread.agent) { Transcript(thread, Modifier.weight(1f)) }
             Waiting(thread, maxHeight = tallestWaiting)
-            Bottom(client, thread, info, tallestAsk) { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
+            Bottom(client, thread, info, tallestAsk) {
+                picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+                thread.cover(Cover.PICKER, isCovered = true)
+            }
         }
     }
 }

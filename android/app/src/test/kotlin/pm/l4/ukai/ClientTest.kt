@@ -146,6 +146,18 @@ class ClientTest {
     }
 
     @Test
+    fun an_open_picker_covers_the_thread_until_it_gives_back_what_was_picked() {
+        val opened = client.open(THREAD)
+        core.acts.clear()
+        opened.cover(Cover.PICKER, isCovered = true)
+        opened.cover(Cover.SHEET, isCovered = true)
+        opened.cover(Cover.SHEET, isCovered = false)
+        opened.cover(Cover.PICKER, isCovered = false)
+        val told = core.acts.map { ((it as Action.Thread).act as ThreadAction.Cover).isCovered }
+        assertEquals(listOf(true, false), told)
+    }
+
+    @Test
     fun a_field_takes_only_what_the_core_wrote_itself() {
         val written = mutableListOf<Written>()
         val writing = Writing { written += it }

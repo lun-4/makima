@@ -27,8 +27,13 @@ import net.ln4.ukai.core.Waiting
 
 private val NOTHING_LIVE = Live(false, "", "", null, null, emptyList(), null)
 
+/** What of the app itself can lie above what a thread asks, and take the taps that were meant for it. */
+enum class Cover { SHEET, PICKER }
+
 /** A thread that is followed. [Client] gives it what the core shows. */
 class OpenThread(val id: String, private val core: CoreInterface, private val files: Pictures) {
+    private val covers = mutableSetOf<Cover>()
+
     var link by mutableStateOf<ThreadLink>(ThreadLink.Opening)
         private set
     var title by mutableStateOf("")
@@ -159,8 +164,12 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun turnTo(agent: Agent) = act(ThreadAction.Agent(agent.id))
 
-    /** Something of the app itself lies above what the thread asks, and takes the taps that were meant for it. */
-    fun cover(isCovered: Boolean) = act(ThreadAction.Cover(isCovered))
+    /** The core hears only when the thread is covered by the first of them, or no longer by any. */
+    fun cover(by: Cover, isCovered: Boolean) {
+        val wasCovered = covers.isNotEmpty()
+        if (isCovered) covers += by else covers -= by
+        if (covers.isNotEmpty() != wasCovered) act(ThreadAction.Cover(!wasCovered))
+    }
 
     /** [bodies] has the whole output of a call from then on, for as long as somebody looks. */
     fun look(call: String, isSeen: Boolean) {
