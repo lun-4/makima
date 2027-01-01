@@ -863,6 +863,7 @@ fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
         options: options.collect(),
         is_waiting: false,
         plan: None,
+        removes: false,
     }
 }
 
@@ -1390,6 +1391,32 @@ fn a_click_beside_a_window_closes_one(closes: bool) {
     assert!(!screen.window_heard().contains(&json!("close")), "inside");
     screen.click(SMALL.0 - 1, 1);
     assert_eq!(screen.window_heard().contains(&json!("close")), closes);
+}
+
+/// A notice moves a window, which has the same size then. The list of `/history` waits for a second
+/// Ctrl+D, and a new size would begin that anew.
+#[test]
+fn a_window_that_only_moves_hears_of_no_new_size() {
+    let mut screen = opened();
+    screen.part(window(Some(answer_window())));
+    screen.find("an answer");
+    screen.show(View::Notice(Notice {
+        text: REASON.to_owned(),
+        is_error: false,
+        thread: None,
+        is_kept: false,
+    }));
+    screen.find(REASON);
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(ctrl_d));
+    screen.draw(SMALL);
+    let told = screen.told().into_iter().filter_map(|act| match act {
+        SessionAction::Surface { event, .. } => Some(event.text().to_owned()),
+        _ => None,
+    });
+    let drawn = r#"{"type":"resize","width":38,"height":4}"#;
+    let pressed = r#"{"type":"key","key":{"code":{"char":"d"},"ctrl":true}}"#;
+    assert_eq!(told.collect::<Vec<_>>(), [drawn, pressed]);
 }
 
 /// As in makima: a letter is for the message, and the menu goes.

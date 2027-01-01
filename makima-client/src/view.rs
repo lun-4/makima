@@ -402,6 +402,8 @@ pub struct Dialog {
     pub is_waiting: bool,
     /// Of a [`DialogKind::Plan`], for a client that draws it in a way of its own.
     pub plan: Option<PlanOffer>,
+    /// Each option can be deleted, with [`DialogAction::Remove`](crate::DialogAction::Remove).
+    pub removes: bool,
 }
 
 /// What there is to do with a plan.
@@ -441,6 +443,8 @@ pub enum DialogKind {
     Login,
     /// MCP servers, which are switched on and off.
     Servers,
+    /// The prompts sent earlier on the machine of the worker, the newest first.
+    History,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -586,6 +590,7 @@ mod tests {
                     staged: styled(),
                     ..PlanOffer::default()
                 }),
+                removes: true,
             })),
             SessionPart::Surface(Surface {
                 name: text(),

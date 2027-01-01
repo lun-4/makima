@@ -163,6 +163,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 - **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
+- **history-3** The pictures of a draft with a text go aside with it while an earlier message is in the field, and come back with it. Pictures without a text stay in the field, and go with the earlier message. Who changes the earlier message leaves the text of the draft, and its pictures come back into the field.
+- **history-4** A screen without windows of plugins shows the list of the worker's machine as a dialog (`History`), the newest first. A choice is in the field as in history-2. One that is deleted is gone from the list and from the history of that machine, and its other clients hear of it. A list that the client cannot read, from a worker of an older build, closes the dialog with a notice. A client of an older build reads no entry of the list that has ids: it has no history then, and only logs it. *A had no list.*
 
 ## Slash commands
 

@@ -1,0 +1,34 @@
+{
+  "about": "a screen without windows chooses an earlier prompt from a dialog, and deletes one there",
+  "behaviour": ["history-3", "history-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history"}}, "as": "opened"},
+    {"on": "thread", "answer": "opened", "result": {"type": "input_history", "entries": []}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/config", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "config": {"generation": 0, "model": {"id": {"provider": "mock", "id": "slow"}, "context_window": 128000, "thinking": "yes", "vision": true}, "settings": {"thinking": "off", "fast": false}, "workflow": false, "mode": {"id": "build", "label": "[BUILD]"}, "cwd": "/tmp/.tmpwYk3Wn/scratch/CiM7Wiw1Z99zn1uHHFCRj"}}}},
+    {"user": "type", "text": "half a thought"},
+    {"user": "attach", "image": {"name": "one.png", "type": "image/png", "data": "iVBORw0KGgo="}},
+    {"see": {"thread": {"draft": {"pictures": 1}}}},
+    {"user": "history"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history", "limit": 100}}, "as": "list"},
+    {"see": {"thread": {"dialog": {"kind": "history", "options": [], "is_waiting": true}}}},
+    {"on": "thread", "answer": "list", "result": {"type": "input_history", "entries": [{"id": 1, "text": "the first"}, {"id": 2, "text": "the second\nand more"}, {"id": 3, "text": "the third"}]}},
+    {"see": {"thread": {"dialog": {"kind": "history", "removes": true, "is_waiting": false, "options": [{"label": "the third", "detail": null}, {"label": "the second", "detail": "+1 line"}, {"label": "the first"}]}}}},
+    {"user": "remove", "option": "the third"},
+    {"on": "thread", "expect": {"method": "_makima/state/set", "params": {"type": "remove_input_history", "id": 3}}, "as": "removed"},
+    {"on": "thread", "answer": "removed", "result": {"type": "removed", "found": true}},
+    {"see": {"thread": {"dialog": {"options": [{"label": "the second"}, {"label": "the first"}]}}}},
+    {"user": "choose", "option": "the first"},
+    {"see": {"thread": {"dialog": null, "draft": {"text": "the first", "pictures": 0}}}},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}},
+      {"jsonrpc": "2.0", "method": "_makima/ui/action", "params": {"type": "builtin", "action": "history_next"}}
+    ]},
+    {"see": {"thread": {"draft": {"text": "half a thought", "pictures": 1}}}},
+    {"user": "history"},
+    {"on": "thread", "expect": {"method": "_makima/state/get", "params": {"type": "input_history"}}, "as": "older"},
+    {"on": "thread", "answer": "older", "result": {"type": "input_history", "entries": ["from an older build"]}},
+    {"see": {"thread": {"dialog": null}, "notices": [{"text": {"has": "cannot be read"}}]}}
+  ]
+}

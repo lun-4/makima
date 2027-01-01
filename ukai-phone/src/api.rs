@@ -345,6 +345,7 @@ pub enum ThreadAction {
     },
     Configure(Raw),
     Rewind,
+    History,
     Plan,
     EditPlan,
     Dialog {
@@ -372,6 +373,7 @@ pub enum ThreadAction {
 pub enum DialogAction {
     Choose { option: u32 },
     Write { text: String },
+    Remove { option: u32 },
     Close,
 }
 
@@ -899,6 +901,8 @@ pub struct Dialog {
     pub is_waiting: bool,
     #[uniffi(default = None)]
     pub plan: Option<PlanOffer>,
+    #[uniffi(default = false)]
+    pub removes: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -927,6 +931,7 @@ pub enum DialogKind {
     Model,
     Login,
     Servers,
+    History,
 }
 
 #[uniffi::remote(Record)]

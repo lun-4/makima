@@ -100,6 +100,9 @@ pub enum SessionAction {
     /// Let the user choose an earlier prompt to go back to, in a
     /// [`Dialog`](crate::view::Dialog).
     Rewind,
+    /// Let the user choose an earlier prompt of the machine of the worker for the field, or delete
+    /// one, in a [`Dialog`](crate::view::Dialog). For a screen that shows no windows of plugins.
+    History,
     /// Show the plan of the agent and what to do with it, or hide it again.
     Plan,
     /// Edit the plan, on a screen that is [rich](crate::Screen::is_rich).
@@ -142,6 +145,10 @@ pub enum DialogAction {
     /// What is in [`Dialog::field`](crate::view::Dialog::field), once the user is done.
     Write {
         text: String,
+    },
+    /// Delete one of the options, where [`Dialog::removes`](crate::view::Dialog::removes) says so.
+    Remove {
+        option: u32,
     },
     Close,
 }

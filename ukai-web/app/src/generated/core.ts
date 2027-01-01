@@ -177,6 +177,7 @@ export type SessionAction =
   | { done: { ask: string } }
   | { configure: Raw }
   | "rewind"
+  | "history"
   | "plan"
   | "edit_plan"
   | { dialog: { id: number; act: DialogAction } }
@@ -187,6 +188,7 @@ export type SessionAction =
 export type DialogAction =
   | { choose: { option: number } }
   | { write: { text: string } }
+  | { remove: { option: number } }
   | "close";
 
 export type PermissionChoice =
@@ -297,7 +299,7 @@ export type Setup = { config: Raw | null; allows_everything: boolean; thinking: 
 
 export type ThinkingChoice = { setting: Raw; label: string; is_chosen: boolean };
 
-export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean; plan: PlanOffer | null };
+export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean; plan: PlanOffer | null; removes: boolean };
 
 export type PlanOffer = { choices: Array<PlanChoice>; model: string; staged: Raw | null; is_parallel: boolean };
 
@@ -315,7 +317,8 @@ export type DialogKind =
   | "plan"
   | "model"
   | "login"
-  | "servers";
+  | "servers"
+  | "history";
 
 export type DialogField = { prompt: string; text: string; is_secret: boolean };
 

@@ -72,6 +72,8 @@ struct Recalled {
     at: usize,
     /// What was in the field before.
     written: String,
+    /// Those that belong to what was written, if that has a text.
+    pictures: Vec<Attachment>,
 }
 
 /// What the user writes to one agent.
@@ -119,11 +121,41 @@ impl Input {
         recalled.map_or(&self.writing.field().text, |it| &it.written)
     }
 
-    /// The draft, for whoever puts something else into the field.
-    fn written(&mut self) -> String {
-        match self.recalled.take() {
-            Some(recalled) => recalled.written,
-            None => self.writing.field().text.clone(),
+    /// The draft with its pictures, for whoever puts something else into the field. Pictures without a
+    /// text stay, with what comes.
+    fn aside(&mut self, at: usize) -> Recalled {
+        if let Some(recalled) = self.recalled.take() {
+            return Recalled { at, ..recalled };
+        }
+        let written = self.writing.field().text.clone();
+        let is_own = !written.trim().is_empty() && self.is_read();
+        let pictures = if is_own {
+            mem::take(&mut self.attachments)
+        } else {
+            Vec::new()
+        };
+        Recalled {
+            at,
+            written,
+            pictures,
+        }
+    }
+
+    /// The pictures of the draft are back, before those attached since. Its text goes into the field.
+    fn back(
+        &mut self,
+        Recalled {
+            written, pictures, ..
+        }: Recalled,
+    ) -> String {
+        self.attachments.splice(0..0, pictures);
+        written
+    }
+
+    /// What was written is gone, as the user changed the earlier message. Its pictures stay.
+    fn leave_recalled(&mut self) {
+        if let Some(Recalled { pictures, .. }) = self.recalled.take() {
+            self.attachments.splice(0..0, pictures);
         }
     }
 
@@ -160,7 +192,8 @@ impl Input {
     /// What goes on in the field, and where the caret is.
     fn since(&mut self) -> (String, usize) {
         match self.recalled.take() {
-            Some(Recalled { written, .. }) => {
+            Some(recalled) => {
+                let written = self.back(recalled);
                 let caret = written.len();
                 (written, caret)
             }
@@ -195,8 +228,10 @@ impl Input {
         let pictures = self.attachments.drain(..).map(|it| it.picture).collect();
         self.is_held = false;
         // An earlier message that goes out as it was gives the field back to what was there.
-        let written = self.recalled.take().map(|recalled| recalled.written);
-        let written = written.unwrap_or_default();
+        let written = match self.recalled.take() {
+            Some(recalled) => self.back(recalled),
+            None => String::new(),
+        };
         let caret = written.len();
         self.writing.change(written, caret);
         self.keep();
@@ -309,9 +344,10 @@ impl Composer {
 
     /// Whether it has more than the texts, which are stored.
     pub fn has_pictures(&self) -> bool {
-        self.inputs
-            .iter()
-            .any(|input| !input.attachments.is_empty())
+        self.inputs.iter().any(|input| {
+            let recalled = input.recalled.as_ref();
+            !input.attachments.is_empty() || recalled.is_some_and(|it| !it.pictures.is_empty())
+        })
     }
 
     pub fn is_held(&self) -> bool {
@@ -325,7 +361,7 @@ impl Composer {
         let counts = front.writing.write(written);
         // Whoever only moves the caret still looks at an earlier message.
         if counts && !is_same {
-            front.recalled = None;
+            front.leave_recalled();
             front.keep();
         }
         counts
@@ -336,7 +372,7 @@ impl Composer {
         let front = self.front();
         let has_changed = front.writing.take(choice);
         if has_changed {
-            front.recalled = None;
+            front.leave_recalled();
             front.keep();
         }
         has_changed
@@ -375,14 +411,13 @@ impl Composer {
         let Some(next) = next.filter(|_| !front.is_held) else {
             return;
         };
-        let written = front.written();
+        let aside = front.aside(next);
         let text = match self.history.get(next) {
             Some(earlier) => {
-                let at = next;
-                front.recalled = Some(Recalled { at, written });
+                front.recalled = Some(aside);
                 earlier.clone()
             }
-            None => written,
+            None => front.back(aside),
         };
         let caret = text.len();
         front.writing.change(text, caret);
@@ -392,12 +427,9 @@ impl Composer {
     pub(crate) fn recall_one(&mut self, listed: Vec<String>, at: usize) -> bool {
         let does_take = at < listed.len() && !self.front().is_held;
         if does_take {
-            let written = self.front().written();
+            let aside = self.front().aside(at + 1);
             self.history = listed;
-            self.front().recalled = Some(Recalled {
-                at: at + 1,
-                written,
-            });
+            self.front().recalled = Some(aside);
             self.recall(true);
         }
         does_take
@@ -787,6 +819,23 @@ mod tests {
         composer.take_back_stopped(MAIN, vec![message("b")]);
         assert_eq!(text(&composer), "a\ndo this\n\nb");
         assert_eq!(composer.front().writing.caret(), caret);
+    }
+
+    #[test_case(TYPED, 1, 0 ; "those_of_a_text_go_aside_with_it")]
+    #[test_case("", 1, 1 ; "those_alone_go_with_the_earlier_one")]
+    fn pictures_of_the_draft_on_an_earlier_message(typed: &str, drafted: usize, sent: usize) {
+        let mut out = Out::default();
+        let mut composer = typing(typed);
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.attached(&mut out, 1, DATA.to_owned());
+        composer.remembers(vec!["a".to_owned()]);
+        composer.recall(true);
+        composer.recall(false);
+        assert_eq!(composer.front().attachments.len(), drafted);
+        composer.recall(true);
+        assert_eq!(composer.take(MAIN).pictures.len(), sent);
+        assert_eq!(text(&composer), typed);
+        assert_eq!(composer.front().attachments.len(), drafted - sent);
     }
 
     #[test]

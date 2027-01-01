@@ -147,6 +147,8 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun rewind() = act(ThreadAction.Rewind)
 
+    fun showHistory() = act(ThreadAction.History)
+
     fun showPlan() = act(ThreadAction.Plan)
 
     fun answer(dialog: Dialog, answer: DialogAction) = act(ThreadAction.Dialog(dialog.id, answer))

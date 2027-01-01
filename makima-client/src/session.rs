@@ -914,7 +914,7 @@ impl Session {
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
-        let call = Call::new(STATE_GET, &HistoryOf::InputHistory { limit });
+        let call = Call::new(STATE_GET, &HistoryOf::List { limit });
         self.ask(turn, &call, About::History);
     }
 
@@ -1333,6 +1333,10 @@ impl Session {
                         ..Message::default()
                     };
                     composer.take_back(self.draft_of(&agent), vec![prompt]);
+                }
+                Do::Recall { listed, at } => {
+                    self.attention.wrote(turn.now);
+                    composer.recall_one(listed, at);
                 }
                 Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
                 Do::Go(place) => turn.out.go(place),
@@ -1919,12 +1923,16 @@ impl Session {
                 let agent = self.agent().unwrap_or_default();
                 self.configure(turn, agent, change, None);
             }
-            SessionAction::Rewind | SessionAction::Plan | SessionAction::EditPlan => {
+            SessionAction::Rewind
+            | SessionAction::History
+            | SessionAction::Plan
+            | SessionAction::EditPlan => {
                 if let Some(reason) = self.barred() {
                     return turn.out.notice(reason, true);
                 }
                 match act {
                     SessionAction::Rewind => self.dialogs.rewind(),
+                    SessionAction::History => self.dialogs.show_history(),
                     SessionAction::Plan => self.dialogs.toggle_plan(turn.out),
                     _ => self.dialogs.edit_plan(turn.out),
                 }
@@ -2208,7 +2216,7 @@ impl Session {
             self.goes_to_agent(turn, agent, message, unescaped(&text));
         }
         if !self.has_fields && composer.remember(&text) {
-            let push = HistoryOf::PushInputHistory {
+            let push = HistoryOf::Push {
                 entry: &text,
                 limit: MOST_RECALLED,
             };

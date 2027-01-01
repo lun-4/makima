@@ -8,8 +8,8 @@ use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
 use ukai_phone::api::{
-    Action, Answers, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key,
-    Listener as Shows, Live, Machine as Listed, NewThread as Form, NewThreadAction, Notice,
+    Action, Answers, Ask as Asked, ComposeAction, Contact, Core, Dialog, DialogAction, Draft, Item,
+    Key, Listener as Shows, Live, Machine as Listed, NewThread as Form, NewThreadAction, Notice,
     PermissionChoice, Place, Placement, Project, SourceAnswer, StartQuestion, Status,
     Store as KeyStore, StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink,
     ThreadPart, ThreadState as Shown, ToolState, View, Waiting, Written,
@@ -88,6 +88,7 @@ struct Open {
     status: Status,
     waiting: Waiting,
     draft: Option<Draft>,
+    dialog: Option<Dialog>,
 }
 
 impl Open {
@@ -133,9 +134,9 @@ impl Open {
             ThreadPart::Status(status) => self.status = status,
             ThreadPart::Waiting(waiting) => self.waiting = waiting,
             ThreadPart::Draft(draft) => self.draft = Some(draft),
+            ThreadPart::Dialog(dialog) => self.dialog = dialog,
             ThreadPart::Title(_)
             | ThreadPart::Agents { .. }
-            | ThreadPart::Dialog(_)
             | ThreadPart::Setup(_)
             | ThreadPart::Surface(_)
             | ThreadPart::Tasks(_) => {}
@@ -389,6 +390,24 @@ impl App {
         self.wait_for("the text in the field", |app| {
             (app.open.written() == text).then_some(())
         });
+    }
+
+    /// The labels of the options, once the dialog has those that `are_right`.
+    fn wait_options(&mut self, what: &str, are_right: impl Fn(&[String]) -> bool) -> Vec<String> {
+        self.wait_for(what, |app| {
+            let dialog = app
+                .open
+                .dialog
+                .as_ref()
+                .filter(|dialog| !dialog.is_waiting)?;
+            let labels: Vec<String> = dialog.options.iter().map(|it| it.label.clone()).collect();
+            are_right(&labels).then_some(labels)
+        })
+    }
+
+    fn in_dialog(&self, act: DialogAction) {
+        let id = self.open.dialog.as_ref().expect("a dialog").id;
+        self.act(ThreadAction::Dialog { id, act });
     }
 
     fn wait_link(&mut self, link: &ThreadLink) {
@@ -850,6 +869,47 @@ fn a_picture_comes_back_with_its_message() {
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains(LOOK) && turn.request.contains(&data));
     turn.finish(ANSWER);
+    desk.stop();
+}
+
+/// The prompts that were sent on the machine of the thread can be written again, and deleted there.
+#[test]
+fn a_phone_writes_an_earlier_prompt_again_and_deletes_one() {
+    const FIRST: &str = "the first prompt";
+    const GONE: &str = "a prompt to forget";
+    const DRAFT: &str = "half written";
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let thread = app.start(PROMPT);
+    desk.home.provider.next_turn().finish(ANSWER);
+    app.open(&thread);
+    app.wait_link(&ThreadLink::Ready);
+    for text in [FIRST, GONE] {
+        app.send(text);
+        desk.home.provider.next_turn().finish(ANSWER);
+    }
+    app.write(DRAFT);
+
+    app.act(ThreadAction::History);
+    let listed = app.wait_options("the prompts of the desk", |_| true);
+    assert_eq!(listed[..2], [GONE, FIRST]);
+    app.in_dialog(DialogAction::Remove { option: 0 });
+    let left = app.wait_options("one prompt less", |left| left.len() < listed.len());
+    assert_eq!(left, listed[1..]);
+    app.in_dialog(DialogAction::Choose { option: 0 });
+    app.wait_written(FIRST);
+    app.wait_for("the dialog to close", |app| {
+        app.open.dialog.is_none().then_some(())
+    });
+    app.act(ThreadAction::Compose(ComposeAction::Recall {
+        is_older: false,
+    }));
+    app.wait_written(DRAFT);
+
+    app.act(ThreadAction::History);
+    assert_eq!(app.wait_options("the prompts again", |_| true), left);
+    app.in_dialog(DialogAction::Close);
     desk.stop();
 }
 

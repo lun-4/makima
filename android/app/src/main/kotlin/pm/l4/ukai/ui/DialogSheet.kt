@@ -2,7 +2,9 @@ package pm.l4.ukai.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -17,6 +19,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
@@ -53,8 +56,18 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
                     if (option.section != null && option.section != dialog.options.getOrNull(index - 1)?.section) {
                         Text(option.section.orEmpty(), style = Look.label, color = colors.dim)
                     }
-                    Option(option.label, option.detail, option.isOn == true, option.isOn != null, listens && !dialog.isWaiting) {
-                        answer(DialogAction.Choose(index.toUInt()))
+                    val enabled = listens && !dialog.isWaiting
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            Option(option.label, option.detail, option.isOn == true, option.isOn != null, enabled) {
+                                answer(DialogAction.Choose(index.toUInt()))
+                            }
+                        }
+                        if (dialog.removes) {
+                            IconAction(Icons.delete, "Delete: ${option.label}", enabled = enabled) {
+                                answer(DialogAction.Remove(index.toUInt()))
+                            }
+                        }
                     }
                 }
             }
