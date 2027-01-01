@@ -21,9 +21,10 @@ use makima_protocol::hello::{
     WorkerToken,
 };
 use makima_protocol::method::HELLO;
+#[cfg(debug_assertions)]
+use makima_protocol::rpc::{CodecError, Request};
 use makima_protocol::rpc::{
-    CodecError, INVALID_REQUEST, LINE_END, MAX_FRAME_BYTES, Message, Request, RequestId, Response,
-    RpcError,
+    INVALID_REQUEST, LINE_END, MAX_FRAME_BYTES, Message, RequestId, Response, RpcError,
 };
 use serde_json::from_value;
 use smol::lock::{Semaphore, SemaphoreGuardArc};

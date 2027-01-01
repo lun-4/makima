@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use flume::RecvTimeoutError;
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
@@ -340,7 +341,11 @@ pub struct RequestProbe {
 impl RequestProbe {
     fn requests(&self) -> &flume::Receiver<Request> {
         if let Some(synced) = self.port.as_ref().and_then(LuaPort::sync) {
-            let _ = synced.recv_timeout(HANG_GUARD);
+            let answer = synced.recv_timeout(HANG_GUARD);
+            assert!(
+                answer != Err(RecvTimeoutError::Timeout),
+                "the worker never took the calls"
+            );
         }
         &self.requests
     }
