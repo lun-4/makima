@@ -257,7 +257,8 @@ impl Outbox {
         };
         outbox.joins();
         outbox.flush();
-        // The number of the connection is there already if it is not the first one.
+        // The number of the connection, if it came already. Else what `joins` wrote is lost, and
+        // `Passed::Back` joins again.
         outbox.hear_all();
         outbox
     }
