@@ -902,10 +902,11 @@ fn a_phone_writes_an_earlier_prompt_again_and_deletes_one() {
     app.wait_for("the dialog to close", |app| {
         app.open.dialog.is_none().then_some(())
     });
-    app.act(ThreadAction::Compose(ComposeAction::Recall {
-        is_older: false,
-    }));
+    let is_earlier = |app: &App| app.open.draft.as_ref().is_some_and(|it| it.is_earlier);
+    assert!(is_earlier(&app), "the app shows its way back to the draft");
+    app.act(ThreadAction::Compose(ComposeAction::Unrecall));
     app.wait_written(DRAFT);
+    assert!(!is_earlier(&app));
 
     app.act(ThreadAction::History);
     assert_eq!(app.wait_options("the prompts again", |_| true), left);

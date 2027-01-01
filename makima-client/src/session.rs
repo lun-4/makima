@@ -2063,7 +2063,8 @@ impl Session {
             ComposeAction::Write(_)
             | ComposeAction::Take { .. }
             | ComposeAction::Highlight { .. }
-            | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
+            | ComposeAction::Recall { .. }
+            | ComposeAction::Unrecall => self.attention.wrote(turn.now),
             ComposeAction::Send if composer.has_message() => {
                 self.put_off = None;
                 self.attention.sent(turn.now);
@@ -2090,6 +2091,7 @@ impl Session {
                 }
             }
             ComposeAction::Recall { is_older } => composer.recall(is_older),
+            ComposeAction::Unrecall => composer.unrecall(),
             ComposeAction::Attach {
                 id,
                 name,

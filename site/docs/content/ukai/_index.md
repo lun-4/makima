@@ -119,7 +119,7 @@ A thread looks like a session of `makima`, with the commands, permissions and pl
 | `Shift` + mouse wheel | Moves a plugin window sideways that has more to the side. Everything else scrolls as usual |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
 
-The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. The browser keeps `Ctrl+R` for itself, so there `/history` lists the earlier prompts, and the app has **Earlier prompts** in the menu of the thread. To search, use the search of the browser. The app has none.
+The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. The browser keeps `Ctrl+R` for itself, so there `/history` lists the earlier prompts, and the app has **Earlier prompts** in the menu of the thread. Once you chose one there, **Back to the draft** above the input brings back what you were writing. To search, use the search of the browser. The app has none.
 
 A few things are different from a session:
 

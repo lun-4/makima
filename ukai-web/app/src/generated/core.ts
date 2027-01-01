@@ -206,6 +206,7 @@ export type ComposeAction =
   | { take: { choice: number } }
   | { highlight: { choice: number } }
   | { recall: { is_older: boolean } }
+  | "unrecall"
   | { attach: { id: number; name: string; media_type: string; bytes: number } }
   | { attached: { id: number; data: string } }
   | { unreadable: { id: number; reason: string } }
@@ -291,7 +292,7 @@ export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving
 
 export type Queued = { id: string; text: string; pictures: number; goes_in: string | null };
 
-export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Attached>; is_held: boolean };
+export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Attached>; is_held: boolean; is_earlier: boolean };
 
 export type Attached = { id: number; name: string; is_read: boolean };
 

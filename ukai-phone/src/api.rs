@@ -389,6 +389,7 @@ pub enum ComposeAction {
     Recall {
         is_older: bool,
     },
+    Unrecall,
     Attach {
         id: u32,
         name: String,
@@ -863,6 +864,7 @@ pub struct Draft {
     pub choices: Vec<Choice>,
     pub pictures: Vec<Attached>,
     pub is_held: bool,
+    pub is_earlier: bool,
 }
 
 #[uniffi::remote(Record)]

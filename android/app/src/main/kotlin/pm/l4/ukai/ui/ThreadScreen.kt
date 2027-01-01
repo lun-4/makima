@@ -514,13 +514,14 @@ private fun Composer(client: Client, thread: OpenThread, pick: () -> Unit) {
     val canSend = !thread.isHeld && (thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty())
     val isWorking = thread.status.isWorking
     if (thread.choices.isNotEmpty()) Choices(thread.choices, take = thread::choose)
-    if (thread.pictures.isNotEmpty()) {
+    if (thread.pictures.isNotEmpty() || thread.isEarlier) {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = SIDE, end = SIDE, top = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (thread.isHeld) Chip("Go on writing", Icons.edit, onClick = thread::unhold)
+            if (thread.isEarlier) Chip("Back to the draft", Icons.back, onClick = thread::unrecall)
             thread.pictures.forEach { AttachedPicture(it, thread) }
         }
     }

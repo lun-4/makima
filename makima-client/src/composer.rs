@@ -440,6 +440,16 @@ impl Composer {
         front.writing.change(text, caret);
     }
 
+    /// What was written is in the field again, as behind the newest earlier message.
+    pub(crate) fn unrecall(&mut self) {
+        let front = self.front();
+        if let Some(aside) = front.recalled.take() {
+            let written = front.back(aside);
+            let caret = written.len();
+            front.writing.change(written, caret);
+        }
+    }
+
     /// The one at `at` of `listed`, as going back to it does. Whether there is one.
     pub(crate) fn recall_one(&mut self, listed: Vec<String>, at: usize) -> bool {
         let does_take = at < listed.len() && !self.front().is_held;
@@ -663,6 +673,7 @@ impl Composer {
             choices: front.writing.choices(),
             pictures: pictures.collect(),
             is_held: front.is_held,
+            is_earlier: front.recalled.is_some(),
         };
         // The screen is ahead with what the user typed, so that alone is nothing new.
         if let Some(told) = &mut self.told
@@ -900,6 +911,29 @@ mod tests {
         assert_eq!(kept(&mut composer), TYPED);
         composer.take_back(MAIN, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
+    }
+
+    #[test]
+    fn what_was_written_comes_back_from_any_earlier_message() {
+        let mut out = Out::default();
+        let mut composer = typing(TYPED);
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.remembers(vec!["a".to_owned(), "b".to_owned()]);
+        composer.recall(true);
+        composer.recall(true);
+        let mut parts = Vec::new();
+        composer.show(&mut parts);
+        assert!(matches!(&parts[..], [SessionPart::Draft(draft)] if draft.is_earlier));
+        composer.unrecall();
+        composer.show(&mut parts);
+        let [_, SessionPart::Draft(draft)] = &parts[..] else {
+            panic!("the draft is shown again");
+        };
+        assert_eq!(
+            (draft.field.text.as_str(), draft.pictures.len()),
+            (TYPED, 1)
+        );
+        assert!(!draft.is_earlier);
     }
 
     #[test]

@@ -345,6 +345,9 @@ pub struct Draft {
     pub pictures: Vec<Attached>,
     /// It goes out once every picture is read.
     pub is_held: bool,
+    /// An earlier message is in the field, and
+    /// [`ComposeAction::Unrecall`](crate::ComposeAction::Unrecall) brings back what was written.
+    pub is_earlier: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

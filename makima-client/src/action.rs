@@ -186,6 +186,8 @@ pub enum ComposeAction {
     Recall {
         is_older: bool,
     },
+    /// Back to what was written, from any earlier message.
+    Unrecall,
     /// The shell begins to read a picture. `id` is its own, and none twice.
     Attach {
         id: u32,
