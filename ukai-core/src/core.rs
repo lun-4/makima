@@ -266,6 +266,7 @@ impl Core {
             }
             Action::Forget => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.daemon.log_out(&mut turn);
                 self.network.begin_anew(&mut turn, Stored::default());
                 turn.known.must_save = true;
                 self.forget(now);

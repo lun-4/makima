@@ -1,0 +1,14 @@
+{
+  "about": "a browser that is logged in and opens a login address names the token that it had, so that the daemon ends that login",
+  "behaviour": ["enrol-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"hello": {"result": {"protocol_version": 1, "makima_version": "test", "node": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "device_token": "a browser token"}}},
+    {"daemon": "gone"},
+    {"daemon": "back"},
+    {"wait": 250},
+    {"include": "parts/lists.json"},
+    {"user": "restart", "address": "login=c0de"},
+    {"on": "main", "expect": {"method": "_ukai/hello", "params": {"token": "c0de", "replaces": "a browser token"}}}
+  ]
+}

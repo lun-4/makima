@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -20,6 +21,8 @@ pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
+/// How many bytes of the SHA-256 of its token name a login.
+pub const LOGIN_BYTES: usize = 8;
 /// The primary is offline, but another copy may serve as the source. For a thread, the error's data
 /// is the list of [`CopyInfo`]s to choose from.
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
@@ -39,6 +42,10 @@ pub struct Hello {
     /// a client that does. Whoever does not say it gets them.
     #[serde(default)]
     pub ignores_pushes: bool,
+    /// Of a browser whose `token` is a login code: the token that it had before, whose login the
+    /// daemon ends once the code is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -91,7 +98,7 @@ macro_rules! requests {
         /// Every [`Request`] as a type of its own, which knows its answer.
         pub mod ask {
             use super::{
-                Asks, CommandInfo, CopyPlan, GivenThread, Invitation, Message, ModelInfo, NewThread,
+                Asks, BrowserLogin, CommandInfo, CopyPlan, GivenThread, Invitation, Message, ModelInfo, NewThread,
                 NodeInfo, PluginsInfo, ProjectInfo, Records, Request,
                 RevocationImpact, Route, StartedThread, ThreadInfo,
             };
@@ -214,6 +221,10 @@ requests! {
     "_ukai/web/login" => LogInBrowser {} -> String;
     // Every browser of this machine has to log in again.
     "_ukai/web/logout" => LogOutBrowsers {} -> ();
+    "_ukai/web/logins" => ListBrowserLogins {} -> Vec<BrowserLogin>;
+    // That browser has to log in again, and the others stay. Without `login`, it is the browser
+    // that asks.
+    "_ukai/web/end_login" => EndBrowserLogin { login: Option<String> } -> ();
     "_ukai/plugins/list" => ListPlugins {} -> PluginsInfo;
     // Fails, and changes nothing, when what the files say cannot run.
     "_ukai/plugins/reload" => ReloadPlugins {} -> (), Slow;
@@ -268,6 +279,29 @@ pub struct NodeInfo {
     /// this one, what the user has to do for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// What a browser of this machine got for a login address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BrowserLogin {
+    pub id: String,
+    /// When it logged in, in milliseconds since 1970. Unknown of one from before that was kept.
+    pub since_ms: Option<u64>,
+    /// It is connected now.
+    pub online: bool,
+}
+
+/// The id of the login that {token} is, as [`BrowserLogin::id`] has it.
+#[must_use]
+pub fn login_of(token: &str) -> String {
+    login_named(&Sha256::digest(token.as_bytes()))
+}
+
+/// The id of a login, by the SHA-256 of its token.
+#[must_use]
+pub fn login_named(token_hash: &[u8]) -> String {
+    let named = token_hash.iter().take(LOGIN_BYTES);
+    named.map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a machine or a phone needs to become one of the user's devices.

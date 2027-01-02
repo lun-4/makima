@@ -1,0 +1,18 @@
+{
+  "about": "a browser that forgets its token ends its login on the daemon, and hangs up once that is done",
+  "behaviour": ["enrol-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"hello": {"result": {"protocol_version": 1, "makima_version": "test", "node": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "device_token": "a browser token"}}},
+    {"daemon": "gone"},
+    {"daemon": "back"},
+    {"wait": 250},
+    {"include": "parts/lists.json"},
+    {"user": "forget"},
+    {"on": "main", "expect": {"method": "_ukai/web/end_login", "params": {"login": null}}, "as": "end"},
+    {"on": "main", "closed": false},
+    {"on": "main", "answer": "end", "result": null},
+    {"on": "main", "closed": true},
+    {"see": {"notices": []}}
+  ]
+}
