@@ -129,6 +129,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "options",
     "perf",
     "plan_submit_tool",
+    "prompts",
     "providers",
     "question",
     "rc",

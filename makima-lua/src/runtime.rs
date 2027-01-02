@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use makima_agent::cancel::CancelToken;
-use makima_agent::prompt::{PromptId, Slot};
+use makima_agent::prompt::SlotKind;
 use makima_agent::tools::hook::{Authority, HookStage, Layers};
 use makima_agent::{AgentId, AgentRef};
 use mlua::RegistryKey;
@@ -103,8 +103,11 @@ impl HintContent {
 }
 
 pub(crate) struct PromptHintRegistration {
-    pub(crate) prompts: Option<Vec<PromptId>>,
-    pub(crate) slot: Slot,
+    /// The templates it is for; all that declare its slot when `None`.
+    pub(crate) prompts: Option<Vec<Arc<str>>>,
+    pub(crate) slot: Arc<str>,
+    /// `many` from `register_prompt_hint`, `single` from `set_prompt`.
+    pub(crate) kind: SlotKind,
     pub(crate) name: Arc<str>,
     pub(crate) content: HintContent,
 }

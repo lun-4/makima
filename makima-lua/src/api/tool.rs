@@ -816,6 +816,12 @@ pub(crate) fn create_api_table(
         registrations.sources.clone(),
         registrations.expanders.clone(),
     )?;
+    crate::api::prompt::add_prompt_fns(
+        &t,
+        lua,
+        registrations.templates.clone(),
+        Arc::clone(&plugin),
+    )?;
     add_session_option_fn(&t, lua, registrations.session_options.clone())?;
     run_command__register(&t, lua)?;
     Ok(t)

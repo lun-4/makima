@@ -65,6 +65,8 @@ const PROVIDER_GONE: &str = "provider gone";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
+const PROMPTS_PLUGIN: &str = "prompts";
+const PROMPTS_PLUGIN_SRC: &str = include_str!("../../plugins/prompts/init.lua");
 const SDK_PARENT_TOOL_USE: &str = "sdk_parent_tool_use";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     input: 11,
@@ -3475,6 +3477,8 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     )
     .unwrap();
     let startup = model_id(STARTUP_MODEL);
+    host.load_source(PROMPTS_PLUGIN, PROMPTS_PLUGIN_SRC)
+        .unwrap();
     host.load_source(SDK_NESTED_TOOL, &format!(r#"
         makima.api.register_tool({{
             name = "{SDK_NESTED_TOOL}", description = "Exercise nested SDK tasks",

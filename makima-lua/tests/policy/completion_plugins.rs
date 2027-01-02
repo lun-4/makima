@@ -3,10 +3,9 @@
 //! `ctx.models` must reach the `get_items` functions, and `@` tokens must
 //! expand through the real Lua expanders at submit time.
 
-use crate::support::BUNDLE;
+use crate::support::{AFTER_INSTRUCTIONS_SLOT, BUNDLE, SYSTEM_TEMPLATE, load_prompts};
 use std::sync::Arc;
 
-use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::tools::ToolRegistry;
 use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_for_tests};
 use makima_lua::{CompletionCtx, EventHandle, ItemSpec, PluginHost};
@@ -42,6 +41,7 @@ fn ctx(mode: &str) -> CompletionCtx {
 fn host_with_real_plugins() -> (PluginHost, EventHandle) {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new()))
         .unwrap_or_else(|e| panic!("host: {e}"));
+    load_prompts(&host);
     for (name, src) in [
         ("skill", SKILL_SRC),
         ("task", TASK_SRC),
@@ -204,6 +204,7 @@ fn admitted_slot_request_precedes_plugin_replacement() {
     const FIRST: &str = "first admitted slot";
     const SECOND: &str = "replacement slot";
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    load_prompts(&host);
     let source = |content| {
         format!(
             "makima.api.register_prompt_hint({{ slot = 'after_instructions', content = '{content}' }})"
@@ -215,14 +216,14 @@ fn admitted_slot_request_precedes_plugin_replacement() {
     host.load_source("pinned_slots", &source(SECOND)).unwrap();
     let slots = admitted.recv().unwrap();
     let contents: Vec<_> = slots
-        .get(PromptId::System, Slot::AfterInstructions)
+        .get(SYSTEM_TEMPLATE, AFTER_INSTRUCTIONS_SLOT)
         .iter()
         .map(|entry| entry.content.as_str())
         .collect();
     assert_eq!(contents, [FIRST]);
     let latest = handle.collect_prompt_slots();
     assert_eq!(
-        latest.get(PromptId::System, Slot::AfterInstructions)[0].content,
+        latest.get(SYSTEM_TEMPLATE, AFTER_INSTRUCTIONS_SLOT)[0].content,
         SECOND
     );
 }
@@ -232,7 +233,7 @@ fn plugins_teach_agent_their_intent_tokens() {
     let (_host, eh) = host_with_real_plugins();
     let slots = eh.collect_prompt_slots();
     let entries: Vec<&str> = slots
-        .get(PromptId::System, Slot::AfterInstructions)
+        .get(SYSTEM_TEMPLATE, AFTER_INSTRUCTIONS_SLOT)
         .iter()
         .map(|e| e.content.as_str())
         .collect();

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use makima_agent::agent::remove_orphaned_tool_results;
 use makima_agent::mcp::config::McpConfig;
-use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::session::writer::StoredSession;
 use makima_agent::tools::ToolRegistry;
 use makima_config::{PluginsConfig, ProjectConfig};
@@ -22,7 +21,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use crate::support::BUNDLE;
+use crate::support::{AFTER_INSTRUCTIONS_SLOT, BUNDLE, PROMPTS_PLUGIN, SYSTEM_TEMPLATE};
 
 const LAUNCH_EVENT: &str = "SessionFocusChanged";
 const LAST_USED_MODEL: &str = "openai/gpt-5";
@@ -166,6 +165,7 @@ impl Machine {
                 PLUGIN.to_owned(),
                 MEMORY_PLUGIN.to_owned(),
                 SKILL_PLUGIN.to_owned(),
+                PROMPTS_PLUGIN.to_owned(),
             ],
             opts: [(PLUGIN.to_owned(), options)].into(),
         })
@@ -362,7 +362,7 @@ fn every_call_answered(messages: &[Message]) -> bool {
 fn rules_in_prompt(host: &PluginHost) -> bool {
     host.event_handle()
         .collect_prompt_slots()
-        .get(PromptId::System, Slot::AfterInstructions)
+        .get(SYSTEM_TEMPLATE, AFTER_INSTRUCTIONS_SLOT)
         .iter()
         .any(|entry| entry.content.contains(RULE))
 }

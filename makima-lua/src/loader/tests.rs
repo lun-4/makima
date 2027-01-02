@@ -13,12 +13,13 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use futures_lite::future::poll_once;
 use makima_agent::paths::home_path;
 use makima_agent::permissions::PermissionManager;
-use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
+use makima_agent::prompt::{PromptSource, ResolvedSlots};
 use makima_agent::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorError, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
 use makima_agent::session::options::{ENABLED_VALUE, YOLO_OPTION_ID};
+use makima_agent::template::Vars;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::hook::{Authority, HookCall, HookStage, OUTPUT_TEXT, Verdict};
 use makima_agent::tools::test_support::stub_ctx_with_session;
@@ -42,6 +43,9 @@ use std::time::Instant;
 use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
+
+mod prompt_templates;
+
 const USER: &str = GLOBAL_INIT_OWNER;
 const PROJECT: &str = PROJECT_INIT_OWNER;
 const BUNDLED: &str = "bundled";
@@ -56,10 +60,20 @@ const OLD_REFERENCE: &str = "@old:x";
 const LUA_ANSWER: &str = "answered by the Lua thread";
 const CONTENT_REQUIRED_ERR: &str = "'content' is required";
 const CONTENT_EMPTY_ERR: &str = "'content' must not be empty";
-const UNKNOWN_PROMPT_ERR: &str = "prompt: unknown variant `nope`";
 const EMPTY_PROMPT_TABLE_ERR: &str = "no sequence entries";
-const AGGREGATE_SLOT_ERR: &str = "set_prompt is for singleton slots";
-const SLOT_UNAVAILABLE_ERR: &str = "is not available for prompt";
+const RESERVED_SLOT_ERR: &str = "takes no contributions";
+const EMPTY_SLOT_ERR: &str = "'slot' must not be empty";
+const MISMATCHED_CONTENT: &str = "contribution without a matching slot";
+const PROMPTS_PLUGIN: &str = "prompts";
+const SYSTEM: &str = "system";
+const RESEARCH: &str = "research";
+const GENERAL: &str = "general";
+const TEMPLATES: [&str; 3] = [SYSTEM, RESEARCH, GENERAL];
+const TOOL_USAGE: &str = "tool_usage";
+const CONVENTIONS: &str = "conventions";
+const EFFICIENT_TOOLS: &str = "efficient_tools";
+const IDENTITY: &str = "identity";
+const TONE: &str = "tone";
 const OPTION_CHECKPOINT_TIMEOUT: &str = "session option checkpoint did not complete";
 const OPTION_SET_SOURCE: &str = r#"
         local reference = assert(makima.agent.root(ctx))
@@ -1081,7 +1095,7 @@ fn begin_shutdown_rejects_later_loads_and_is_idempotent() {
 /// back to defaults right away.
 #[test]
 fn live_event_handle_does_not_hang_after_begin_shutdown() {
-    let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let mut host = prompt_host();
     host.load_source(
         "hinted",
         r#"makima.api.register_prompt_hint({ slot = "tool_usage", content = "live" })"#,
@@ -1092,27 +1106,35 @@ fn live_event_handle_does_not_hang_after_begin_shutdown() {
 
     let slots = handle.collect_prompt_slots();
     assert!(
-        contents(&slots, PromptId::System, Slot::ToolUsage).is_empty(),
+        contents(&slots, SYSTEM, TOOL_USAGE).is_empty(),
         "dead host must yield defaults, not real slots"
     );
 
     drop(host);
     let slots = handle.collect_prompt_slots();
-    assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
+    assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
-/// Load `src` as one plugin, collect resolved slots.
+/// A host with the bundled prompt templates, which hints need to land in.
+fn prompt_host() -> PluginHost {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap();
+    host.load_source(PROMPTS_PLUGIN, source).unwrap();
+    host
+}
+
+/// Load `src` as one plugin beside the bundled templates, collect resolved slots.
 /// Panics on failure; use `load_err` to inspect errors.
 fn slots_from(plugin: &str, src: &str) -> (PluginHost, ResolvedSlots) {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     host.load_source(plugin, src).unwrap();
     let slots = host.event_handle().collect_prompt_slots();
     (host, slots)
 }
 
-fn contents(slots: &ResolvedSlots, prompt: PromptId, slot: Slot) -> Vec<&str> {
+fn contents<'a>(slots: &'a ResolvedSlots, template: &str, slot: &str) -> Vec<&'a str> {
     slots
-        .get(prompt, slot)
+        .get(template, slot)
         .iter()
         .map(|e| e.content.as_str())
         .collect()
@@ -1532,22 +1554,19 @@ fn slots_prompts_and_status_hints_replace_transactionally() {
             error("reject candidate")
         "#;
 
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     host.load_source("transaction", OLD).unwrap();
     assert!(host.load_source("transaction", FAILED).is_err());
 
     let slots = host.event_handle().collect_prompt_slots();
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["old prompt"]
-    );
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["old prompt"]);
     let hints = host.hint_reader().load_full();
     assert_eq!(hints.entries.len(), 1);
     assert_eq!(hints.entries[0].1, vec![("o".into(), "old hint".into())]);
 
     host.load_source("transaction", "return true").unwrap();
     let slots = host.event_handle().collect_prompt_slots();
-    assert!(contents(&slots, PromptId::System, Slot::Identity).is_empty());
+    assert!(contents(&slots, SYSTEM, IDENTITY).is_empty());
     assert!(host.hint_reader().load_full().entries.is_empty());
 }
 
@@ -2009,6 +2028,8 @@ fn committed_timer_keeps_id_and_successful_omission_stops_it() {
 
 #[test_case("register_prompt_hint", r#"{ slot = "tool_usage", content = "late" }"#)]
 #[test_case("set_prompt", r#"{ slot = "identity", content = "late" }"#)]
+#[test_case("register_prompt_template", r#"{ name = "late", text = "late" }"#)]
+#[test_case("register_prompt_text", r#"{ name = "environment", text = "late" }"#)]
 #[test_case(
     "register_options",
     r#"{ enabled = { default = true, desc = "Enabled" } }"#
@@ -2082,7 +2103,7 @@ fn complete_plugin_replacement_is_transactional() {
         "#;
 
     smol::block_on(async {
-        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        let host = prompt_host();
         host.load_source("transaction", OLD).unwrap();
         assert!(host.load_source("transaction", FAILED).is_err());
 
@@ -2102,10 +2123,7 @@ fn complete_plugin_replacement_is_transactional() {
         let keymaps = host.keymap_reader().load();
         assert_eq!(keymaps.entries[0].desc, "old key");
         let slots = host.event_handle().collect_prompt_slots();
-        assert_eq!(
-            contents(&slots, PromptId::System, Slot::Identity),
-            ["old prompt"]
-        );
+        assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["old prompt"]);
         assert_eq!(
             host.hint_reader().load_full().entries[0].1,
             vec![("o".into(), "old hint".into())]
@@ -2163,8 +2181,8 @@ fn complete_plugin_replacement_is_transactional() {
         assert!(
             contents(
                 &host.event_handle().collect_prompt_slots(),
-                PromptId::System,
-                Slot::Identity
+                SYSTEM,
+                IDENTITY
             )
             .is_empty()
         );
@@ -2361,11 +2379,8 @@ fn callback_string_lands_in_targeted_prompt_only() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::General, Slot::ToolUsage),
-        ["from_cb"]
-    );
-    assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
+    assert_eq!(contents(&slots, GENERAL, TOOL_USAGE), ["from_cb"]);
+    assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
 #[test]
@@ -2379,7 +2394,7 @@ fn callback_returning_nil_contributes_nothing() {
             })
             "#,
     );
-    assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
+    assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
 #[test_case("nil"; "nil_result")]
@@ -2389,7 +2404,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
     const PLUGIN: &str = "observed";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     let source = |value: &str, extra: &str| {
         format!(
             r#"
@@ -2406,28 +2421,22 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
     };
     host.load_source(PLUGIN, &source(missing, "")).unwrap();
     let absent = host.event_handle().collect_prompt_slots();
-    assert_eq!(
-        contents(&absent, PromptId::System, Slot::ToolUsage),
-        [SECOND]
-    );
+    assert_eq!(contents(&absent, SYSTEM, TOOL_USAGE), [SECOND]);
     let observations = absent.sources();
     assert_eq!(observations.len(), 3);
     assert_eq!(observations[0].content, None);
     assert_eq!(observations[1].content, None);
     assert_eq!(observations[2].content.as_deref(), Some(SECOND));
-    assert_eq!(observations[0].prompt, PromptId::System);
-    assert_eq!(observations[1].prompt, PromptId::General);
-    let key = |entry: &PromptSource| (entry.plugin.clone(), entry.slot, entry.name.clone());
+    assert_eq!(*observations[0].template, *GENERAL);
+    assert_eq!(*observations[1].template, *SYSTEM);
+    let key = |entry: &PromptSource| (entry.plugin.clone(), entry.slot.clone(), entry.name.clone());
     assert_eq!(key(&observations[0]), key(&observations[1]));
     assert_ne!(key(&observations[0]), key(&observations[2]));
     let keys: Vec<_> = observations.iter().map(key).collect();
     host.load_source(PLUGIN, &source(&format!("{FIRST:?}"), ""))
         .unwrap();
     let present = host.event_handle().collect_prompt_slots();
-    assert_eq!(
-        contents(&present, PromptId::System, Slot::ToolUsage),
-        [FIRST, SECOND]
-    );
+    assert_eq!(contents(&present, SYSTEM, TOOL_USAGE), [FIRST, SECOND]);
     assert_eq!(present.sources().iter().map(key).collect::<Vec<_>>(), keys);
     host.load_source(
         PLUGIN,
@@ -2442,7 +2451,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
         missing_again
             .sources()
             .iter()
-            .filter(|entry| entry.slot == Slot::ToolUsage)
+            .filter(|entry| *entry.slot == *TOOL_USAGE)
             .map(key)
             .collect::<Vec<_>>(),
         keys
@@ -2459,7 +2468,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
 #[test]
 fn prompt_observations_preserve_registration_order_and_evaluate_callback_once() {
     const PLUGIN: &str = "ordered";
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     let source = |reverse: bool| {
         format!(
             r#"
@@ -2483,21 +2492,18 @@ fn prompt_observations_preserve_registration_order_and_evaluate_callback_once() 
     };
     host.load_source(PLUGIN, &source(false)).unwrap();
     let initial = host.event_handle().collect_prompt_slots();
-    for &prompt in PromptId::ALL {
-        assert_eq!(initial.get(prompt, Slot::ToolUsage)[0].content, "1");
+    for prompt in TEMPLATES {
+        assert_eq!(initial.get(prompt, TOOL_USAGE)[0].content, "1");
     }
-    assert_eq!(
-        contents(&initial, PromptId::System, Slot::Conventions),
-        ["first", "last"]
-    );
+    assert_eq!(contents(&initial, SYSTEM, CONVENTIONS), ["first", "last"]);
     let next = host.event_handle().collect_prompt_slots();
-    for &prompt in PromptId::ALL {
-        assert_eq!(next.get(prompt, Slot::ToolUsage)[0].content, "2");
+    for prompt in TEMPLATES {
+        assert_eq!(next.get(prompt, TOOL_USAGE)[0].content, "2");
     }
     let initial_keys: Vec<_> = initial
         .sources()
         .iter()
-        .filter(|entry| entry.slot == Slot::Conventions)
+        .filter(|entry| *entry.slot == *CONVENTIONS)
         .map(|entry| (entry.name.clone(), entry.content.clone()))
         .collect();
     host.load_source(PLUGIN, &source(true)).unwrap();
@@ -2505,17 +2511,14 @@ fn prompt_observations_preserve_registration_order_and_evaluate_callback_once() 
     let reordered_keys: Vec<_> = reordered
         .sources()
         .iter()
-        .filter(|entry| entry.slot == Slot::Conventions)
+        .filter(|entry| *entry.slot == *CONVENTIONS)
         .map(|entry| (entry.name.clone(), entry.content.clone()))
         .collect();
     assert_eq!(
         reordered_keys,
         initial_keys.into_iter().rev().collect::<Vec<_>>()
     );
-    assert_eq!(
-        contents(&reordered, PromptId::System, Slot::Conventions),
-        ["last", "first"]
-    );
+    assert_eq!(contents(&reordered, SYSTEM, CONVENTIONS), ["last", "first"]);
 }
 
 #[test]
@@ -2529,7 +2532,7 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
     const PLUGIN: &str = "first_prompt";
     const CONTENT: &str = "first successful prompt contribution";
     const CHANGED: &str = "later unaccepted prompt contribution";
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
         .unwrap();
@@ -2564,20 +2567,12 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
     };
     host.load_source(PLUGIN, &source("nil")).unwrap();
     let (missing, update) = prepare();
-    assert!(
-        missing
-            .slots
-            .get(PromptId::System, Slot::ToolUsage)
-            .is_empty()
-    );
+    assert!(missing.slots.get(SYSTEM, TOOL_USAGE).is_empty());
     commit(update);
     host.load_source(PLUGIN, &source(&format!("{CONTENT:?}")))
         .unwrap();
     let (present, update) = prepare();
-    assert_eq!(
-        contents(&present.slots, PromptId::System, Slot::ToolUsage),
-        [CONTENT]
-    );
+    assert_eq!(contents(&present.slots, SYSTEM, TOOL_USAGE), [CONTENT]);
     commit(update);
     let snapshot = manager.journal().snapshot();
     let mut stored =
@@ -2595,10 +2590,7 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
     let recorded = root_context(&restored.root().unwrap().state_access())
         .unwrap()
         .unwrap();
-    assert_eq!(
-        contents(&recorded.slots, PromptId::System, Slot::ToolUsage),
-        [CONTENT]
-    );
+    assert_eq!(contents(&recorded.slots, SYSTEM, TOOL_USAGE), [CONTENT]);
     host.load_source(PLUGIN, &source(&format!("{CHANGED:?}")))
         .unwrap();
     let (unchanged, _) = ContextBinding::capture(restored.root().unwrap().state_access())
@@ -2610,10 +2602,7 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
             ContextPolicy::Admission,
         )
         .unwrap();
-    assert_eq!(
-        contents(&unchanged.slots, PromptId::System, Slot::ToolUsage),
-        [CONTENT]
-    );
+    assert_eq!(contents(&unchanged.slots, SYSTEM, TOOL_USAGE), [CONTENT]);
 }
 
 /// A hint with no `prompt` is a default: it lands on every prompt that has the slot.
@@ -2628,8 +2617,8 @@ fn static_no_prompt_lands_on_all_prompts_with_slot() {
             })
             "#,
     );
-    for &pid in PromptId::ALL {
-        assert_eq!(contents(&slots, pid, Slot::EfficientTools), ["index"]);
+    for pid in TEMPLATES {
+        assert_eq!(contents(&slots, pid, EFFICIENT_TOOLS), ["index"]);
     }
 }
 
@@ -2646,13 +2635,10 @@ fn default_hint_skips_prompts_lacking_the_slot() {
             })
             "#,
     );
-    for pid in [PromptId::System, PromptId::General] {
-        assert_eq!(
-            contents(&slots, pid, Slot::Conventions),
-            ["follow conventions"]
-        );
+    for pid in [SYSTEM, GENERAL] {
+        assert_eq!(contents(&slots, pid, CONVENTIONS), ["follow conventions"]);
     }
-    assert!(contents(&slots, PromptId::Research, Slot::Conventions).is_empty());
+    assert!(contents(&slots, RESEARCH, CONVENTIONS).is_empty());
 }
 
 #[test]
@@ -2668,20 +2654,14 @@ fn prompt_list_targets_each_listed_prompt() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::ToolUsage),
-        [CONTENT]
-    );
-    assert_eq!(
-        contents(&slots, PromptId::Research, Slot::ToolUsage),
-        [CONTENT]
-    );
-    assert!(contents(&slots, PromptId::General, Slot::ToolUsage).is_empty());
+    assert_eq!(contents(&slots, SYSTEM, TOOL_USAGE), [CONTENT]);
+    assert_eq!(contents(&slots, RESEARCH, TOOL_USAGE), [CONTENT]);
+    assert!(contents(&slots, GENERAL, TOOL_USAGE).is_empty());
 }
 
 #[test]
 fn multiple_plugins_sorted_by_plugin_name() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     for plugin in ["zzz", "aaa"] {
         host.load_source(
             plugin,
@@ -2695,7 +2675,7 @@ fn multiple_plugins_sorted_by_plugin_name() {
     }
     let slots = host.event_handle().collect_prompt_slots();
     assert_eq!(
-        contents(&slots, PromptId::System, Slot::ToolUsage),
+        contents(&slots, SYSTEM, TOOL_USAGE),
         ["from_aaa", "from_zzz"],
         "entries must be ordered by plugin name"
     );
@@ -2704,7 +2684,7 @@ fn multiple_plugins_sorted_by_plugin_name() {
 /// One plugin can register several hints; unloading it clears all of them.
 #[test]
 fn unload_clears_all_hints_from_plugin() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     host.load_source(
             "multi",
             r#"
@@ -2716,24 +2696,15 @@ fn unload_clears_all_hints_from_plugin() {
     let handle = host.event_handle();
 
     let slots = handle.collect_prompt_slots();
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::ToolUsage),
-        ["usage"]
-    );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Conventions),
-        ["conv"]
-    );
+    assert_eq!(contents(&slots, SYSTEM, TOOL_USAGE), ["usage"]);
+    assert_eq!(contents(&slots, SYSTEM, CONVENTIONS), ["conv"]);
 
     host.unload("multi").unwrap();
     let slots = handle.collect_prompt_slots();
-    assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
-    assert!(contents(&slots, PromptId::System, Slot::Conventions).is_empty());
+    assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
+    assert!(contents(&slots, SYSTEM, CONVENTIONS).is_empty());
 }
 
-#[test_case(r#"{ slot = "nonexistent", content = "x" }"# ; "invalid_slot")]
-#[test_case(r#"{ slot = "tool_usage", content = "x", prompt = "nope" }"# ; "invalid_prompt")]
-#[test_case(r#"{ slot = "tool_usage", content = "x", prompt = { "system", "bogus" } }"# ; "invalid_prompt_in_list")]
 #[test_case(r#"{ slot = "tool_usage" }"# ; "missing_content")]
 #[test_case(r#"{ content = "x" }"# ; "missing_slot")]
 #[test_case(r#"{ slot = "tool_usage", content = 42 }"# ; "content_wrong_type")]
@@ -2750,7 +2721,7 @@ fn invalid_hint_spec_is_rejected(spec: &str) {
 #[test_case(r#"name = "rule", "#, []; "duplicate_explicit_names_are_rejected")]
 fn aggregate_hint_registrations<const N: usize>(name: &str, expected: [&str; N]) {
     const DUPLICATE: &str = "duplicate prompt hint name";
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     let source = format!(
         r#"
             makima.api.register_prompt_hint({{ {name} slot = "tool_usage", prompt = "system", content = "first" }})
@@ -2783,10 +2754,7 @@ fn setting_the_same_singleton_slot_replaces_the_previous_source() {
             makima.api.set_prompt({ slot = "identity", content = "replacement" })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["replacement"]
-    );
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["replacement"]);
     assert_eq!(slots.sources().len(), 1);
     assert_eq!(slots.sources()[0].name.as_ref(), "default");
 }
@@ -2802,12 +2770,9 @@ fn identity_slot_lands_on_system_only() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["Custom identity"]
-    );
-    assert!(contents(&slots, PromptId::Research, Slot::Identity).is_empty());
-    assert!(contents(&slots, PromptId::General, Slot::Identity).is_empty());
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["Custom identity"]);
+    assert!(contents(&slots, RESEARCH, IDENTITY).is_empty());
+    assert!(contents(&slots, GENERAL, IDENTITY).is_empty());
 }
 
 #[test]
@@ -2821,17 +2786,14 @@ fn tone_slot_lands_on_system_only() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Tone),
-        ["Custom tone"]
-    );
-    assert!(contents(&slots, PromptId::Research, Slot::Tone).is_empty());
-    assert!(contents(&slots, PromptId::General, Slot::Tone).is_empty());
+    assert_eq!(contents(&slots, SYSTEM, TONE), ["Custom tone"]);
+    assert!(contents(&slots, RESEARCH, TONE).is_empty());
+    assert!(contents(&slots, GENERAL, TONE).is_empty());
 }
 
 #[test]
 fn singleton_last_wins_across_plugins() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     host.load_source(
         "aaa",
         r#"makima.api.set_prompt({ slot = "identity", content = "AAA" })"#,
@@ -2843,7 +2805,7 @@ fn singleton_last_wins_across_plugins() {
     )
     .unwrap();
     let slots = host.event_handle().collect_prompt_slots();
-    let entries = slots.get(PromptId::System, Slot::Identity);
+    let entries = slots.get(SYSTEM, IDENTITY);
     assert_eq!(entries.len(), 2);
     assert_eq!(entries.last().unwrap().content, "ZZZ");
 }
@@ -2860,10 +2822,7 @@ fn set_prompt_explicit_system_prompt() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["Explicit identity"]
-    );
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["Explicit identity"]);
 }
 
 #[test]
@@ -2878,16 +2837,13 @@ fn prompt_field_targets_specific_prompt() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::General, Slot::ToolUsage),
-        ["General hint"]
-    );
-    assert!(contents(&slots, PromptId::System, Slot::ToolUsage).is_empty());
+    assert_eq!(contents(&slots, GENERAL, TOOL_USAGE), ["General hint"]);
+    assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
 #[test]
 fn set_prompt_and_register_prompt_hint_coexist() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let host = prompt_host();
     host.load_source(
         "hint",
         r#"makima.api.register_prompt_hint({ slot = "tool_usage", content = "HINT" })"#,
@@ -2899,24 +2855,45 @@ fn set_prompt_and_register_prompt_hint_coexist() {
     )
     .unwrap();
     let slots = host.event_handle().collect_prompt_slots();
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::ToolUsage),
-        ["HINT"]
-    );
-    assert_eq!(contents(&slots, PromptId::System, Slot::Identity), ["SET"]);
+    assert_eq!(contents(&slots, SYSTEM, TOOL_USAGE), ["HINT"]);
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["SET"]);
 }
 
 #[test_case(r#"makima.api.set_prompt({ slot = "identity" })"#, CONTENT_REQUIRED_ERR ; "content_required")]
 #[test_case(r#"makima.api.set_prompt({ slot = "identity", content = "" })"#, CONTENT_EMPTY_ERR ; "content_empty")]
-#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#, UNKNOWN_PROMPT_ERR ; "unknown_prompt")]
 #[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#, EMPTY_PROMPT_TABLE_ERR ; "empty_prompt_table")]
-#[test_case(r#"makima.api.set_prompt({ slot = "tool_usage", content = "nope" })"#, AGGREGATE_SLOT_ERR ; "aggregate_slot")]
-#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "research", content = "x" })"#, SLOT_UNAVAILABLE_ERR ; "set_prompt_incompatible_slot")]
-#[test_case(r#"makima.api.register_prompt_hint({ slot = "after_instructions", prompt = "research", content = "x" })"#, SLOT_UNAVAILABLE_ERR ; "register_prompt_hint_incompatible_slot")]
+#[test_case(r#"makima.api.set_prompt({ slot = "instructions", content = "x" })"#, RESERVED_SLOT_ERR ; "set_prompt_instructions_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "instructions", content = "x" })"#, RESERVED_SLOT_ERR ; "register_prompt_hint_instructions_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "", content = "x" })"#, EMPTY_SLOT_ERR ; "empty_slot")]
 fn invalid_prompt_registration_is_rejected(source: &str, expected: &str) {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let err = host.load_source("bad", source).unwrap_err().to_string();
     assert!(err.contains(expected), "{err}");
+}
+
+/// A template may register after its hints, so a hint whose slot no template
+/// has with its kind loads, and lands nowhere.
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "nonexistent", content = CONTENT })"# ; "unknown_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "tool_usage", prompt = "nope", content = CONTENT })"# ; "unknown_prompt")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "nope", content = CONTENT })"# ; "set_prompt_unknown_prompt")]
+#[test_case(r#"makima.api.set_prompt({ slot = "tool_usage", content = CONTENT })"# ; "set_prompt_on_many_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "identity", content = CONTENT })"# ; "hint_on_single_slot")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "research", content = CONTENT })"# ; "set_prompt_template_without_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "after_instructions", prompt = "research", content = CONTENT })"# ; "hint_template_without_slot")]
+fn prompt_registration_without_matching_slot_reaches_no_template(source: &str) {
+    const PLUGIN: &str = "unmatched";
+    let source = source.replace("CONTENT", &format!("{MISMATCHED_CONTENT:?}"));
+    let (_host, slots) = slots_from(PLUGIN, &source);
+    assert!(
+        slots
+            .sources()
+            .iter()
+            .all(|source| *source.plugin != *PLUGIN)
+    );
+    for template in TEMPLATES {
+        let prompt = slots.assemble(template, "", &Vars::new()).unwrap();
+        assert!(!prompt.contains(MISMATCHED_CONTENT), "{template}: {prompt}");
+    }
 }
 
 #[test]
@@ -2930,10 +2907,7 @@ fn set_prompt_with_callback() {
             })
             "#,
     );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["Dyn identity"]
-    );
+    assert_eq!(contents(&slots, SYSTEM, IDENTITY), ["Dyn identity"]);
 }
 
 /// Sends an event of its agent when the VM closes, which is after the host

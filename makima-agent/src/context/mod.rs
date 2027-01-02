@@ -2,7 +2,7 @@ use crate::{
     AgentEvent, AgentId, EventSender,
     agent::{InstructionSource, Instructions},
     journal::{JournalChange, SessionJournalSnapshot},
-    prompt::{PromptId, PromptSource, ResolvedSlots, Slot},
+    prompt::{PromptSource, PromptTemplate, ResolvedSlots, TemplateEntry},
     state::{StateAccess, StateError, StateScope, validate_access},
 };
 use makima_domain::{Post, PostLevel};
@@ -70,13 +70,24 @@ enum Source {
     #[serde(rename = "prompt")]
     Prompt {
         #[serde(rename = "prompts")]
-        prompts: Vec<PromptId>,
+        prompts: Vec<String>,
         #[serde(rename = "slot")]
-        slot: Slot,
+        slot: String,
         #[serde(rename = "plugin")]
         plugin: String,
         #[serde(rename = "name")]
         name: String,
+    },
+    /// The text of a prompt template, so a resumed session keeps its prompt
+    /// after the plugin that registered it is gone.
+    #[serde(rename = "template")]
+    Template {
+        #[serde(rename = "name")]
+        name: String,
+        #[serde(rename = "plugin")]
+        plugin: String,
+        #[serde(rename = "default")]
+        default: bool,
     },
 }
 
@@ -120,10 +131,23 @@ impl Source {
                 let name = escape_key_component(name);
                 Ok(format!("prompt:{plugin}:{slot}:{name}"))
             }
+            Self::Template { name, plugin, .. } => {
+                let plugin = escape_key_component(plugin);
+                let name = escape_key_component(name);
+                Ok(format!("template:{plugin}:{name}"))
+            }
         }
     }
 
-    fn is_prompt(&self) -> bool {
+    /// Collected from the plugins, so only compared when that collection
+    /// is complete.
+    fn is_from_plugins(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Template { .. })
+    }
+
+    /// Its recorded payload is JSON that may be null (a contribution whose
+    /// callback returned nothing).
+    fn optional_payload(&self) -> bool {
         matches!(self, Self::Prompt { .. })
     }
 }
@@ -161,6 +185,10 @@ impl ContextBinding {
         let (effective, changes, notice) =
             self.recorded
                 .reconcile(observed, slots_complete, policy, self.access.target)?;
+        let effective = RootContext {
+            slots: Arc::new(ResolvedSlots::clone(&effective.slots).with_texts_of(slots)),
+            ..effective
+        };
         Ok((
             Arc::new(effective),
             ContextUpdate {
@@ -290,7 +318,7 @@ impl RecordedContext {
                     "recorded context source differs from manifest hash".into(),
                 ));
             }
-            let payload = if source.is_prompt() {
+            let payload = if source.optional_payload() {
                 serde_json::from_str::<Option<String>>(content).map_err(invalid_value)?
             } else {
                 Some((*content).clone())
@@ -337,15 +365,35 @@ impl RecordedContext {
                 } => {
                     let plugin: Arc<str> = Arc::from(plugin.as_str());
                     let name: Arc<str> = Arc::from(name.as_str());
-                    for &prompt in prompts {
+                    let slot: Arc<str> = Arc::from(slot.as_str());
+                    for prompt in prompts {
                         slots.observe(PromptSource {
-                            prompt,
-                            slot: *slot,
+                            template: Arc::from(prompt.as_str()),
+                            slot: slot.clone(),
                             plugin: plugin.clone(),
                             name: name.clone(),
                             content: content.clone(),
                         });
                     }
+                }
+                Source::Template {
+                    name,
+                    plugin,
+                    default,
+                } => {
+                    let text = content.as_deref().ok_or_else(|| {
+                        StateError::InvalidValue("missing template content".into())
+                    })?;
+                    let template: PromptTemplate =
+                        serde_json::from_str(text).map_err(invalid_value)?;
+                    slots.add_template(
+                        Arc::from(name.as_str()),
+                        TemplateEntry {
+                            plugin: Arc::from(plugin.as_str()),
+                            template: Arc::new(template),
+                        },
+                        *default,
+                    );
                 }
             }
         }
@@ -397,7 +445,7 @@ impl RecordedContext {
                         self.manifest
                             .sources
                             .iter()
-                            .filter(|source| source.is_prompt())
+                            .filter(|source| source.is_from_plugins())
                             .cloned(),
                     );
                 }
@@ -421,7 +469,8 @@ impl RecordedContext {
                     }
                 }
                 for (key, source) in &old {
-                    if (slots_complete || !source.is_prompt()) && !observed_keys.contains(key) {
+                    if (slots_complete || !source.is_from_plugins()) && !observed_keys.contains(key)
+                    {
                         notice |= next.observe(Observation::Source {
                             key,
                             observed: None,
@@ -522,32 +571,44 @@ fn collect_sources(
         })
         .collect();
     if slots_complete {
+        for (name, entry) in slots.templates() {
+            sources.push((
+                Source::Template {
+                    name: name.to_string(),
+                    plugin: entry.plugin.to_string(),
+                    default: slots.default_template() == Some(&**name),
+                },
+                Some(encode(&*entry.template)?),
+            ));
+        }
         let mut by_key = HashMap::new();
         for source in slots.sources() {
-            let address = (&source.plugin, source.slot, &source.name);
+            let address = (&source.plugin, &source.slot, &source.name);
             let index = *by_key.entry(address).or_insert(sources.len());
             if index == sources.len() {
                 sources.push((
                     Source::Prompt {
-                        prompts: vec![source.prompt],
-                        slot: source.slot,
+                        prompts: vec![source.template.to_string()],
+                        slot: source.slot.to_string(),
                         plugin: source.plugin.to_string(),
                         name: source.name.to_string(),
                     },
                     source.content.clone(),
                 ));
             } else if let (Source::Prompt { prompts, .. }, content) = &mut sources[index] {
-                if *content != source.content || prompts.contains(&source.prompt) {
+                if *content != source.content
+                    || prompts.iter().any(|prompt| **prompt == *source.template)
+                {
                     return Err(StateError::InvalidValue(
                         "duplicate observed context source".into(),
                     ));
                 }
-                prompts.push(source.prompt);
+                prompts.push(source.template.to_string());
             }
         }
         for (source, _) in &mut sources {
             if let Source::Prompt { prompts, .. } = source {
-                prompts.sort_by_cached_key(|prompt| prompt.to_string());
+                prompts.sort();
             }
         }
     }
@@ -570,6 +631,7 @@ fn source_order<'a>(
                         order.entry(group).or_default().push(key.clone());
                     }
                 }
+                Source::Template { .. } => {}
             }
         }
     }
@@ -577,7 +639,7 @@ fn source_order<'a>(
 }
 
 fn source_payload(source: &Source, content: &Option<String>) -> Result<String, StateError> {
-    if source.is_prompt() {
+    if source.optional_payload() {
         encode(content)
     } else {
         content

@@ -10,7 +10,8 @@ use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::agent::test_support::{Captured, MockProvider};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
-use crate::prompt::{PromptId, Slot, SlotEntry};
+use crate::prompt::test_support::{with_test_prompts, with_test_template};
+use crate::prompt::{FailedLoad, NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD, SlotEntry, TextId};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::session::{SessionEvent, SessionSubscription};
@@ -189,7 +190,7 @@ fn appended_text_is_a_section_of_its_own(replaced: Option<&str>) {
 
 #[test]
 fn fork_seed_uses_recorded_context_until_explicit_reload() {
-    use crate::prompt::{PromptId, Slot, SlotEntry};
+    use crate::prompt::SlotEntry;
 
     const INSTRUCTIONS_FILE: &str = "AGENTS.md";
     const ORIGINAL_INSTRUCTIONS: &str = "Keep the original fork instructions.";
@@ -215,10 +216,10 @@ fn fork_seed_uses_recorded_context_until_explicit_reload() {
             let slot_content = Arc::clone(&slot_content);
             move || {
                 let (sender, receiver) = flume::bounded(1);
-                let mut slots = ResolvedSlots::default();
+                let mut slots = with_test_template();
                 slots.insert(
-                    PromptId::System,
-                    Slot::Conventions,
+                    "system",
+                    "conventions",
                     SlotEntry {
                         plugin: Arc::from(SLOT_PLUGIN),
                         name: "default".into(),
@@ -447,6 +448,14 @@ fn scripted_registry() -> Arc<ToolRegistry> {
     registry
 }
 
+fn test_prompt_slots() -> PromptSlotSource {
+    PromptSlotSource::new(|| {
+        let (sender, receiver) = flume::bounded(1);
+        sender.send(with_test_prompts()).unwrap();
+        receiver
+    })
+}
+
 pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
     InteractiveParams {
         model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
@@ -454,7 +463,7 @@ pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) ->
         config: AgentConfig::default(),
         permissions_config: PermissionsConfig::default(),
         timeouts: Timeouts::default(),
-        prompt_slots: PromptSlotSource::default(),
+        prompt_slots: test_prompt_slots(),
         profile: FrontendProfile::default(),
         mcp_handle: None,
         initial_wd: PathBuf::from(TEST_CWD.as_str()),
@@ -925,10 +934,11 @@ fn admitted_prompt_inputs_survive_cwd_change() {
         };
         let mut profile = FrontendProfile::tui(lines, CancelToken::none());
         profile.excluded_tools.push(QUESTION_TOOL_NAME);
-        let mut slots = ResolvedSlots::default();
+        let mut slots = with_test_template();
+        slots.set_text(TextId::Environment, Arc::from("{cwd}"));
         slots.insert(
-            PromptId::System,
-            Slot::Identity,
+            "system",
+            "identity",
             SlotEntry {
                 plugin: "test".into(),
                 name: "default".into(),
@@ -992,6 +1002,69 @@ fn admitted_prompt_inputs_survive_cwd_change() {
             assert!(system.contains(expected));
         }
         assert!(!system.contains(CHANGED_CWD));
+    });
+}
+
+#[test_case(false; "template_plugin_failed")]
+#[test_case(true; "default_template_registered")]
+fn a_failed_template_plugin_refuses_a_turn_with_an_empty_prompt(registered: bool) {
+    const FAILED_PLUGIN: &str = "my_prompts";
+    const FAILED_ERROR: &str = "syntax error near 'end'";
+    smol::block_on(async {
+        let profile = FrontendProfile::tui(ToolOutputLines::default(), CancelToken::none());
+        let mut slots = if registered {
+            with_test_template()
+        } else {
+            ResolvedSlots::default()
+        };
+        slots.set_failed_loads(vec![FailedLoad {
+            plugin: Arc::from(FAILED_PLUGIN),
+            error: FAILED_ERROR.into(),
+        }]);
+        let options = HeadlessBackendOptions {
+            prompt_slots: PromptSlotSource::new(move || {
+                let (tx, rx) = flume::bounded(1);
+                tx.send(slots.clone()).unwrap();
+                rx
+            }),
+            ..Default::default()
+        };
+        let (mut backend, config, _events, requests) = tui_backend(profile, options);
+        let input = first_input();
+        let snapshot = backend.setup.snapshot(&input, Some(&config));
+        let mut context = turn_context(&backend, Some(config));
+        context.admission = Some(
+            backend.prepared_readiness().unwrap()(snapshot)
+                .await
+                .unwrap(),
+        );
+        let mut history = History::new(Vec::new());
+        let result = bounded(backend.run_turn(
+            ActorHistory::new(&mut history),
+            context,
+            input,
+            WorkKind::Turn,
+        ))
+        .await;
+        if registered {
+            assert!(matches!(
+                result,
+                BackendResult::EnteredRun(TurnOutcome::Completed { .. })
+            ));
+            assert!(!requests.try_recv().unwrap().system.is_empty());
+            return;
+        }
+        let BackendResult::EnteredRun(TurnOutcome::Failed { failure, .. }) = result else {
+            panic!("unexpected result: {result:?}");
+        };
+        assert!(
+            failure
+                .user_message
+                .starts_with(NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD)
+        );
+        assert!(failure.user_message.contains(FAILED_PLUGIN));
+        assert!(failure.user_message.contains(FAILED_ERROR));
+        assert!(requests.is_empty());
     });
 }
 

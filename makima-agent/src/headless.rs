@@ -628,6 +628,19 @@ struct SystemPrompt {
 }
 
 impl SystemPrompt {
+    /// Why the turn must not start: without an override, the default
+    /// template it would be built from is gone because a plugin failed to
+    /// load.
+    fn refusal(&self, prompt_inputs: &TurnPromptInputs, live: &ResolvedSlots) -> Option<String> {
+        if self.override_text.is_some() {
+            return None;
+        }
+        match prompt_inputs.root_context() {
+            Some(context) => context.slots.missing_default_template(),
+            None => live.missing_default_template(),
+        }
+    }
+
     fn compose(
         &self,
         cwd: &Path,
@@ -1150,6 +1163,9 @@ impl ActorBackend for HeadlessBackend {
             };
             if let Some(error) = setup_error.as_ref().filter(|_| !cancelled) {
                 warn!(%turn_id, %error, "{SETUP_FAILED}");
+            }
+            if let Some(reason) = self.prompt.refusal(prompt_inputs, &slots) {
+                return self.setup_failed(&context, turn_id, reason);
             }
             context.output.set_terminal_sender(event_tx.clone());
             let mut agent = self

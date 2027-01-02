@@ -57,10 +57,22 @@ use makima_storage::store::{CwdKey, NewSession};
 use serde_json::Value;
 
 pub static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
+pub const PROMPTS_PLUGIN: &str = "prompts";
+pub const SYSTEM_TEMPLATE: &str = "system";
+pub const GENERAL_TEMPLATE: &str = "general";
+pub const TOOL_USAGE_SLOT: &str = "tool_usage";
+pub const AFTER_INSTRUCTIONS_SLOT: &str = "after_instructions";
+const PLUGIN_INIT: &str = "init.lua";
 
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
 const CRASH_PREFIX: &str = "crash prefix";
 const PARKED_SESSIONS_DIR: &str = "sessions.parked";
+
+/// Loads the bundled templates, without which hints reach no prompt.
+pub fn load_prompts(host: &PluginHost) {
+    let source = BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap();
+    host.load_source(PROMPTS_PLUGIN, source).unwrap();
+}
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
@@ -431,6 +443,7 @@ impl RestartHost {
             Some(state_dir.into()),
             None,
         );
+        load_prompts(&host);
         let files = fs.files();
         for name in &plugins {
             let path = state_dir.join("plugins").join(format!("{name}.lua"));
@@ -439,6 +452,7 @@ impl RestartHost {
                 .unwrap();
         }
         let (mut context, events, cancel) = ctx_with_canned_provider();
+        context.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
         context.session_id = Some(session_id.into());
         context.cwd = session.cwd.clone().into();
         context.model = Arc::new(Model::from_id(session.model.clone()));
@@ -566,6 +580,7 @@ impl RestartHost {
                 Ok((model, Arc::clone(&prepared_provider)))
             })),
         );
+        load_prompts(&host);
         let files = fs.files();
         for name in &plugins {
             let path = state_dir.join("plugins").join(format!("{name}.lua"));
@@ -574,6 +589,7 @@ impl RestartHost {
                 .unwrap();
         }
         let (mut context, events, cancel) = ctx_with_canned_provider();
+        context.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
         context.provider = Arc::clone(&provider);
         context.providers = Arc::clone(&providers);
         context.mcp = mcp;

@@ -827,8 +827,13 @@ impl<'h> Agent<'h> {
         }
         let tools = self.model_request_tools()?;
         let mut system = self.system.clone();
-        if !self.exact_system {
-            crate::prompt::append_model_identity(&mut system, &self.model);
+        if !self.exact_system
+            && let Some(identity) = self.prompt_slots.model_identity(&self.model)
+        {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&identity);
         }
         let mut inputs = RequestInputs::new(
             system,

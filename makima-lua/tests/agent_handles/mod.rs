@@ -758,6 +758,7 @@ impl Fixture {
                 move |model| Ok((model, Arc::clone(&prepared_provider.lock().unwrap())))
             })),
         );
+        support::load_prompts(&host);
         if bundled_compaction {
             host.load_source(
                 "compaction",
@@ -849,6 +850,7 @@ impl Fixture {
         )
         .unwrap();
         let (mut context, _events, _cancel) = support::ctx_with_provider(provider);
+        context.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
         if let Some(spec) = lua_provider {
             let providers = host
                 .provider_registry(Timeouts::default(), ModelTiers::default())

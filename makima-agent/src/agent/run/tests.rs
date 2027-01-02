@@ -32,7 +32,7 @@ use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
 use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
-use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, stored_records};
@@ -1173,15 +1173,22 @@ fn completion_check_preserves_result_at_turn_limit(fail: bool) {
     });
 }
 
-#[test_case(""; "empty_system")]
-#[test_case("Custom system prompt"; "custom_system")]
-fn actor_turn_runs_under_committed_policy(system: &str) {
+#[test_case("", true; "empty_system")]
+#[test_case("Custom system prompt", true; "custom_system")]
+#[test_case("Custom system prompt", false; "without_identity_text")]
+fn actor_turn_runs_under_committed_policy(system: &str, identity_text: bool) {
     const MODEL_SPEC: &str = "openai/gpt-4o";
+    const IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
     const MODEL_IDENTITY: &str = "# Model identity\n- Model: gpt-4o\n- Provider: openai";
     let mut history = History::new(Vec::new());
     let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
     let requests = provider.requests.clone();
-    let params = test_params(provider);
+    let mut params = test_params(provider);
+    if identity_text {
+        let mut slots = ResolvedSlots::default();
+        slots.set_text(TextId::ModelIdentity, Arc::from(IDENTITY_TEXT));
+        params.prompt_slots = Arc::new(slots);
+    }
     let plan = AgentMode::Plan(PathBuf::from(TEST_PLAN_PATH));
     let policy = EffectiveAgentConfig::new(
         RunSettings {
@@ -1235,10 +1242,10 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
         TurnId::generate(),
         default_input(),
     ));
-    let expected_system = if system.is_empty() {
-        MODEL_IDENTITY.to_owned()
-    } else {
-        format!("{system}\n\n{MODEL_IDENTITY}")
+    let expected_system = match (system.is_empty(), identity_text) {
+        (_, false) => system.to_owned(),
+        (true, true) => MODEL_IDENTITY.to_owned(),
+        (false, true) => format!("{system}\n\n{MODEL_IDENTITY}"),
     };
     let systems: Vec<_> = requests.drain().map(|request| request.system).collect();
     assert_eq!(systems, [expected_system]);
@@ -1253,8 +1260,8 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
 fn root_context_fixture(content: &str) -> Arc<RootContext> {
     let mut slots = ResolvedSlots::default();
     slots.insert(
-        PromptId::System,
-        Slot::Identity,
+        "system",
+        "identity",
         SlotEntry {
             plugin: ROOT_CONTEXT_PLUGIN.into(),
             name: "default".into(),
@@ -1384,7 +1391,7 @@ fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
         };
         assert_eq!(effective.instructions.sources[0].content, content);
         assert_eq!(
-            effective.slots.get(PromptId::System, Slot::Identity)[0].content,
+            effective.slots.get("system", "identity")[0].content,
             content
         );
     });

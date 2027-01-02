@@ -344,7 +344,7 @@ mod tests {
     use crate::context::{CONTEXT_CHANGED_NOTICE, ContextPolicy, ContextUpdate, RootContext};
     use crate::journal::{JournalCommit, SessionJournal};
     use crate::mcp::test_support::{gated, stub_prompt_session};
-    use crate::prompt::{PromptId, PromptSource, ResolvedSlots, Slot, SlotEntry};
+    use crate::prompt::{PromptSource, ResolvedSlots, SlotEntry};
     use crate::state::StateAccess;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
     use crate::{
@@ -493,7 +493,7 @@ mod tests {
         } else {
             let inputs = snapshot.prompt_inputs.unwrap();
             let slots = smol::block_on(inputs.resolve(&mut input, setup.mcp.as_ref())).unwrap();
-            assert!(slots.get(PromptId::System, Slot::Identity).is_empty());
+            assert!(slots.get("system", "identity").is_empty());
         }
     }
 
@@ -534,8 +534,8 @@ mod tests {
         let mut slots = ResolvedSlots::default();
         if let Some(content) = content {
             slots.insert(
-                PromptId::System,
-                Slot::Identity,
+                "system",
+                "identity",
                 SlotEntry {
                     plugin: CONTEXT_PLUGIN.into(),
                     name: "default".into(),
@@ -544,8 +544,8 @@ mod tests {
             );
         } else {
             slots.observe(PromptSource {
-                prompt: PromptId::System,
-                slot: Slot::Identity,
+                template: Arc::from("system"),
+                slot: Arc::from("identity"),
                 plugin: CONTEXT_PLUGIN.into(),
                 name: "default".into(),
                 content: None,
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(source.path, Path::new(INSTRUCTION_PATH));
         assert_eq!(source.label, INSTRUCTION_LABEL);
         assert_eq!(source.content, RECORDED_INSTRUCTIONS);
-        let slots = context.slots.get(PromptId::System, Slot::Identity);
+        let slots = context.slots.get("system", "identity");
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].plugin.as_ref(), CONTEXT_PLUGIN);
         assert_eq!(slots[0].name.as_ref(), "default");

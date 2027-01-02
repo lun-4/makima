@@ -5,7 +5,7 @@ use makima_agent::calls::ModelCall;
 use makima_agent::context::RootContext;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
-use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry, assemble};
+use makima_agent::prompt::SlotEntry;
 use makima_agent::session::AnswerRouter;
 use makima_agent::template::{Vars, env_vars_for};
 use makima_agent::tools::hook::{

@@ -1,3 +1,8 @@
+//! Prompt templates and the texts the host sends to the model. Plugins own
+//! every word of them; the host keeps only their names and the assembly:
+//! it fills each `{{slot}}` marker of a template with its contributions and
+//! `{{instructions}}` with the project instructions.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -6,136 +11,106 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::template::{IDENTITY_NAME_VAR, Vars};
-use crate::tools::EFFICIENT_TOOLS;
 
-pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
-    fn valid_names() -> String {
-        Self::iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
+pub const INSTRUCTIONS_SLOT: &str = "instructions";
+pub const MODEL_VAR: &str = "{model}";
+pub const PROVIDER_VAR: &str = "{provider}";
+pub const NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD: &str =
+    "no default prompt template is registered, so the system prompt would be empty";
+const DEFAULT_SEPARATOR: &str = "\n";
+const MARKER_OPEN: &str = "{{";
+const MARKER_CLOSE: &str = "}}";
 
-pub const SYSTEM_PROMPT: &str = include_str!("prompts/system.md");
-pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
-pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
-pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
-
-pub const DEFAULT_IDENTITY: &str = r#"You are {identity_name}, an interactive CLI coding agent. Use the tools available to assist the user with software engineering tasks. Complete tasks successfully while minimizing token usage and tool calls to avoid context bloat.
-
-You must NEVER generate or guess URLs unless they are for helping the user with programming."#;
-
-pub const DEFAULT_TONE: &str = r#"- Be concise. Your output is displayed on a CLI rendered in monospace. Use GitHub-flavored markdown.
-- Only use emojis if explicitly requested.
-- Do not add comments to code unless asked.
-- Output text to communicate with the user; all text you output outside of tool use is displayed to the user. Only use tools to complete tasks. NEVER use bash echo or other command-line tools to communicate thoughts, explanations, diagrams, or instructions to the user. Output all communication directly in your response text instead.
-- NEVER create files unless absolutely necessary. ALWAYS prefer editing existing files."#;
-
-const INSTRUCTIONS_MARKER: &str = "{{instructions}}";
-
-/// Singleton: alphabetically last plugin wins, discarding all prior content
-/// and built-in defaults.  Used for slots with opinionated defaults where
-/// multiple contributors would conflict (identity, tone).
-///
-/// Aggregate: all entries are joined.  Used for genuinely additive slots
-/// where multiple plugins contributing is the point (tool usage hints,
-/// efficient tools, after-instructions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, Display)]
+/// `single`: the last contribution wins, else the default.
+/// `many`: the default (when there is one) and then every contribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, Display, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum SlotKind {
-    Singleton,
-    Aggregate,
+    Single,
+    Many,
 }
 
+/// The texts the host sends to the model at moments it decides itself. A
+/// plugin registers each by name; the host sends nothing for one that is
+/// missing.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, Display, EnumIter, Serialize, Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, EnumString, Display, EnumIter,
 )]
-pub enum Slot {
-    #[serde(rename = "identity")]
-    #[strum(serialize = "identity")]
-    Identity,
-    #[serde(rename = "tone")]
-    #[strum(serialize = "tone")]
-    Tone,
-    #[serde(rename = "tool_usage")]
-    #[strum(serialize = "tool_usage")]
-    ToolUsage,
-    #[serde(rename = "efficient_tools")]
-    #[strum(serialize = "efficient_tools")]
-    EfficientTools,
-    #[serde(rename = "conventions")]
-    #[strum(serialize = "conventions")]
-    Conventions,
-    #[serde(rename = "after_instructions")]
-    #[strum(serialize = "after_instructions")]
-    AfterInstructions,
+#[strum(serialize_all = "snake_case")]
+pub enum TextId {
+    /// Before the project instructions of the default template: `{cwd}`,
+    /// `{platform}`, `{date}`.
+    Environment,
+    /// After the system prompt of each request: `{model}`, `{provider}`.
+    ModelIdentity,
 }
 
-impl Slot {
-    fn marker(self) -> &'static str {
-        match self {
-            Slot::Identity => "{{identity}}",
-            Slot::Tone => "{{tone}}",
-            Slot::ToolUsage => "{{tool_usage}}",
-            Slot::EfficientTools => "{{efficient_tools}}",
-            Slot::Conventions => "{{conventions}}",
-            Slot::AfterInstructions => "{{after_instructions}}",
-        }
-    }
-
-    pub fn kind(self) -> SlotKind {
-        match self {
-            Slot::Identity | Slot::Tone => SlotKind::Singleton,
-            Slot::ToolUsage
-            | Slot::EfficientTools
-            | Slot::Conventions
-            | Slot::AfterInstructions => SlotKind::Aggregate,
-        }
-    }
-
-    /// Built-in default content for singleton slots.  When no plugin
-    /// registers content for a singleton slot, the default is used.
-    /// Aggregate slots have no default (the template carries the static
-    /// text around the marker).
-    pub fn default_content(self) -> Option<&'static str> {
-        match self {
-            Slot::Identity => Some(DEFAULT_IDENTITY),
-            Slot::Tone => Some(DEFAULT_TONE),
-            _ => None,
-        }
-    }
-
-    pub fn names_for_kind(kind: SlotKind) -> String {
+impl TextId {
+    pub fn valid_names() -> String {
         Self::iter()
-            .filter(|s| s.kind() == kind)
-            .map(|s| s.to_string())
+            .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, Display, EnumIter, Serialize, Deserialize,
-)]
-pub enum PromptId {
-    #[serde(rename = "system")]
-    #[strum(serialize = "system")]
-    System,
-    #[serde(rename = "research")]
-    #[strum(serialize = "research")]
-    Research,
-    #[serde(rename = "general")]
-    #[strum(serialize = "general")]
-    General,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateSlot {
+    pub name: String,
+    pub kind: SlotKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
 }
 
-impl PromptId {
-    pub const ALL: &[PromptId] = &[PromptId::System, PromptId::Research, PromptId::General];
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub text: String,
+    pub slots: Vec<TemplateSlot>,
 }
 
-impl ValidNames for Slot {}
-impl ValidNames for PromptId {}
+impl PromptTemplate {
+    pub fn slot(&self, name: &str) -> Option<&TemplateSlot> {
+        self.slots.iter().find(|slot| slot.name == name)
+    }
+
+    /// Every slot has a name of its own, other than `instructions`, and a
+    /// marker in the text.
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.name.is_empty() {
+                return Err("a slot needs a name".into());
+            }
+            if slot.name == INSTRUCTIONS_SLOT {
+                return Err(format!(
+                    "'{INSTRUCTIONS_SLOT}' is where the project instructions go, not a slot"
+                ));
+            }
+            if self.slots[..index]
+                .iter()
+                .any(|other| other.name == slot.name)
+            {
+                return Err(format!("slot '{}' is declared twice", slot.name));
+            }
+            if !self.text.contains(&marker(&slot.name)) {
+                return Err(format!(
+                    "slot '{}' has no {} marker in the text",
+                    slot.name,
+                    marker(&slot.name)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct TemplateEntry {
+    pub plugin: Arc<str>,
+    pub template: Arc<PromptTemplate>,
+}
 
 #[derive(Clone)]
 pub struct SlotEntry {
@@ -146,31 +121,44 @@ pub struct SlotEntry {
 
 #[derive(Clone)]
 pub struct PromptSource {
-    pub prompt: PromptId,
-    pub slot: Slot,
+    pub template: Arc<str>,
+    pub slot: Arc<str>,
     pub plugin: Arc<str>,
     pub name: Arc<str>,
     pub content: Option<String>,
 }
 
+/// A plugin whose last load failed, with the error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedLoad {
+    pub plugin: Arc<str>,
+    pub error: String,
+}
+
+/// Everything a turn assembles prompts from: the templates, which one is the
+/// default, the contributions to their slots and the host's texts.
 #[derive(Clone, Default)]
 pub struct ResolvedSlots {
-    entries: HashMap<(PromptId, Slot), Vec<SlotEntry>>,
+    entries: HashMap<(Arc<str>, Arc<str>), Vec<SlotEntry>>,
     observations: Vec<PromptSource>,
+    templates: Vec<(Arc<str>, TemplateEntry)>,
+    default_template: Option<Arc<str>>,
+    texts: HashMap<TextId, Arc<str>>,
+    failed_loads: Vec<FailedLoad>,
 }
 
 impl ResolvedSlots {
-    pub fn get(&self, prompt: PromptId, slot: Slot) -> &[SlotEntry] {
+    pub fn get(&self, template: &str, slot: &str) -> &[SlotEntry] {
         self.entries
-            .get(&(prompt, slot))
+            .get(&(Arc::from(template), Arc::from(slot)))
             .map(|v| v.as_slice())
             .unwrap_or_default()
     }
 
-    pub fn insert(&mut self, prompt: PromptId, slot: Slot, entry: SlotEntry) {
+    pub fn insert(&mut self, template: &str, slot: &str, entry: SlotEntry) {
         self.observe(PromptSource {
-            prompt,
-            slot,
+            template: Arc::from(template),
+            slot: Arc::from(slot),
             plugin: entry.plugin,
             name: entry.name,
             content: Some(entry.content),
@@ -178,13 +166,15 @@ impl ResolvedSlots {
     }
 
     pub fn observe(&mut self, source: PromptSource) {
-        let address = (source.prompt, source.slot);
         if let Some(content) = &source.content {
-            self.entries.entry(address).or_default().push(SlotEntry {
-                plugin: source.plugin.clone(),
-                name: source.name.clone(),
-                content: content.clone(),
-            });
+            self.entries
+                .entry((source.template.clone(), source.slot.clone()))
+                .or_default()
+                .push(SlotEntry {
+                    plugin: source.plugin.clone(),
+                    name: source.name.clone(),
+                    content: content.clone(),
+                });
         }
         self.observations.push(source);
     }
@@ -192,84 +182,141 @@ impl ResolvedSlots {
     pub fn sources(&self) -> &[PromptSource] {
         &self.observations
     }
-}
 
-impl PromptId {
-    fn template(self) -> &'static str {
-        match self {
-            PromptId::System => SYSTEM_PROMPT,
-            PromptId::Research => RESEARCH_PROMPT,
-            PromptId::General => GENERAL_PROMPT,
+    /// The first template of a name stays; a later one is ignored.
+    pub fn add_template(&mut self, name: Arc<str>, entry: TemplateEntry, default: bool) {
+        if self.template(&name).is_some() {
+            return;
         }
-    }
-
-    /// A slot exists for this prompt iff its marker is present in the template.
-    /// Markers that are absent get no content (and we warn at collection time
-    /// when a plugin targets them explicitly).
-    pub fn has_slot(self, slot: Slot) -> bool {
-        self.template().contains(slot.marker())
-    }
-}
-
-fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot, vars: &Vars) -> String {
-    if slot == Slot::EfficientTools {
-        return render_efficient_tools(slots, prompt);
-    }
-    let entries = slots.get(prompt, slot);
-    match slot.kind() {
-        SlotKind::Singleton => {
-            if let Some(last) = entries.last() {
-                last.content.clone()
-            } else if let Some(default) = slot.default_content() {
-                default.replace(IDENTITY_NAME_VAR, vars.identity_name())
-            } else {
-                String::new()
-            }
+        if default && self.default_template.is_none() {
+            self.default_template = Some(Arc::clone(&name));
         }
-        // Aggregate slots have no built-in defaults; content comes entirely from plugins.
-        SlotKind::Aggregate => {
-            let mut parts = Vec::new();
-            for entry in entries {
-                parts.push(entry.content.trim_matches('\n'));
-            }
-            parts.join("\n")
+        self.templates.push((name, entry));
+    }
+
+    pub fn templates(&self) -> impl Iterator<Item = (&Arc<str>, &TemplateEntry)> {
+        self.templates.iter().map(|(name, entry)| (name, entry))
+    }
+
+    pub fn template(&self, name: &str) -> Option<&TemplateEntry> {
+        self.templates
+            .iter()
+            .find(|(candidate, _)| **candidate == *name)
+            .map(|(_, entry)| entry)
+    }
+
+    pub fn default_template(&self) -> Option<&str> {
+        self.default_template.as_deref()
+    }
+
+    pub fn set_text(&mut self, id: TextId, text: Arc<str>) {
+        self.texts.insert(id, text);
+    }
+
+    pub fn text(&self, id: TextId) -> Option<&str> {
+        self.texts.get(&id).map(|text| &**text)
+    }
+
+    /// Takes the texts and failed loads of {live}, which a session never
+    /// records.
+    pub fn with_texts_of(mut self, live: &ResolvedSlots) -> Self {
+        self.texts = live.texts.clone();
+        self.failed_loads = live.failed_loads.clone();
+        self
+    }
+
+    pub fn set_failed_loads(&mut self, failed: Vec<FailedLoad>) {
+        self.failed_loads = failed;
+    }
+
+    /// Why a turn must not start: there is no default template because a
+    /// plugin failed to load, and the agent would work without its prompt.
+    pub fn missing_default_template(&self) -> Option<String> {
+        if self.default_template.is_some() || self.failed_loads.is_empty() {
+            return None;
         }
+        let failures = self
+            .failed_loads
+            .iter()
+            .map(|failed| format!("{}: {}", failed.plugin, failed.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(format!(
+            "{NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD}; plugins that failed to load: {failures}"
+        ))
+    }
+
+    /// {name} assembled, or `None` when no such template is registered.
+    pub fn assemble(&self, name: &str, instructions: &str, vars: &Vars) -> Option<String> {
+        let entry = self.template(name)?;
+        Some(assemble(name, &entry.template, self, instructions, vars))
+    }
+
+    /// The default template assembled, empty without one.
+    pub fn assemble_default(&self, instructions: &str, vars: &Vars) -> String {
+        self.default_template()
+            .and_then(|name| self.assemble(name, instructions, vars))
+            .unwrap_or_default()
+    }
+
+    pub fn model_identity(&self, model: &Model) -> Option<String> {
+        let text = self.text(TextId::ModelIdentity)?;
+        let vars = Vars::new()
+            .set(MODEL_VAR, model.id.id.to_string())
+            .set(PROVIDER_VAR, model.id.provider.to_string());
+        Some(vars.apply(text).into_owned())
     }
 }
 
-fn render_efficient_tools(slots: &ResolvedSlots, prompt: PromptId) -> String {
-    let extras = slots.get(prompt, Slot::EfficientTools);
-    let names = EFFICIENT_TOOLS
-        .iter()
-        .copied()
-        .chain(extras.iter().map(|e| e.content.as_str()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("Most efficient tools: {names}.")
+pub fn marker(slot: &str) -> String {
+    format!("{MARKER_OPEN}{slot}{MARKER_CLOSE}")
 }
 
-/// Fill each `{{slot}}` marker in the template with its rendered content and
-/// drop the project instructions (AGENTS.md and friends) into `{{instructions}}`.
-/// Only the built-in identity takes the configured name; a plugin's slot text
-/// stays verbatim.
-pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str, vars: &Vars) -> String {
-    let mut out = id.template().to_string();
-    for slot in Slot::iter() {
-        out = fill_marker(&out, slot.marker(), &render_slot(slots, id, slot, vars));
+fn render_slot(slots: &ResolvedSlots, template: &str, slot: &TemplateSlot, vars: &Vars) -> String {
+    let entries = slots.get(template, &slot.name);
+    let default = slot
+        .default
+        .as_deref()
+        .map(|default| default.replace(IDENTITY_NAME_VAR, vars.identity_name()));
+    match slot.kind {
+        SlotKind::Single => entries
+            .last()
+            .map(|entry| entry.content.clone())
+            .or(default)
+            .unwrap_or_default(),
+        SlotKind::Many => default
+            .into_iter()
+            .chain(
+                entries
+                    .iter()
+                    .map(|entry| entry.content.trim_matches('\n').to_owned()),
+            )
+            .collect::<Vec<_>>()
+            .join(slot.separator.as_deref().unwrap_or(DEFAULT_SEPARATOR)),
     }
-    out.replace(INSTRUCTIONS_MARKER, instructions.trim_end())
+}
+
+/// Fill each slot marker of {template} with its rendered content and drop
+/// the project instructions into `{{instructions}}`. Only a slot's default
+/// takes the configured name; a plugin's text stays verbatim.
+pub fn assemble(
+    name: &str,
+    template: &PromptTemplate,
+    slots: &ResolvedSlots,
+    instructions: &str,
+    vars: &Vars,
+) -> String {
+    let mut out = template.text.clone();
+    for slot in &template.slots {
+        out = fill_marker(
+            &out,
+            &marker(&slot.name),
+            &render_slot(slots, name, slot, vars),
+        );
+    }
+    out.replace(&marker(INSTRUCTIONS_SLOT), instructions.trim_end())
         .trim_end()
         .to_owned()
-}
-
-pub fn append_model_identity(system: &mut String, model: &Model) {
-    if !system.is_empty() {
-        system.push_str("\n\n");
-    }
-    system.push_str(&format!(
-        "# Model identity\n- Model: {}\n- Provider: {}",
-        model.id.id, model.id.provider
-    ));
 }
 
 /// Replace a slot marker with its content. When the content is empty, also drop
@@ -285,28 +332,98 @@ fn fill_marker(template: &str, marker: &str, content: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
+
+    pub(crate) const TEST_TEMPLATE: &str = "system";
+    pub(crate) const TEST_PLUGIN: &str = "prompts";
+    const MODEL_IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
+    const TEXT: &str = "{{identity}}\n\n# Tone\n{{tone}}\n\n# Tools\n{{tool_usage}}\n\nMost efficient tools: {{efficient_tools}}.\n\n# Conventions\n{{conventions}}\n{{instructions}}\n\n{{after_instructions}}";
+
+    fn slot(name: &str, kind: SlotKind, default: Option<&str>) -> TemplateSlot {
+        TemplateSlot {
+            name: name.into(),
+            kind,
+            default: default.map(String::from),
+            separator: None,
+        }
+    }
+
+    pub(crate) fn test_template() -> PromptTemplate {
+        PromptTemplate {
+            text: TEXT.into(),
+            slots: vec![
+                slot(
+                    "identity",
+                    SlotKind::Single,
+                    Some("You are {identity_name}, an agent."),
+                ),
+                slot("tone", SlotKind::Single, Some("- Be brief.")),
+                slot("tool_usage", SlotKind::Many, None),
+                TemplateSlot {
+                    separator: Some(", ".into()),
+                    ..slot("efficient_tools", SlotKind::Many, Some("batch"))
+                },
+                slot("conventions", SlotKind::Many, None),
+                slot("after_instructions", SlotKind::Many, None),
+            ],
+        }
+    }
+
+    /// {with_test_template}, and the model identity as the bundled plugin
+    /// words it.
+    pub(crate) fn with_test_prompts() -> ResolvedSlots {
+        let mut slots = with_test_template();
+        slots.set_text(TextId::ModelIdentity, Arc::from(MODEL_IDENTITY_TEXT));
+        slots
+    }
+
+    /// Slots with {TEST_TEMPLATE} as the default template.
+    pub(crate) fn with_test_template() -> ResolvedSlots {
+        let mut slots = ResolvedSlots::default();
+        slots.add_template(
+            Arc::from(TEST_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                template: Arc::new(test_template()),
+            },
+            true,
+        );
+        slots
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{TEST_TEMPLATE, test_template, with_test_template};
+    use super::*;
+    use makima_domain::ModelId;
     use test_case::test_case;
 
-    const DEFAULT_IDENTITY_OPENING: &str = "You are makima,";
+    const OTHER_TEMPLATE: &str = "research";
     const CUSTOM_IDENTITY: &str = "Custom identity naming {identity_name}";
-    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, task_spawn";
+    const FAILED_PLUGIN: &str = "my_prompts";
+    const FAILED_ERROR: &str = "syntax error";
+    const IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
 
-    fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedSlots {
-        let mut slots = ResolvedSlots::default();
+    fn entry(plugin: &str, content: &str) -> SlotEntry {
+        SlotEntry {
+            plugin: Arc::from(plugin),
+            name: "default".into(),
+            content: content.into(),
+        }
+    }
+
+    fn slots(entries: &[(&str, &str)]) -> ResolvedSlots {
+        let mut slots = with_test_template();
         for &(slot, content) in entries {
-            slots.insert(
-                prompt,
-                slot,
-                SlotEntry {
-                    plugin: Arc::from("p"),
-                    name: "default".into(),
-                    content: content.into(),
-                },
-            );
+            slots.insert(TEST_TEMPLATE, slot, entry("p", content));
         }
         slots
+    }
+
+    fn system(slots: &ResolvedSlots, instructions: &str, vars: &Vars) -> String {
+        slots.assemble(TEST_TEMPLATE, instructions, vars).unwrap()
     }
 
     fn at(out: &str, needle: &str) -> usize {
@@ -314,376 +431,165 @@ mod tests {
             .unwrap_or_else(|| panic!("missing: {needle}"))
     }
 
-    #[test_case(Vars::new(), DEFAULT_IDENTITY_OPENING ; "default_name")]
+    #[test_case(Vars::new(), "You are makima," ; "default_name")]
     #[test_case(Vars::new().set(IDENTITY_NAME_VAR, "Ada"), "You are Ada," ; "configured_name")]
-    fn empty_slots_emit_template_and_native_efficient_line(vars: Vars, opening: &str) {
-        let out = assemble(PromptId::System, &ResolvedSlots::default(), "", &vars);
+    fn defaults_fill_empty_slots(vars: Vars, opening: &str) {
+        let out = system(&with_test_template(), "", &vars);
         assert!(out.starts_with(opening), "{out}");
-        assert!(
-            !out.contains("{{"),
-            "unfilled marker left in output:\n{out}"
-        );
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}.")));
+        assert!(!out.contains(MARKER_OPEN), "unfilled marker:\n{out}");
+        assert!(out.contains("Most efficient tools: batch."), "{out}");
     }
 
-    /// One test to pin the whole System layout: every slot shows up, in order,
-    /// around the instructions. Covers presence and ordering for all of them.
     #[test]
-    fn system_sections_land_in_layout_order() {
-        let s = slots(
-            PromptId::System,
-            &[
-                (Slot::ToolUsage, "TOOL_USAGE"),
-                (Slot::EfficientTools, "EXTRA_TOOL"),
-                (Slot::Conventions, "CONVENTIONS"),
-                (Slot::AfterInstructions, "AFTER"),
-            ],
-        );
-        let out = assemble(PromptId::System, &s, "INSTR", &Vars::new());
+    fn sections_land_in_layout_order() {
+        let s = slots(&[
+            ("tool_usage", "TOOL_USAGE"),
+            ("efficient_tools", "EXTRA_TOOL"),
+            ("conventions", "CONVENTIONS"),
+            ("after_instructions", "AFTER"),
+        ]);
+        let out = system(&s, "INSTR", &Vars::new());
         let positions = ["TOOL_USAGE", "EXTRA_TOOL", "CONVENTIONS", "INSTR", "AFTER"]
             .map(|needle| at(&out, needle));
+        assert!(positions.is_sorted(), "{positions:?}:\n{out}");
+    }
+
+    #[test]
+    fn many_slot_joins_default_and_contributions_with_its_separator() {
+        let s = slots(&[("efficient_tools", "index"), ("efficient_tools", "foo")]);
+        let out = system(&s, "", &Vars::new());
         assert!(
-            positions.is_sorted(),
-            "sections out of layout order ({positions:?}):\n{out}"
+            out.contains("Most efficient tools: batch, index, foo."),
+            "{out}"
         );
-    }
-
-    /// Regression: a `tool_usage` hint must land inside the `# Tool usage`
-    /// section, not be appended after the rest of the prompt.
-    #[test]
-    fn tool_usage_hint_lands_inside_tool_usage_section() {
-        const HINT: &str = "- HINT_LINE";
-        let s = slots(PromptId::System, &[(Slot::ToolUsage, HINT)]);
-        let out = assemble(PromptId::System, &s, "", &Vars::new());
-        let hint = at(&out, HINT);
-        assert!(
-            at(&out, "# Tool usage") < hint,
-            "hint before its section:\n{out}"
-        );
-        assert!(
-            hint < at(&out, "# Conventions"),
-            "hint leaked past section:\n{out}"
-        );
-    }
-
-    #[test]
-    fn efficient_tools_extras_join_native_list() {
-        let s = slots(
-            PromptId::System,
-            &[
-                (Slot::EfficientTools, "index"),
-                (Slot::EfficientTools, "foo"),
-            ],
-        );
-        let out = assemble(PromptId::System, &s, "", &Vars::new());
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, index, foo.")));
-    }
-
-    #[test]
-    fn sources_preserve_registration_order_for_reconstruction() {
-        let entries = [
-            (PromptId::General, Slot::ToolUsage, "z", "hint_4", "general"),
-            (
-                PromptId::System,
-                Slot::ToolUsage,
-                "z",
-                "hint_3",
-                "first hint",
-            ),
-            (
-                PromptId::System,
-                Slot::Identity,
-                "z",
-                "hint_1",
-                "first identity",
-            ),
-            (
-                PromptId::Research,
-                Slot::ToolUsage,
-                "a",
-                "hint_2",
-                "research",
-            ),
-            (
-                PromptId::System,
-                Slot::Identity,
-                "a",
-                "hint_0",
-                "second identity",
-            ),
-            (
-                PromptId::System,
-                Slot::ToolUsage,
-                "a",
-                "hint_5",
-                "second hint",
-            ),
-            (
-                PromptId::System,
-                Slot::Identity,
-                "z",
-                "hint_7",
-                "last identity",
-            ),
-            (
-                PromptId::System,
-                Slot::ToolUsage,
-                "z",
-                "hint_8",
-                "last hint",
-            ),
-            (PromptId::System, Slot::Tone, "a", "hint_6", "tone"),
-        ];
-        let mut slots = ResolvedSlots::default();
-        for (prompt, slot, plugin, name, content) in entries {
-            slots.insert(
-                prompt,
-                slot,
-                SlotEntry {
-                    plugin: Arc::from(plugin),
-                    name: name.into(),
-                    content: content.into(),
-                },
-            );
-        }
-        let sources = slots.sources();
-        let projected: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                (
-                    source.prompt,
-                    source.slot,
-                    source.plugin.as_ref(),
-                    source.name.as_ref(),
-                    source.content.as_deref().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(projected, entries);
-
-        let mut restored = ResolvedSlots::default();
-        for source in sources {
-            restored.observe(source.clone());
-        }
-        for &prompt in PromptId::ALL {
-            assert_eq!(
-                assemble(prompt, &restored, "", &Vars::new()),
-                assemble(prompt, &slots, "", &Vars::new())
-            );
-        }
-        assert_eq!(
-            render_slot(&restored, PromptId::System, Slot::Identity, &Vars::new()),
-            entries[6].4
-        );
-        assert_eq!(
-            render_slot(&restored, PromptId::System, Slot::ToolUsage, &Vars::new()),
-            [entries[1].4, entries[5].4, entries[7].4].join("\n")
-        );
-    }
-
-    #[test]
-    fn observations_retain_omissions_without_rendering_or_duplicate_successes() {
-        let mut slots = ResolvedSlots::default();
-        let identity = "recorded identity";
-        slots.observe(PromptSource {
-            prompt: PromptId::General,
-            slot: Slot::ToolUsage,
-            plugin: Arc::from("missing"),
-            name: "default".into(),
-            content: None,
-        });
-        for (name, content) in [("first", None), ("second", Some(identity)), ("third", None)] {
-            slots.observe(PromptSource {
-                prompt: PromptId::System,
-                slot: Slot::Identity,
-                plugin: Arc::from("plugin"),
-                name: name.into(),
-                content: content.map(String::from),
-            });
-        }
-        let sources = slots.sources();
-        assert_eq!(
-            sources
-                .iter()
-                .map(|source| source.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["default", "first", "second", "third"]
-        );
-        assert_eq!(
-            sources
-                .iter()
-                .map(|source| source.content.as_deref())
-                .collect::<Vec<_>>(),
-            [None, None, Some(identity), None]
-        );
-        assert_eq!(slots.get(PromptId::System, Slot::Identity).len(), 1);
-        assert!(slots.get(PromptId::General, Slot::ToolUsage).is_empty());
-        assert_eq!(
-            render_slot(&slots, PromptId::System, Slot::Identity, &Vars::new()),
-            identity
-        );
-        let mut restored = ResolvedSlots::default();
-        for source in sources {
-            restored.observe(source.clone());
-        }
-        assert_eq!(restored.sources().len(), 4);
-        for &prompt in PromptId::ALL {
-            assert_eq!(
-                assemble(prompt, &restored, "", &Vars::new()),
-                assemble(prompt, &slots, "", &Vars::new())
-            );
-        }
     }
 
     #[test]
     fn same_slot_preserves_insertion_order() {
-        let s = slots(
-            PromptId::System,
-            &[(Slot::ToolUsage, "FIRST"), (Slot::ToolUsage, "SECOND")],
-        );
-        let out = assemble(PromptId::System, &s, "", &Vars::new());
+        let s = slots(&[("tool_usage", "FIRST"), ("tool_usage", "SECOND")]);
+        let out = system(&s, "", &Vars::new());
         assert!(at(&out, "FIRST") < at(&out, "SECOND"));
     }
 
-    /// Only System carries AfterInstructions, so the same content shows up there
-    /// but never leaks into the subagent prompts.
     #[test]
-    fn after_instructions_only_reaches_system() {
-        let mut s = ResolvedSlots::default();
-        for &pid in PromptId::ALL {
-            s.insert(
-                pid,
-                Slot::AfterInstructions,
-                SlotEntry {
-                    plugin: Arc::from("p"),
-                    name: "default".into(),
-                    content: "AFTER".into(),
-                },
-            );
-        }
-        assert!(assemble(PromptId::System, &s, "", &Vars::new()).contains("AFTER"));
-        assert!(!assemble(PromptId::Research, &s, "", &Vars::new()).contains("AFTER"));
-        assert!(!assemble(PromptId::General, &s, "", &Vars::new()).contains("AFTER"));
+    fn empty_many_slot_leaves_no_blank_line() {
+        let out = system(&with_test_template(), "", &Vars::new());
+        assert!(out.contains("# Tools\n\nMost efficient"), "{out}");
     }
 
     #[test]
-    fn research_drops_conventions_but_keeps_efficient_extras() {
-        let s = slots(
-            PromptId::Research,
-            &[
-                (Slot::Conventions, "DROPPED"),
-                (Slot::EfficientTools, "EXTRA"),
-            ],
-        );
-        let out = assemble(PromptId::Research, &s, "", &Vars::new());
-        assert!(!out.contains("DROPPED"));
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, EXTRA.")));
-    }
-
-    #[test_case(PromptId::System, Slot::ToolUsage, true ; "system_tool_usage")]
-    #[test_case(PromptId::System, Slot::EfficientTools, true ; "system_efficient")]
-    #[test_case(PromptId::System, Slot::Conventions, true ; "system_conventions")]
-    #[test_case(PromptId::System, Slot::AfterInstructions, true ; "system_after")]
-    #[test_case(PromptId::System, Slot::Identity, true ; "system_identity")]
-    #[test_case(PromptId::System, Slot::Tone, true ; "system_tone")]
-    #[test_case(PromptId::Research, Slot::Conventions, false ; "research_no_conventions")]
-    #[test_case(PromptId::Research, Slot::AfterInstructions, false ; "research_no_after")]
-    #[test_case(PromptId::Research, Slot::Identity, false ; "research_no_identity")]
-    #[test_case(PromptId::Research, Slot::Tone, false ; "research_no_tone")]
-    #[test_case(PromptId::General, Slot::AfterInstructions, false ; "general_no_after")]
-    #[test_case(PromptId::General, Slot::Identity, false ; "general_no_identity")]
-    #[test_case(PromptId::General, Slot::Tone, false ; "general_no_tone")]
-    fn has_slot(prompt: PromptId, slot: Slot, expected: bool) {
-        assert_eq!(prompt.has_slot(slot), expected);
-    }
-
-    #[test_case("after_instructions", Some(Slot::AfterInstructions) ; "valid_slot")]
-    #[test_case("tool_usagee", None ; "typo_slot")]
-    #[test_case("identity", Some(Slot::Identity) ; "identity_slot")]
-    #[test_case("tone", Some(Slot::Tone) ; "tone_slot")]
-    fn slot_parse_is_plugin_contract(input: &str, expected: Option<Slot>) {
-        assert_eq!(input.parse::<Slot>().ok(), expected);
-    }
-
-    #[test_case("system", Some(PromptId::System) ; "valid_prompt")]
-    #[test_case("systm", None ; "typo_prompt")]
-    fn prompt_parse_is_plugin_contract(input: &str, expected: Option<PromptId>) {
-        assert_eq!(input.parse::<PromptId>().ok(), expected);
-    }
-
-    #[test_case(Slot::Identity, SlotKind::Singleton ; "identity_singleton")]
-    #[test_case(Slot::Tone, SlotKind::Singleton ; "tone_singleton")]
-    #[test_case(Slot::Conventions, SlotKind::Aggregate ; "conventions_aggregate")]
-    #[test_case(Slot::ToolUsage, SlotKind::Aggregate ; "tool_usage_aggregate")]
-    #[test_case(Slot::EfficientTools, SlotKind::Aggregate ; "efficient_aggregate")]
-    #[test_case(Slot::AfterInstructions, SlotKind::Aggregate ; "after_aggregate")]
-    fn slot_kind_matches_expectations(slot: Slot, expected: SlotKind) {
-        assert_eq!(slot.kind(), expected);
-    }
-
-    #[test]
-    fn singleton_entry_replaces_default() {
-        let mut s = ResolvedSlots::default();
-        s.insert(
-            PromptId::System,
-            Slot::Identity,
-            SlotEntry {
-                plugin: Arc::from("user"),
-                name: "default".into(),
-                content: CUSTOM_IDENTITY.into(),
-            },
-        );
-        let out = assemble(
-            PromptId::System,
-            &s,
-            "",
-            &Vars::new().set(IDENTITY_NAME_VAR, "Ada"),
-        );
-        assert!(out.contains(CUSTOM_IDENTITY));
-        assert!(!out.contains("You are"));
-    }
-
-    #[test]
-    fn singleton_last_entry_wins() {
-        let mut s = ResolvedSlots::default();
-        s.insert(
-            PromptId::System,
-            Slot::Identity,
-            SlotEntry {
-                plugin: Arc::from("first"),
-                name: "default".into(),
-                content: "FIRST".into(),
-            },
-        );
-        s.insert(
-            PromptId::System,
-            Slot::Identity,
-            SlotEntry {
-                plugin: Arc::from("second"),
-                name: "default".into(),
-                content: "SECOND".into(),
-            },
-        );
-        let out = assemble(PromptId::System, &s, "", &Vars::new());
-        assert!(out.contains("SECOND"));
+    fn single_slot_last_entry_replaces_default_verbatim() {
+        let s = slots(&[("identity", "FIRST"), ("identity", CUSTOM_IDENTITY)]);
+        let out = system(&s, "", &Vars::new().set(IDENTITY_NAME_VAR, "Ada"));
+        assert!(out.starts_with(CUSTOM_IDENTITY), "{out}");
         assert!(!out.contains("FIRST"));
-        assert!(!out.contains(DEFAULT_IDENTITY_OPENING));
     }
 
     #[test]
-    fn conventions_entry_appends_to_template_defaults() {
-        let mut s = ResolvedSlots::default();
-        s.insert(
-            PromptId::System,
-            Slot::Conventions,
-            SlotEntry {
-                plugin: Arc::from("plugin"),
-                name: "default".into(),
-                content: "- Extra rule".into(),
+    fn contributions_reach_only_their_template() {
+        let mut s = with_test_template();
+        s.add_template(
+            Arc::from(OTHER_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from("p"),
+                template: Arc::new(test_template()),
             },
+            false,
         );
-        let out = assemble(PromptId::System, &s, "", &Vars::new());
-        assert!(out.contains("Never assume a library is available"));
-        assert!(out.contains("- Extra rule"));
+        s.insert(OTHER_TEMPLATE, "conventions", entry("p", "ONLY_OTHER"));
+        assert!(!system(&s, "", &Vars::new()).contains("ONLY_OTHER"));
+        assert!(
+            s.assemble(OTHER_TEMPLATE, "", &Vars::new())
+                .unwrap()
+                .contains("ONLY_OTHER")
+        );
+        assert_eq!(s.default_template(), Some(TEST_TEMPLATE));
+    }
+
+    #[test]
+    fn restored_sources_assemble_the_same() {
+        let mut s = slots(&[("identity", "ID"), ("tool_usage", "HINT")]);
+        s.observe(PromptSource {
+            template: Arc::from(TEST_TEMPLATE),
+            slot: Arc::from("tone"),
+            plugin: Arc::from("gone"),
+            name: "default".into(),
+            content: None,
+        });
+        let mut restored = with_test_template();
+        for source in s.sources() {
+            restored.observe(source.clone());
+        }
+        assert_eq!(restored.sources().len(), 3);
+        assert_eq!(
+            system(&restored, "", &Vars::new()),
+            system(&s, "", &Vars::new())
+        );
+    }
+
+    #[test]
+    fn without_templates_nothing_is_assembled() {
+        let slots = ResolvedSlots::default();
+        assert!(slots.assemble(TEST_TEMPLATE, "", &Vars::new()).is_none());
+        assert!(slots.assemble_default("INSTR", &Vars::new()).is_empty());
+    }
+
+    #[test_case(false, false, false ; "nothing_failed")]
+    #[test_case(true, true, false ; "default_present")]
+    #[test_case(true, false, true ; "failed_without_default")]
+    fn missing_default_template_needs_a_failed_load(failed: bool, default: bool, refused: bool) {
+        let mut slots = if default {
+            with_test_template()
+        } else {
+            ResolvedSlots::default()
+        };
+        if failed {
+            slots.set_failed_loads(vec![FailedLoad {
+                plugin: Arc::from(FAILED_PLUGIN),
+                error: FAILED_ERROR.into(),
+            }]);
+        }
+        let reason = slots.missing_default_template();
+        assert_eq!(reason.is_some(), refused);
+        if let Some(reason) = reason {
+            assert!(reason.starts_with(NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD));
+            assert!(reason.contains(FAILED_PLUGIN) && reason.contains(FAILED_ERROR));
+        }
+    }
+
+    #[test]
+    fn model_identity_needs_its_text() {
+        let model = Model::from_id(ModelId::new("acme", "m-1"));
+        let mut slots = ResolvedSlots::default();
+        assert_eq!(slots.model_identity(&model), None);
+        slots.set_text(TextId::ModelIdentity, Arc::from(IDENTITY_TEXT));
+        assert_eq!(
+            slots.model_identity(&model).as_deref(),
+            Some("# Model identity\n- Model: m-1\n- Provider: acme")
+        );
+    }
+
+    #[test_case(INSTRUCTIONS_SLOT, "{{instructions}}" ; "reserved_name")]
+    #[test_case("missing", "nothing" ; "no_marker")]
+    #[test_case("", "{{}}" ; "empty_name")]
+    fn invalid_templates_are_rejected(slot: &str, text: &str) {
+        let template = PromptTemplate {
+            text: text.into(),
+            slots: vec![TemplateSlot {
+                name: slot.into(),
+                kind: SlotKind::Many,
+                default: None,
+                separator: None,
+            }],
+        };
+        assert!(template.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_slot_is_rejected() {
+        let mut template = test_template();
+        template.slots.push(template.slots[0].clone());
+        assert!(template.validate().is_err());
+        assert!(test_template().validate().is_ok());
     }
 }

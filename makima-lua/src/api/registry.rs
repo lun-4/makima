@@ -8,6 +8,7 @@ use crate::api::compaction::{PendingStrategies, StrategyStore};
 use crate::api::completion::{CompletionStore, ExpanderStore, PendingPrefixFns};
 use crate::api::keymap::{KeymapStore, PendingKeymapStore, PendingKeymaps};
 use crate::api::options::{PendingPluginOptionSpecs, PluginOptionSpecs};
+use crate::api::prompt::{FailedLoads, PendingPrompts, PromptStore};
 use crate::api::provider::{PendingProviders, ProviderStore};
 use crate::api::session_option::PendingSessionOptions;
 use crate::api::slot::{PendingSlotStore, SlotStore};
@@ -72,6 +73,8 @@ unload_order!(
     Store,
     SlotStore,
     PromptHintCallbacks,
+    PromptStore,
+    FailedLoads,
     KeymapStore,
     HintStore,
     LabelPolicies,
@@ -151,6 +154,7 @@ pub(crate) struct PluginRegistrations {
     pub(crate) expanders: PendingPrefixFns,
     pub(crate) slots: PendingSlotStore,
     pub(crate) prompts: PendingPromptHintCallbacks,
+    pub(crate) templates: PendingPrompts,
     pub(crate) hint: PendingHintStore,
     pub(crate) providers: PendingProviders,
     pub(crate) strategies: PendingStrategies,
@@ -185,6 +189,7 @@ impl PluginRegistrations {
             expanders: Arc::default(),
             slots: Arc::new(Mutex::new(slots)),
             prompts: Arc::default(),
+            templates: Arc::default(),
             hint: Arc::default(),
             providers: Arc::default(),
             strategies: Arc::default(),
@@ -249,6 +254,7 @@ impl PluginRegistrations {
         crate::api::store::commit_pending(lua, plugin, &self.store);
         crate::api::provider::commit_pending(lua, plugin, &self.providers);
         crate::api::compaction::commit_pending(lua, plugin, &self.strategies);
+        crate::api::prompt::commit_pending(lua, plugin, &self.templates);
         let options = self.options.lock_unpoisoned().take();
         if let Some(mut store) = lua.app_data_mut::<PluginOptionSpecs>() {
             match options {

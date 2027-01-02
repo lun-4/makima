@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::AgentMode;
 use crate::ModeRegistry;
 use crate::command::find_project_ancestor_dirs;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::template::Vars;
 use tracing::warn;
 
@@ -87,28 +88,31 @@ pub fn build_system_prompt(
     modes: &ModeRegistry,
     mode: &AgentMode,
     instructions: &str,
-    slots: &crate::prompt::ResolvedSlots,
+    slots: &ResolvedSlots,
 ) -> String {
     build_system_prompt_with_def(vars, &modes.current(mode), mode, instructions, slots)
 }
 
+/// The default template, with the environment text before the project
+/// instructions, and the prompt of {mode} after it all.
 pub fn build_system_prompt_with_def(
     vars: &Vars,
     def: &crate::ModeDef,
     mode: &AgentMode,
     instructions: &str,
-    slots: &crate::prompt::ResolvedSlots,
+    slots: &ResolvedSlots,
 ) -> String {
-    let env = vars.apply(
-        "\n\nEnvironment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}",
-    );
-    let instructions = format!("{env}{instructions}");
-    let mut out =
-        crate::prompt::assemble(crate::prompt::PromptId::System, slots, &instructions, vars);
+    let env = slots
+        .text(TextId::Environment)
+        .map(|text| vars.apply(text))
+        .unwrap_or_default();
+    let mut out = slots.assemble_default(&format!("{env}{instructions}"), vars);
 
     let mode_prompt = build_mode_system_prompt(vars, def, mode);
     if !mode_prompt.is_empty() {
-        out.push_str("\n\n");
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
         out.push_str(mode_prompt.trim_start());
     }
     out
@@ -253,43 +257,78 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use std::sync::Arc;
+
     use test_case::test_case;
 
     use super::*;
+    use crate::prompt::SlotEntry;
+    use crate::prompt::test_support::{TEST_TEMPLATE, with_test_template};
 
     const PLAN_PATH: &str = ".makima/plans/123.md";
-
-    #[test_case(&AgentMode::Build, false ; "build_excludes_plan")]
-    #[test_case(&AgentMode::Plan(PathBuf::from(PLAN_PATH)), true ; "plan_includes_plan")]
-    fn plan_section_presence(mode: &AgentMode, expect_plan: bool) {
-        let vars = Vars::new().set("{cwd}", "/tmp").set("{platform}", "linux");
-        let slots = crate::prompt::ResolvedSlots::default();
-        let modes = crate::ModeRegistry::builtin();
-        let prompt = build_system_prompt(&vars, &modes, mode, "", &slots);
-        assert_eq!(prompt.contains("Plan Mode"), expect_plan);
-        if expect_plan {
-            assert!(prompt.contains(PLAN_PATH));
-        }
-    }
+    const INSTRUCTIONS: &str = "\n\nProject instructions:\nRun the tests.";
+    const ENVIRONMENT_TEXT: &str = "Environment: {cwd} on {platform}, {date}";
 
     #[test]
-    fn system_prompt_contains_generated_environment() {
+    fn built_in_plan_mode_adds_no_prompt_of_its_own() {
+        let vars = Vars::new().set("{cwd}", "/tmp");
+        let slots = with_test_template();
+        let modes = crate::ModeRegistry::builtin();
+        let plan = build_system_prompt(
+            &vars,
+            &modes,
+            &AgentMode::Plan(PathBuf::from(PLAN_PATH)),
+            "",
+            &slots,
+        );
+        assert_eq!(
+            plan,
+            build_system_prompt(&vars, &modes, &AgentMode::Build, "", &slots)
+        );
+    }
+
+    #[test_case(true, "Environment: /tmp/project on linux, 2025-01-02" ; "with_its_text")]
+    #[test_case(false, "" ; "without_its_text")]
+    fn environment_text_goes_before_the_instructions(registered: bool, expected: &str) {
         let vars = Vars::new()
             .set("{cwd}", "/tmp/project")
             .set("{platform}", "linux")
             .set("{date}", "2025-01-02");
+        let mut slots = with_test_template();
+        if registered {
+            slots.set_text(TextId::Environment, Arc::from(ENVIRONMENT_TEXT));
+        }
         let prompt = build_system_prompt(
             &vars,
             &crate::ModeRegistry::builtin(),
             &AgentMode::Build,
-            "",
-            &crate::prompt::ResolvedSlots::default(),
+            INSTRUCTIONS,
+            &slots,
         );
+        assert!(
+            prompt.contains(&format!("{expected}{INSTRUCTIONS}")),
+            "{prompt}"
+        );
+    }
 
-        assert!(prompt.contains("Environment:"));
-        assert!(prompt.contains("- Working directory: /tmp/project"));
-        assert!(prompt.contains("- Platform: linux"));
-        assert!(prompt.contains("- Date: 2025-01-02"));
+    #[test]
+    fn without_a_default_template_only_the_mode_prompt_remains() {
+        let modes = crate::ModeRegistry::builtin();
+        modes
+            .define(crate::ModeDefSpec {
+                name: "audit".into(),
+                system_prompt: Some("AUDIT_DIRECTIVE".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let prompt = build_system_prompt(
+            &Vars::new(),
+            &modes,
+            &AgentMode::Custom(crate::ModeId::Custom("audit".into())),
+            INSTRUCTIONS,
+            &ResolvedSlots::default(),
+        );
+        assert_eq!(prompt, "AUDIT_DIRECTIVE");
     }
 
     #[test]
@@ -303,7 +342,7 @@ mod tests {
             })
             .unwrap();
         let vars = Vars::new().set("{cwd}", "/tmp");
-        let slots = crate::prompt::ResolvedSlots::default();
+        let slots = with_test_template();
         let prompt = build_system_prompt(
             &vars,
             &modes,
@@ -311,8 +350,7 @@ mod tests {
             "",
             &slots,
         );
-        assert!(prompt.contains("Polytoken directive for plan.md"));
-        assert!(!prompt.contains("Plan Mode"));
+        assert!(prompt.ends_with("\n\nPolytoken directive for plan.md"));
     }
 
     #[test]
@@ -326,7 +364,7 @@ mod tests {
             })
             .unwrap();
         let vars = Vars::new().set("{cwd}", "/tmp");
-        let slots = crate::prompt::ResolvedSlots::default();
+        let slots = with_test_template();
         let prompt = build_system_prompt(
             &vars,
             &modes,
@@ -342,15 +380,15 @@ mod tests {
     #[test_case("\nProject instructions here", "Project instructions here" ; "with_project_instructions")]
     #[test_case("\nProject instructions here\n", "Project instructions here" ; "that_end_a_line")]
     fn a_blank_line_separates_instructions_extras_and_mode(instructions: &str, last_line: &str) {
-        use std::sync::Arc;
         const EXTRA: &str = "MEMORY_EXTRA";
         const DIRECTIVE: &str = "AUDIT_DIRECTIVE";
         let vars = Vars::new().set("{cwd}", "/tmp").set("{platform}", "linux");
-        let mut slots = crate::prompt::ResolvedSlots::default();
+        let mut slots = with_test_template();
+        slots.set_text(TextId::Environment, Arc::from("\n\n- Date: {date}"));
         slots.insert(
-            crate::prompt::PromptId::System,
-            crate::prompt::Slot::AfterInstructions,
-            crate::prompt::SlotEntry {
+            TEST_TEMPLATE,
+            "after_instructions",
+            SlotEntry {
                 plugin: Arc::from("memory"),
                 name: "default".into(),
                 content: format!("\n\n{EXTRA}\n"),

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use makima_agent::AgentMode;
 use makima_agent::agent::{InstructionSource, Instructions, build_system_prompt};
-use makima_agent::prompt::{PromptId, append_model_identity, assemble};
 use makima_agent::template::{IDENTITY_NAME_VAR, Vars};
 use makima_config::DEFAULT_BUILTINS;
 use makima_domain::ModelId;
@@ -29,6 +28,8 @@ const INSTRUCTIONS_LABEL: &str = "Project instructions (/work/project/AGENTS.md)
 const INSTRUCTIONS_CONTENT: &str = "Run the tests before you report.\n";
 const MODEL_PROVIDER: &str = "anthropic";
 const MODEL_ID: &str = "claude-fixture-1";
+const RESEARCH: &str = "research";
+const GENERAL: &str = "general";
 const USER_HINTS: &str = r#"
 makima.api.register_prompt_hint({ slot = "tool_usage", content = "- USER tool hint" })
 makima.api.register_prompt_hint({ slot = "tool_usage", name = "dynamic", prompt = "research", content = function() return "- USER research hint" end })
@@ -93,21 +94,20 @@ fn assembled(prompt: Prompt, variant: Variant) -> String {
     let vars = vars(variant);
     let instructions = instructions(variant);
     let system = |mode: &AgentMode| build_system_prompt(&vars, &modes, mode, &instructions, &slots);
-    let subagent = |id| {
-        vars.apply(&assemble(id, &slots, &instructions, &vars))
-            .into_owned()
+    let subagent = |name| {
+        let assembled = slots.assemble(name, &instructions, &vars).unwrap();
+        vars.apply(&assembled).into_owned()
     };
     match prompt {
         Prompt::SystemBuild => system(&AgentMode::Build),
         Prompt::SystemPlan => system(&AgentMode::Plan(PathBuf::from(PLAN_PATH))),
         Prompt::SystemWithModel => {
-            let mut out = system(&AgentMode::Build);
             let model = Model::from_id(ModelId::new(MODEL_PROVIDER, MODEL_ID));
-            append_model_identity(&mut out, &model);
-            out
+            let identity = slots.model_identity(&model).unwrap();
+            format!("{}\n\n{identity}", system(&AgentMode::Build))
         }
-        Prompt::Research => subagent(PromptId::Research),
-        Prompt::General => subagent(PromptId::General),
+        Prompt::Research => subagent(RESEARCH),
+        Prompt::General => subagent(GENERAL),
     }
 }
 

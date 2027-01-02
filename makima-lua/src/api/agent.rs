@@ -78,6 +78,7 @@ use crate::runtime::{TaskHandle, lock_cell};
 /// How long a subagent's tier waits for the auth checks that decide it.
 const TIER_CHECK_BOUND: Duration = Duration::from_secs(5);
 const TIER_NOTICE_KEY: &str = "model_tier";
+pub const UNKNOWN_PROMPT_TEMPLATE: &str = "unknown prompt template";
 const RECORDED_INSTRUCTIONS_UNAVAILABLE: &str =
     "recorded instructions are unavailable for this invocation";
 const MANAGED_POLICY_MISSING_ERR: &str = "managed agent turn is missing its admitted configuration";
@@ -318,13 +319,14 @@ async fn resolve_model(
     Ok((Some(to_lua(&lua, &model)?), None))
 }
 
-/// Build a system prompt from a built-in template. Environment variables like
-/// `{cwd}` are substituted automatically. Use this when you need a ready-made
-/// prompt for a subagent session.
+/// Build a system prompt from a registered prompt template. Environment
+/// variables like `{cwd}` are substituted automatically. Use this when you
+/// need a ready-made prompt for a subagent session. A session keeps the
+/// templates it recorded, so a resumed one gets the same prompt.
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param opts table Required fields:
-///   `prompt_id` (string) - one of `"research"`, `"general"`, `"system"`.
+///   `prompt_id` (string) - a template name, such as `"research"` or `"general"`.
 /// Optional fields:
 ///   `instructions` (string|boolean?) - extra text appended to the prompt.
 ///     `true` uses the invoking turn's recorded instructions.
@@ -354,12 +356,6 @@ async fn system_prompt(
     let invocation = try_pair!(InvocationGuard::capture(&lua));
     drop(ctx);
     let opts: SystemPromptOpts = from_lua(opts)?;
-    let prompt_id = match opts.prompt_id.as_str() {
-        "research" => makima_agent::prompt::PromptId::Research,
-        "general" => makima_agent::prompt::PromptId::General,
-        "system" => makima_agent::prompt::PromptId::System,
-        other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
-    };
 
     let instructions = match opts.instructions {
         Some(Instructions::Recorded(true)) => try_pair!(
@@ -373,7 +369,12 @@ async fn system_prompt(
     };
 
     try_pair!(invocation.validate(&lua));
-    let assembled = makima_agent::prompt::assemble(prompt_id, &slots, &instructions, &vars);
+    let Some(assembled) = slots.assemble(&opts.prompt_id, &instructions, &vars) else {
+        return Ok(err_pair(format!(
+            "{UNKNOWN_PROMPT_TEMPLATE}: {}",
+            opts.prompt_id
+        )));
+    };
     Ok((Some(vars.apply(&assembled).into_owned()), None))
 }
 

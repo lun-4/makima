@@ -25,6 +25,7 @@ pub(crate) mod net;
 pub(crate) mod options;
 pub(crate) mod perf;
 pub(crate) mod process;
+pub(crate) mod prompt;
 pub(crate) mod provider;
 pub(crate) mod registry;
 pub(crate) mod session;

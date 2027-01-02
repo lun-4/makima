@@ -52,10 +52,6 @@ pub const BUILTIN_TOOLS: &[&str] = &[
     "write",
 ];
 
-/// The tools the system prompt calls the most efficient, besides those that a
-/// plugin adds to the `efficient_tools` slot itself.
-pub const EFFICIENT_TOOLS: [&str; 2] = [BATCH_TOOL_NAME, TASK_SPAWN_TOOL_NAME];
-
 /// GPT models sometimes emit `functions.<name>`, a Codex training habit; the
 /// batch plugin mirrors the rule in Lua.
 const FUNCTIONS_PREFIX: &str = "functions.";

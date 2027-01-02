@@ -17,6 +17,7 @@ use crate::api::r#fn::{JobOwner, JobStore};
 use crate::api::fs::FsBackend;
 use crate::api::keymap::{KeymapStore, KeymapWriter};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::prompt::{FailedLoads, PromptStore};
 use crate::api::provider::ProviderStore;
 use crate::api::registry::{
     PluginRegistrations, abort_live_load, begin_live_load, commit_live_load, release_keys,
@@ -52,7 +53,7 @@ use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use luau_host::{HostConfig, InterruptCheck, LuauHost, Watchdog};
 use makima_agent::cancel::CancelToken;
 use makima_agent::permissions::PluginRuleStore;
-use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots};
+use makima_agent::prompt::{PromptSource, ResolvedSlots};
 use makima_agent::shell::ResolvedShell;
 use makima_agent::tools::{PermissionScopes, RegistryError, Tool, ToolRegistry, ToolSource};
 use makima_commands::{CommandRegistry, Producer, Registration};
@@ -215,6 +216,8 @@ impl LuaRuntime {
         lua.set_app_data(Store::default());
         lua.set_app_data(crate::api::state::StateStore::default());
         lua.set_app_data(ProviderStore::default());
+        lua.set_app_data(crate::api::prompt::PromptStore::default());
+        lua.set_app_data(FailedLoads::default());
         let strategies = crate::api::compaction::StrategyStore::default();
         let reserves = strategies.reserves();
         lua.set_app_data(strategies);
@@ -433,6 +436,10 @@ impl LuaRuntime {
         }
     }
 
+    /// The templates, texts and failed loads as they are now, and each hint
+    /// in every template that declares its slot with its kind. A hint that
+    /// names a template which cannot take it is only logged: the template
+    /// may register later.
     pub(super) async fn collect_prompt_slots(&self) -> ResolvedSlots {
         struct Pending {
             observations: Vec<PromptSource>,
@@ -443,35 +450,56 @@ impl LuaRuntime {
             Callback(Function),
         }
 
+        let mut slots = ResolvedSlots::default();
+        if let Some(store) = self.lua.app_data_ref::<PromptStore>() {
+            store.fill(&mut slots);
+        }
+        if let Some(failed) = self.lua.app_data_ref::<FailedLoads>() {
+            slots.set_failed_loads(failed.list());
+        }
         let pending: Vec<Pending> = {
             let Some(map) = self.lua.app_data_ref::<PromptHintCallbacks>() else {
-                return ResolvedSlots::default();
+                return slots;
             };
             map.iter()
                 .flat_map(|(plugin, regs)| {
+                    let slots = &slots;
                     regs.iter().map(move |r| {
-                        let mut prompts = Vec::new();
-                        let observations = r
-                            .prompts
-                            .as_deref()
-                            .unwrap_or(PromptId::ALL)
-                            .iter()
-                            .copied()
-                            .filter(|prompt| {
-                                if !prompt.has_slot(r.slot) || prompts.contains(prompt) {
-                                    return false;
-                                }
-                                prompts.push(*prompt);
-                                true
+                        let observations: Vec<_> = slots
+                            .templates()
+                            .filter(|(name, entry)| {
+                                r.prompts
+                                    .as_ref()
+                                    .is_none_or(|prompts| prompts.contains(*name))
+                                    && entry
+                                        .template
+                                        .slot(&r.slot)
+                                        .is_some_and(|slot| slot.kind == r.kind)
                             })
-                            .map(|prompt| PromptSource {
+                            .map(|(name, _)| PromptSource {
+                                template: Arc::clone(name),
+                                slot: Arc::clone(&r.slot),
                                 plugin: Arc::clone(plugin),
                                 name: Arc::clone(&r.name),
-                                prompt,
-                                slot: r.slot,
                                 content: None,
                             })
                             .collect();
+                        if let Some(prompts) = &r.prompts
+                            && prompts.iter().any(|prompt| {
+                                !observations
+                                    .iter()
+                                    .any(|source: &PromptSource| source.template == *prompt)
+                            })
+                        {
+                            tracing::warn!(
+                                plugin = %plugin,
+                                slot = %r.slot,
+                                kind = %r.kind,
+                                name = %r.name,
+                                templates = ?prompts,
+                                "a prompt hint names a template that has no such slot"
+                            );
+                        }
                         let content = match &r.content {
                             HintContent::Static(s) => Some(PendingContent::Static(s.clone())),
                             HintContent::Callback(key) => match self.lua.registry_value(key) {
@@ -488,7 +516,6 @@ impl LuaRuntime {
                 .collect()
         };
 
-        let mut slots = ResolvedSlots::default();
         for item in pending {
             let content = match item.content {
                 Some(PendingContent::Static(s)) => Some(s),
@@ -726,7 +753,13 @@ impl LuaRuntime {
             self.abort_candidate_jobs(&name, generation);
             abort_live_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
+            if let Some(mut failed) = self.lua.app_data_mut::<FailedLoads>() {
+                failed.record(&name, error.to_string());
+            }
             return Err(error);
+        }
+        if let Some(mut failed) = self.lua.app_data_mut::<FailedLoads>() {
+            failed.forget(&name);
         }
 
         crate::orchestration::revoke_plugin(&self.lua, &name);
