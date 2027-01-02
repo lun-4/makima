@@ -439,18 +439,19 @@ mod tests {
         assert_eq!(copy_whole_segment(lines, WIDTH), expected);
     }
 
-    /// In some themes the gutter has the colour of the code, so only the spans tell a
-    /// drawing in the code apart from the bar.
-    #[test]
-    fn code_that_starts_with_a_bar_keeps_it() {
-        const CODE: &str = "│   └── a";
+    /// In some themes code is drawn in the colour of the gutter, and only the bold of
+    /// the bar tells a drawing in the code apart from it.
+    #[test_case("│   └── a"; "drawing")]
+    #[test_case("│"; "bar_alone")]
+    #[test_case("│   │"; "bars_alone")]
+    fn code_that_starts_with_a_bar_keeps_it(code: &str) {
         let _guard = theme::theme_test_guard();
-        let gutter = theme::current().code_gutter;
+        let theme = theme::current();
         let line = Line::from(vec![
-            Span::styled(CODE_BAR, gutter),
-            Span::styled(CODE, gutter),
+            Span::styled(CODE_BAR, theme.code_bar()),
+            Span::styled(code.to_owned(), theme.code_gutter),
         ]);
-        assert_eq!(copy_whole_segment(vec![line], 40), CODE);
+        assert_eq!(copy_whole_segment(vec![line], 40), code);
     }
 
     /// A resize leaves segments off screen wrapped for the old width.

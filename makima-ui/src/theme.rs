@@ -493,7 +493,7 @@ impl Theme {
             "link" => t.link,
             "link_target" => t.tool_dim,
             "horizontal_rule" => t.horizontal_rule,
-            "code_gutter" => t.code_gutter,
+            "code_gutter" => t.code_bar(),
             "quote_bar" => t.quote_bar(),
             "table_border" => t.table_border,
             "keyword" | "index_keyword" => t.index_keyword,
@@ -1113,6 +1113,12 @@ impl Theme {
     /// copying strips it.
     pub(crate) fn quote_bar(&self) -> Style {
         self.tool_dim.add_modifier(Modifier::BOLD)
+    }
+
+    /// The bar of code. Bold tells it apart from code drawn in the gutter's colour when
+    /// copying strips it.
+    pub fn code_bar(&self) -> Style {
+        self.code_gutter.add_modifier(Modifier::BOLD)
     }
 }
 
