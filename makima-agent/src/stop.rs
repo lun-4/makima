@@ -644,6 +644,7 @@ mod unix {
     mod tests {
         use std::panic;
 
+        #[cfg(target_os = "linux")]
         use test_case::test_case;
 
         use super::*;
