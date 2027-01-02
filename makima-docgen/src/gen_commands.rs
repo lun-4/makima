@@ -370,10 +370,13 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(out);
     doc_line!(out, "1. User config: `~/.config/makima/commands/`");
-    doc_line!(out, "2. User third-party: `~/.claude/commands/`");
     doc_line!(
         out,
-        "3. Project dirs, walking from the current working directory up to the nearest `.git` root. At each level: `.makima/commands/`, then `.claude/commands/`"
+        "2. User third-party: `~/.claude/commands/`, while `plugins.inherit.skills` is on (the default)"
+    );
+    doc_line!(
+        out,
+        "3. Project dirs, walking from the current working directory up to the nearest `.git` root. At each level: `.makima/commands/`, then `.claude/commands/` while `plugins.inherit.skills` is on"
     );
     doc_line!(out);
     doc_line!(

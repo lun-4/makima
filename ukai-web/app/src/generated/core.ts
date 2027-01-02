@@ -173,10 +173,11 @@ export type SessionAction =
   | { delete_queued: { id: string } }
   | { edit_queued: { id: string } }
   | { permit: { ask: string; choice: PermissionChoice } }
-  | { answer: { ask: string; answers: Array<Array<string>> | null } }
+  | { answer: { ask: string; answers: Array<Array<string>> | null; feedback: string | null } }
   | { done: { ask: string } }
   | { configure: Raw }
   | "rewind"
+  | "history"
   | "plan"
   | "edit_plan"
   | { dialog: { id: number; act: DialogAction } }
@@ -187,6 +188,7 @@ export type SessionAction =
 export type DialogAction =
   | { choose: { option: number } }
   | { write: { text: string } }
+  | { remove: { option: number } }
   | "close";
 
 export type PermissionChoice =
@@ -204,6 +206,7 @@ export type ComposeAction =
   | { take: { choice: number } }
   | { highlight: { choice: number } }
   | { recall: { is_older: boolean } }
+  | "unrecall"
   | { attach: { id: number; name: string; media_type: string; bytes: number } }
   | { attached: { id: number; data: string } }
   | { unreadable: { id: number; reason: string } }
@@ -289,7 +292,7 @@ export type Waiting = { sending: Array<string>; queued: Array<Queued>; is_moving
 
 export type Queued = { id: string; text: string; pictures: number; goes_in: string | null };
 
-export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Attached>; is_held: boolean };
+export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Attached>; is_held: boolean; is_earlier: boolean };
 
 export type Attached = { id: number; name: string; is_read: boolean };
 
@@ -297,7 +300,7 @@ export type Setup = { config: Raw | null; allows_everything: boolean; thinking: 
 
 export type ThinkingChoice = { setting: Raw; label: string; is_chosen: boolean };
 
-export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean; plan: PlanOffer | null };
+export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean; plan: PlanOffer | null; removes: boolean };
 
 export type PlanOffer = { choices: Array<PlanChoice>; model: string; staged: Raw | null; is_parallel: boolean };
 
@@ -315,7 +318,8 @@ export type DialogKind =
   | "plan"
   | "model"
   | "login"
-  | "servers";
+  | "servers"
+  | "history";
 
 export type DialogField = { prompt: string; text: string; is_secret: boolean };
 

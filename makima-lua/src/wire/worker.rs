@@ -22,9 +22,9 @@ use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
     self, CLIENTS, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, Mark, Method, PLAN_EDIT, Route, SCREEN,
     SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE,
-    SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE,
-    UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice,
-    read,
+    SPLASH_SHOW, SPLASH_TAKEN, STATE_SET, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
+    UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    WORKER_NOTICE, notice, read,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
@@ -70,7 +70,7 @@ use super::{
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use crate::api::ui::Screens;
 use crate::provider_usage::{UsageNews, UsageService};
-use crate::session_host::{AGENT_SHUTDOWN_TIMEOUT, DAEMONS_ALREADY};
+use crate::session_host::{AGENT_SHUTDOWN_TIMEOUT, DAEMONS_ALREADY, Refusal};
 use crate::tool_wake::admit_tool_wake;
 use crate::{
     FloatConfig, HostNotice, NoticeLevel, PickerResult, SessionRequest, ToastReader, UiAction,
@@ -1412,6 +1412,24 @@ impl Worker {
             let page = client.walks.page(read::<FILES_LIST>(request.params)?);
             self.feeds.push(Box::pin(async move {
                 let answer = page.await.and_then(value::<FILES_LIST>);
+                send_answer(&out, id, &method, answer);
+                Fed::Done
+            }));
+            return Ok(());
+        }
+        // Through here, so that the other clients hear of it.
+        if method == STATE_SET
+            && let Ok(StateSetParams::RemoveInputHistory { id: prompt }) =
+                read::<STATE_SET>(request.params.clone())
+        {
+            let (reply, removed) = flume::bounded(1);
+            self.remove_prompt(prompt, reply);
+            self.feeds.push(Box::pin(async move {
+                let answer = match removed.recv_async().await {
+                    Ok(Ok(found)) => value::<STATE_SET>(StateStored::Removed { found }),
+                    Ok(Err(refusal)) => Err(Refusal::from(refusal).into()),
+                    Err(_) => Err(RpcError::new(INTERNAL_ERROR, HOST_STOPPED)),
+                };
                 send_answer(&out, id, &method, answer);
                 Fed::Done
             }));

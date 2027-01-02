@@ -484,6 +484,11 @@ fn a_plugin_lists_recalls_and_removes_prompts(recalled: Result<(), String>) {
     };
     assert!(matches!(bridge.cross(remove), UiAction::PromptRemoved(id) if id == first));
     assert_eq!(removed.recv_timeout(HANG_GUARD).unwrap(), Ok(true));
+
+    let removed = bridge.loopback.port().remove_prompt(second);
+    let told = bridge.ui.recv_timeout(HANG_GUARD).unwrap();
+    assert!(matches!(told, UiAction::PromptRemoved(id) if id == second));
+    assert_eq!(smol::block_on(removed), Ok(true));
 }
 
 #[test]

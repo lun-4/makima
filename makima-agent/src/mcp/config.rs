@@ -1,17 +1,23 @@
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use toml_edit::DocumentMut;
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::error::McpError;
+use super::foreign::{self, ForeignServer};
 use crate::tools::is_builtin_tool;
-use makima_config::locations::{MCP_FILE, existing_global_file};
+use makima_config::locations::{MCP_FILE, existing_global_file, global_config_dir};
 use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
+const MCP_SECTION: &str = "mcp";
+const INHERITED_SECTION: &str = "inherited";
+const NO_CONFIG_DIR: &str = "cannot resolve the config dir";
+const IMPORTED_COMMENT: &str = "# imported by makima /inherit";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub(super) const MAX_TIMEOUT_MS: u64 = 300_000;
 
@@ -121,6 +127,8 @@ pub struct McpServerInfo {
     pub prompt_count: usize,
     pub status: McpServerStatus,
     pub config_path: PathBuf,
+    /// Another agent's config declares it, not `mcp.toml`.
+    pub inherited: bool,
     pub url: Option<String>,
     pub oauth: Option<OauthClientConfig>,
 }
@@ -134,8 +142,20 @@ pub struct McpConfig {
     pub defer_tools: Option<usize>,
     #[serde(default)]
     pub mcp: HashMap<String, RawServerConfig>,
+    /// `/mcp` choices about inherited servers, kept here because the files
+    /// that declare them are never written.
+    #[serde(default, rename = "inherited")]
+    pub inherited_toggles: HashMap<String, InheritedToggle>,
     #[serde(skip)]
     pub origins: HashMap<String, PathBuf>,
+    /// Names in `mcp` that came from another agent's config.
+    #[serde(skip)]
+    pub inherited: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+pub struct InheritedToggle {
+    pub enabled: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -249,6 +269,7 @@ impl McpConfig {
                     prompt_count: 0,
                     status,
                     config_path: self.origins.get(name).cloned().unwrap_or_default(),
+                    inherited: self.inherited.contains(name),
                     url: match &raw.transport {
                         RawTransport::Http(h) => Some(h.url.clone()),
                         _ => None,
@@ -360,18 +381,65 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
                 merged.origins.insert(name.clone(), path.to_path_buf());
             }
             merged.defer_tools = cfg.defer_tools.or(merged.defer_tools);
+            merged.inherited_toggles.extend(cfg.inherited_toggles);
             merged.mcp.extend(cfg.mcp);
         }
         Err(e) => errors.add_error(e),
     }
 }
 
-pub fn load_config(cwd: &Path, project_config: ProjectConfig) -> (McpConfig, McpConfigErrors) {
-    load_config_inner(
+/// {inherit} is `plugins.inherit.mcp`: also take the servers of the user's
+/// other coding agents.
+pub fn load_config(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    inherit: bool,
+) -> (McpConfig, McpConfigErrors) {
+    let home = inherit.then(makima_storage::paths::home).flatten();
+    load_config_with(
         cwd,
         existing_global_file(MCP_FILE).as_deref(),
         project_config,
+        home.as_deref(),
     )
+}
+
+fn load_config_with(
+    cwd: &Path,
+    global_path: Option<&Path>,
+    project_config: ProjectConfig,
+    inherit_from: Option<&Path>,
+) -> (McpConfig, McpConfigErrors) {
+    let (mut config, errors) = load_config_inner(cwd, global_path, project_config);
+    if let Some(home) = inherit_from {
+        merge_inherited(&mut config, foreign::discover(home, cwd));
+    }
+    (config, errors)
+}
+
+/// Makima's own config wins on name, so an inherited server can never swap out
+/// credentials the user configured here.
+fn merge_inherited(config: &mut McpConfig, servers: Vec<ForeignServer>) {
+    for ForeignServer {
+        name,
+        config: mut server,
+        origin,
+        ..
+    } in servers
+    {
+        let Entry::Vacant(slot) = config.mcp.entry(name) else {
+            continue;
+        };
+        let name = slot.key().clone();
+        server.enabled = config
+            .inherited_toggles
+            .get(&name)
+            .is_none_or(|toggle| toggle.enabled);
+        tracing::info!(server = %name, origin = %origin.display(), enabled = server.enabled, "inherited MCP server");
+        slot.insert(server);
+        config.origins.insert(name.clone(), origin);
+        config.inherited.insert(name);
+    }
 }
 
 fn load_config_inner(
@@ -396,6 +464,22 @@ pub fn persist_enabled(
     server_name: &str,
     enabled: bool,
 ) -> Result<(), McpError> {
+    write_enabled(config_path, MCP_SECTION, server_name, enabled)
+}
+
+/// The choice goes to the global `mcp.toml`: the file that declares the server
+/// belongs to another agent.
+pub fn persist_inherited_enabled(server_name: &str, enabled: bool) -> Result<(), McpError> {
+    let dir = global_config_dir().ok_or_else(|| McpError::Config(NO_CONFIG_DIR.into()))?;
+    write_enabled(&dir.join(MCP_FILE), INHERITED_SECTION, server_name, enabled)
+}
+
+fn write_enabled(
+    config_path: &Path,
+    section: &str,
+    server_name: &str,
+    enabled: bool,
+) -> Result<(), McpError> {
     let content = match fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
@@ -410,17 +494,17 @@ pub fn persist_enabled(
         .parse()
         .map_err(|e| McpError::Config(format!("failed to parse {}: {e}", config_path.display())))?;
 
-    let mcp = doc
-        .entry("mcp")
+    let servers = doc
+        .entry(section)
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let server = mcp
+    let server = servers
         .as_table_like_mut()
-        .ok_or_else(|| McpError::Config("[mcp] is not a table".into()))?
+        .ok_or_else(|| McpError::Config(format!("[{section}] is not a table")))?
         .entry(server_name)
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
     server
         .as_table_like_mut()
-        .ok_or_else(|| McpError::Config(format!("[mcp.{server_name}] is not a table")))?;
+        .ok_or_else(|| McpError::Config(format!("[{section}.{server_name}] is not a table")))?;
     server["enabled"] = toml_edit::value(enabled);
 
     if let Some(parent) = config_path.parent() {
@@ -430,6 +514,83 @@ pub fn persist_enabled(
     fs::write(config_path, doc.to_string())
         .map_err(|e| McpError::Config(format!("cannot write {}: {e}", config_path.display())))?;
     Ok(())
+}
+
+fn parse_document(text: &str) -> Result<DocumentMut, McpError> {
+    text.parse()
+        .map_err(|error| McpError::Config(format!("not valid TOML: {error}")))
+}
+
+/// The servers `[mcp]` of {text} declares, however the file writes them.
+pub fn declared_servers(text: &str) -> Result<Vec<String>, McpError> {
+    let doc = parse_document(text)?;
+    Ok(doc
+        .get(MCP_SECTION)
+        .and_then(Item::as_table_like)
+        .map(|servers| servers.iter().map(|(name, _)| name.to_owned()).collect())
+        .unwrap_or_default())
+}
+
+fn string_table(values: &HashMap<String, String>) -> InlineTable {
+    let mut sorted: Vec<_> = values.iter().collect();
+    sorted.sort();
+    sorted
+        .into_iter()
+        .map(|(key, value)| (key.as_str(), Value::from(value.as_str())))
+        .collect()
+}
+
+/// {text} with each of {servers} it does not declare yet added under `[mcp]`,
+/// and the names that were added. What is there stays as it was.
+pub fn add_servers(
+    text: &str,
+    servers: &[(String, RawTransport)],
+) -> Result<(String, Vec<String>), McpError> {
+    let mut doc = parse_document(text)?;
+    let section = doc.entry(MCP_SECTION).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let declared = section
+        .as_table_like_mut()
+        .ok_or_else(|| McpError::Config(format!("[{MCP_SECTION}] is not a table")))?;
+    let mut added = Vec::new();
+    for (name, transport) in servers {
+        if declared.contains_key(name) {
+            continue;
+        }
+        let mut table = Table::new();
+        table
+            .decor_mut()
+            .set_prefix(format!("\n{IMPORTED_COMMENT}\n"));
+        match transport {
+            RawTransport::Stdio(fields) => {
+                table.insert(
+                    "command",
+                    toml_edit::value(Array::from_iter(&fields.command)),
+                );
+                if !fields.environment.is_empty() {
+                    table.insert(
+                        "environment",
+                        toml_edit::value(string_table(&fields.environment)),
+                    );
+                }
+            }
+            RawTransport::Http(fields) => {
+                table.insert("url", toml_edit::value(&fields.url));
+                if !fields.headers.is_empty() {
+                    table.insert("headers", toml_edit::value(string_table(&fields.headers)));
+                }
+            }
+        }
+        declared.insert(name, Item::Table(table));
+        added.push(name.clone());
+    }
+    let text = doc.to_string();
+    toml::from_str::<McpConfig>(&text)
+        .map_err(|error| McpError::Config(format!("the merged file would not load: {error}")))?;
+    Ok((text, added))
 }
 
 fn read_config(path: &Path) -> Result<Option<McpConfig>, McpConfigError> {
@@ -473,6 +634,7 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const WINDOWS_ENV_KEY: &str = "ProgramFiles(x86)";
     const UNSET_HEADER_VAR: &str = "MAKIMA_TEST_MCP_UNSET_84421";
     const EMPTY_HEADER_VAR: &str = "MAKIMA_TEST_MCP_EMPTY_84421";
     const OAUTH_URL: &str = "https://mcp.acme.example.com/mcp";
@@ -518,6 +680,51 @@ mod tests {
 
     /// `mcp__` also starts Claude Code's spelling of a tool, which is for
     /// `--disallowed-tools` to sort out, not a reason to refuse the server.
+    fn copied(name: &str, environment: &[(&str, &str)]) -> (String, RawTransport) {
+        let environment = environment
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let fields = RawStdioFields {
+            command: vec![name.to_owned()],
+            environment,
+        };
+        (name.to_owned(), RawTransport::Stdio(fields))
+    }
+
+    fn stdio_of(config: &McpConfig, name: &str) -> RawStdioFields {
+        match &config.mcp[name].transport {
+            RawTransport::Stdio(fields) => fields.clone(),
+            RawTransport::Http(_) => panic!("expected stdio"),
+        }
+    }
+
+    #[test_case("[mcp.\"github\"]\ncommand = [\"g\"]\n" ; "quoted_name")]
+    #[test_case("[mcp]\ngithub = { command = [\"g\"] }\n" ; "inline_table")]
+    #[test_case("mcp.github.command = [\"g\"]\n" ; "dotted_keys")]
+    fn a_declared_server_is_not_added_twice(existing: &str) {
+        let servers = [
+            copied("github", &[]),
+            copied("fresh", &[(WINDOWS_ENV_KEY, "C:\\x")]),
+        ];
+        let (text, added) = add_servers(existing, &servers).unwrap();
+        assert_eq!(added, ["fresh"]);
+        let config: McpConfig = toml::from_str(&text).unwrap();
+        assert_eq!(stdio_of(&config, "github").command, ["g"]);
+        assert_eq!(
+            stdio_of(&config, "fresh").environment[WINDOWS_ENV_KEY],
+            "C:\\x"
+        );
+        let mut declared = declared_servers(&text).unwrap();
+        declared.sort();
+        assert_eq!(declared, ["fresh", "github"]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_toml_gets_no_servers() {
+        assert!(add_servers("[mcp\n", &[copied("a", &[])]).is_err());
+    }
+
     #[test]
     fn parse_server_accepts_the_name_mcp() {
         parse_server("mcp".into(), stdio_raw(&["echo"])).unwrap();
@@ -762,6 +969,67 @@ enabled = true
         assert_eq!(doc["mcp"]["srv"]["enabled"].as_bool(), Some(false));
         assert!(doc["mcp"]["srv"]["command"].is_array());
         assert_eq!(doc["mcp"]["srv"]["timeout"].as_integer(), Some(5000));
+    }
+
+    fn foreign_server(name: &str, program: &str) -> ForeignServer {
+        ForeignServer {
+            name: name.into(),
+            config: stdio_raw(&[program]),
+            origin: PathBuf::from("/other/mcp.json"),
+            project: false,
+        }
+    }
+
+    #[test]
+    fn inherited_servers_never_replace_configured_ones() {
+        let mut config: McpConfig =
+            toml::from_str("[mcp.srv]\ncommand = [\"mine\"]\nenabled = false\n").unwrap();
+        merge_inherited(
+            &mut config,
+            vec![
+                foreign_server("srv", "theirs"),
+                foreign_server("new", "theirs"),
+            ],
+        );
+        assert!(!config.mcp["srv"].enabled);
+        assert!(!config.inherited.contains("srv"));
+        assert!(config.mcp["new"].enabled);
+        assert!(config.inherited.contains("new"));
+        assert_eq!(config.origins["new"], PathBuf::from("/other/mcp.json"));
+    }
+
+    #[test]
+    fn a_toggled_off_inherited_server_stays_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(MCP_FILE);
+        write_enabled(&path, INHERITED_SECTION, "srv", false).unwrap();
+
+        let (mut config, errors) =
+            load_config_inner(dir.path(), Some(&path), ProjectConfig::discover(dir.path()));
+        assert!(errors.is_empty(), "{errors:?}");
+        merge_inherited(&mut config, vec![foreign_server("srv", "theirs")]);
+        assert!(!config.mcp["srv"].enabled);
+    }
+
+    #[test_case(false ; "off_by_default")]
+    #[test_case(true ; "plugins_inherit_mcp")]
+    fn other_agents_servers_come_only_when_inherited(inherit: bool) {
+        const THEIRS: &str = "theirs";
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join(".claude.json"),
+            format!(r#"{{ "mcpServers": {{ "{THEIRS}": {{ "command": "a" }} }} }}"#),
+        )
+        .unwrap();
+        let (config, errors) = load_config_with(
+            home.path(),
+            None,
+            ProjectConfig::discover(home.path()),
+            inherit.then_some(home.path()),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(config.mcp.contains_key(THEIRS), inherit);
+        assert_eq!(config.inherited.contains(THEIRS), inherit);
     }
 
     #[test]

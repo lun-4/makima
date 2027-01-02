@@ -75,7 +75,11 @@ function Questions({ here, ask: { id, questions } }: { here: Here; ask: Of<"ques
     const text = own[index]?.trim();
     return [...(chosen[index] ?? []), ...(text ? [text] : [])];
   });
-  const send = (answers: string[][] | null) => here.tell({ answer: { ask: id, answers } });
+  const [feedback, setFeedback] = useState("");
+  // As on the Review tab of makima: only where the answers are looked over before they are sent.
+  const hasReview = questions.length > 1 || (questions[0]?.takes_many ?? false);
+  const send = (answers: string[][] | null) =>
+    here.tell({ answer: { ask: id, answers, feedback: hasReview ? feedback : null } });
   const choose = (index: number, label: string, many: boolean) => {
     const before = chosen[index] ?? [];
     const now = before.includes(label) ? before.filter((other) => other !== label) : [...before, label];
@@ -131,6 +135,14 @@ function Questions({ here, ask: { id, questions } }: { here: Here; ask: Of<"ques
           </fieldset>
         );
       })}
+      {hasReview && (
+        <textarea
+          value={feedback}
+          placeholder="Feedback for the model (optional)"
+          aria-label="Feedback for the model"
+          onChange={(event) => setFeedback(event.target.value)}
+        />
+      )}
       <div className="choices">
         <button
           type="button"

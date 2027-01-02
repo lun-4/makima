@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 use crate::locations::{ENV_FILE, existing_global_file};
 use crate::project::{GatedFile, ProjectConfig};
 
+const DEFAULT_SEPARATOR: &str = ":-";
+
 /// Expand `${VAR}` references in a config value from the process environment.
-/// A variable that is unset OR set to empty fails with `Err(var)`, so callers
+/// A variable that is unset OR set to empty becomes the `default` of
+/// `${VAR:-default}`. Without one it fails with `Err(var)`, so callers
 /// reject the whole value instead of sending a partially expanded one (e.g.
 /// `Bearer ` with nothing after it). An unterminated `${` passes through
 /// literally; there is no escape syntax for a literal `${`.
@@ -19,9 +22,13 @@ pub fn expand_env(value: &str) -> Result<String, String> {
         let after = &rest[start + 2..];
         match after.find('}') {
             Some(end) => {
-                let var = &after[..end];
-                match std::env::var(var) {
-                    Ok(v) if !v.is_empty() => out.push_str(&v),
+                let (var, default) = match after[..end].split_once(DEFAULT_SEPARATOR) {
+                    Some((var, default)) => (var, Some(default)),
+                    None => (&after[..end], None),
+                };
+                match (std::env::var(var), default) {
+                    (Ok(v), _) if !v.is_empty() => out.push_str(&v),
+                    (_, Some(default)) => out.push_str(default),
                     _ => return Err(var.to_string()),
                 }
                 rest = &after[end + 1..];
@@ -124,9 +131,18 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::locations::PROJECT_DIR;
+
+    #[test_case("a ${MAKIMA_UNSET_VAR:-b} c", Ok("a b c") ; "default_fills_an_unset_variable")]
+    #[test_case("${MAKIMA_UNSET_VAR:-}", Ok("") ; "empty_default")]
+    #[test_case("${MAKIMA_UNSET_VAR}", Err("MAKIMA_UNSET_VAR") ; "unset_without_default")]
+    fn expand_env_defaults(input: &str, expected: Result<&str, &str>) {
+        let expanded = expand_env(input);
+        assert_eq!(expanded.as_deref().map_err(String::as_str), expected);
+    }
 
     #[test]
     fn env_file_precedence() {

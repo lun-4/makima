@@ -623,6 +623,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         providers,
         plugin_rules,
         project_config,
+        inherit_mcp,
         commands,
         command_registry,
         session_options,
@@ -658,6 +659,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
     let mcp_handle = smol::block_on(start_mcp(
         &cwd,
         project_config.clone(),
+        inherit_mcp,
         command_registry.clone(),
         &config.disabled_tools,
     ));

@@ -112,13 +112,14 @@ A thread looks like a session of `makima`, with the commands, permissions and pl
 |---|---|
 | `Alt+Q` | Back to the threads. Whatever the thread does goes on |
 | `Esc` twice | Go back to an earlier prompt, when the agent rests |
+| `Ctrl+R` | The prompts you sent earlier on the machine of the thread. `Enter` puts one into the input, and `Ctrl+D` twice deletes it. What you were writing comes back after the newest, with its images. Images without a text stay with the prompt |
 | `Ctrl+T` | Show the plan, or hide it |
 | `Ctrl+O` | Edit the plan |
 | `Ctrl+F` | Search in the thread |
 | `Shift` + mouse wheel | Moves a plugin window sideways that has more to the side. Everything else scrolls as usual |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
 
-The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. To search, use the search of the browser. The app has none.
+The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. The browser keeps `Ctrl+R` for itself, so there `/history` lists the earlier prompts, and the app has **Earlier prompts** in the menu of the thread. Once you chose one there, **Back to the draft** above the input brings back what you were writing. To search, use the search of the browser. The app has none.
 
 A few things are different from a session:
 
