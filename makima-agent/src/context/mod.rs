@@ -182,9 +182,14 @@ impl ContextBinding {
         policy: ContextPolicy,
     ) -> Result<(Arc<RootContext>, ContextUpdate), StateError> {
         let observed = collect_sources(instructions, slots, slots_complete)?;
-        let (effective, changes, notice) =
-            self.recorded
-                .reconcile(observed, slots_complete, policy, self.access.target)?;
+        let unknown = unanswered_keys(slots)?;
+        let (effective, changes, notice) = self.recorded.reconcile(
+            observed,
+            &unknown,
+            slots_complete,
+            policy,
+            self.access.target,
+        )?;
         let effective = RootContext {
             slots: Arc::new(ResolvedSlots::clone(&effective.slots).with_texts_of(slots)),
             ..effective
@@ -415,10 +420,14 @@ impl RecordedContext {
     fn reconcile(
         &self,
         observed: Vec<(Source, Option<String>)>,
+        unknown: &BTreeSet<String>,
         slots_complete: bool,
         policy: ContextPolicy,
         root: AgentId,
     ) -> Result<(RootContext, Vec<JournalChange>, bool), StateError> {
+        let unknown_or_uncollected = |source: &Source| -> Result<bool, StateError> {
+            Ok(source.is_from_plugins() && (!slots_complete || unknown.contains(&source.key()?)))
+        };
         let keys: Vec<_> = observed
             .iter()
             .map(|(source, _)| source.key())
@@ -440,14 +449,10 @@ impl RecordedContext {
                     .filter(|(_, content)| content.is_some())
                     .map(|(source, _)| source.clone())
                     .collect();
-                if !slots_complete {
-                    next.manifest.sources.extend(
-                        self.manifest
-                            .sources
-                            .iter()
-                            .filter(|source| source.is_from_plugins())
-                            .cloned(),
-                    );
+                for source in &self.manifest.sources {
+                    if unknown_or_uncollected(source)? {
+                        next.manifest.sources.push(source.clone());
+                    }
                 }
                 next.manifest.seen_observations.clear();
             }
@@ -469,8 +474,7 @@ impl RecordedContext {
                     }
                 }
                 for (key, source) in &old {
-                    if (slots_complete || !source.is_from_plugins()) && !observed_keys.contains(key)
-                    {
+                    if !unknown_or_uncollected(source)? && !observed_keys.contains(key) {
                         notice |= next.observe(Observation::Source {
                             key,
                             observed: None,
@@ -550,6 +554,24 @@ impl RecordedContext {
 
 fn escape_key_component(component: &str) -> String {
     component.replace('%', "%25").replace(':', "%3A")
+}
+
+/// The keys of the hints that never answered, whose recorded content
+/// stands and which are never taken as gone.
+fn unanswered_keys(slots: &ResolvedSlots) -> Result<BTreeSet<String>, StateError> {
+    slots
+        .unanswered()
+        .iter()
+        .map(|source| {
+            Source::Prompt {
+                prompts: Vec::new(),
+                slot: source.slot.to_string(),
+                plugin: source.plugin.to_string(),
+                name: source.name.to_string(),
+            }
+            .key()
+        })
+        .collect()
 }
 
 fn collect_sources(

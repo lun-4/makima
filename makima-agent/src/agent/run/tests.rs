@@ -33,7 +33,9 @@ use crate::agent::{
 };
 use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
-use crate::mcp::test_support::{gated_session, stub_upfront_session_with_result};
+use crate::mcp::test_support::{
+    gated_session, stub_session_with_result, stub_upfront_session_with_result,
+};
 use crate::mcp::tool_names;
 use crate::permissions::PermissionManager;
 use crate::prompt::test_support::{
@@ -5748,9 +5750,11 @@ fn a_prefix_recorded_in_a_mode_with_fewer_tools_keeps_the_others() {
 }
 
 /// An MCP tool in the recorded list whose server went away is refused as
-/// not there right now, since the server may come back.
-#[test]
-fn a_recorded_mcp_tool_whose_server_left_is_away() {
+/// not there right now, since the server may come back. One that is only
+/// deferred now, as more tools came, is still bound and runs.
+#[test_case(false ; "server_left")]
+#[test_case(true ; "deferred_but_runs")]
+fn a_recorded_mcp_tool_whose_server_left_is_away(deferred: bool) {
     smol::block_on(async {
         let provider = MockProvider::replying_then(
             vec![
@@ -5761,22 +5765,79 @@ fn a_recorded_mcp_tool_whose_server_left_is_away() {
         );
         let mut history = History::new(Vec::new());
         let slot = PrefixSlot::default();
-        let connected =
-            stub_upfront_session_with_result(&[(MCP_QUALIFIED_PROBE, MCP_PROBE)], MCP_RESULT);
-        for mcp in [Some(connected), None] {
-            prefixed_turn(&provider, &mut history, &slot, &[KEPT_TOOL], move |agent| {
-                agent.mcp = mcp;
-            })
-            .await;
+        let tools = [(MCP_QUALIFIED_PROBE, MCP_PROBE)];
+        let connected = stub_upfront_session_with_result(&tools, MCP_RESULT);
+        let later = deferred.then(|| stub_session_with_result(&tools, MCP_RESULT));
+        let mut posted = 0;
+        for mcp in [Some(connected), later] {
+            let events =
+                prefixed_turn(&provider, &mut history, &slot, &[KEPT_TOOL], move |agent| {
+                    agent.mcp = mcp;
+                })
+                .await;
+            posted += tools_changed_notices(&events);
         }
         let requests: Vec<Captured> = provider.requests.drain().collect();
         assert!(tool_names(&requests[0].tools).contains(&MCP_WIRE_PROBE));
-        assert_eq!(requests[1].tools, requests[0].tools);
+        let first = tool_names(&requests[0].tools);
+        assert_eq!(tool_names(&requests[1].tools)[..first.len()], first[..]);
         let away = format!("{AWAY_TOOL_REFUSAL} {AWAY_TOOL_TEXT}");
-        assert_eq!(
-            tool_results(requests.last().unwrap()),
-            [(away.as_str(), true)]
+        let (result, refused) = if deferred {
+            (MCP_RESULT, false)
+        } else {
+            (away.as_str(), true)
+        };
+        assert_eq!(tool_results(requests.last().unwrap()), [(result, refused)]);
+        assert_eq!(posted, usize::from(!deferred));
+    });
+}
+
+/// `tool_search` lists the tools still deferred, so its schema changes with
+/// each load and it leaves the offered tools once all are loaded. Neither
+/// is a change to tell of, and it still runs.
+#[test]
+fn loading_a_tool_through_tool_search_is_no_tool_change() {
+    smol::block_on(async {
+        let search = |id: &str| StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    crate::mcp::TOOL_SEARCH_TOOL_NAME,
+                    serde_json::json!({ "query": MCP_WIRE_PROBE }),
+                )],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let provider = MockProvider::replying_then(
+            vec![
+                search("t1"),
+                search("t2"),
+                text_response(StopReason::EndTurn),
+            ],
+            || text_response(StopReason::EndTurn),
         );
+        let mut history = History::new(Vec::new());
+        let session = stub_session_with_result(&[(MCP_QUALIFIED_PROBE, MCP_PROBE)], MCP_RESULT);
+        let events = prefixed_turn(
+            &provider,
+            &mut history,
+            &PrefixSlot::default(),
+            &[KEPT_TOOL],
+            move |agent| {
+                agent.mcp = Some(session);
+            },
+        )
+        .await;
+        assert_eq!(tools_changed_notices(&events), 0);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert!(tool_names(&requests[0].tools).contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
+        assert!(tool_names(&requests[1].tools).contains(&MCP_WIRE_PROBE));
+        let results = tool_results(requests.last().unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, is_error)| !is_error), "{results:?}");
     });
 }
 

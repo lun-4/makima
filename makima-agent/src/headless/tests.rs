@@ -10,8 +10,12 @@ use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::agent::test_support::{Captured, MockProvider};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
-use crate::prompt::test_support::{with_test_prompts, with_test_template};
-use crate::prompt::{FailedLoad, NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD, SlotEntry, TextId};
+use crate::prompt::test_support::{
+    TEST_PLUGIN, TEST_TEMPLATE, test_template, with_test_prompts, with_test_template,
+};
+use crate::prompt::{
+    FailedLoad, NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD, SlotEntry, TemplateEntry, TextId,
+};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::session::{SessionEvent, SessionSubscription};
@@ -1078,11 +1082,13 @@ fn a_failed_template_plugin_refuses_a_turn_with_an_empty_prompt(registered: bool
 }
 
 /// The date, folder and platform are values of the system prompt only
-/// with the environment section that names them: a session whose prompts
-/// plugin is gone is told nothing of a folder its prompt never named.
-#[test_case(false; "without_the_environment_text")]
-#[test_case(true; "with_the_environment_text")]
-fn environment_values_are_framed_with_their_text(environment: bool) {
+/// with the environment section or the default template that names them:
+/// a session whose prompts plugin is gone is told nothing of a folder its
+/// prompt never named.
+#[test_case(false, false; "without_the_environment_text")]
+#[test_case(true, false; "with_the_environment_text")]
+#[test_case(false, true; "named_by_the_template")]
+fn environment_values_are_framed_with_their_text(environment: bool, in_template: bool) {
     const ENVIRONMENT_TEXT: &str = "- Working directory: {cwd}";
     let prompt = SystemPrompt {
         override_text: None,
@@ -1092,6 +1098,19 @@ fn environment_values_are_framed_with_their_text(environment: bool) {
     let mut slots = with_test_template();
     if environment {
         slots.set_text(TextId::Environment, Arc::from(ENVIRONMENT_TEXT));
+    }
+    if in_template {
+        let mut template = test_template();
+        template.text.push_str(ENVIRONMENT_TEXT);
+        slots = ResolvedSlots::default();
+        slots.add_template(
+            Arc::from(TEST_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                template: Arc::new(template),
+            },
+            true,
+        );
     }
     let frame = |cwd: &str| {
         prompt.frame(
@@ -1103,7 +1122,10 @@ fn environment_values_are_framed_with_their_text(environment: bool) {
             &slots,
         )
     };
-    assert_eq!(frame(ADMITTED_CWD) != frame(CHANGED_CWD), environment);
+    assert_eq!(
+        frame(ADMITTED_CWD) != frame(CHANGED_CWD),
+        environment || in_template
+    );
 }
 
 #[test_case(false; "owned_waits_and_shuts_mcp_down")]

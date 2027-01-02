@@ -32,9 +32,10 @@ use serde_json::Value;
 use super::request_inputs::{RequestInputs, mode_lists};
 use crate::AgentMode;
 use crate::agent::Instructions;
+use crate::mcp::TOOL_SEARCH_TOOL_NAME;
 use crate::prompt::{ResolvedSlots, render_slot};
 use crate::template::Vars;
-use crate::tools::TOOL_NAME_FIELD;
+use crate::tools::{TOOL_NAME_FIELD, ToolFilter, TurnToolRoute};
 
 pub const NOTE_PREFIX: &str = "[system] ";
 pub const REQUEST_PREFIX_SOURCE: &str = "makima/request-prefix";
@@ -261,10 +262,14 @@ impl RequestPrefix {
     /// The tools this prefix names that do not run, each with why: those
     /// that {mode_tools} leave out are outside the mode, and of the others
     /// those that {fresh}, which no mode filtered, no longer offers left.
+    /// A tool that joined live runs while its binding resolves and {filter}
+    /// lets it through, though {fresh} may not list it: an MCP tool that
+    /// is deferred now, or `tool_search` once nothing is left to load.
     pub(crate) fn withheld(
         &self,
         fresh: &RequestInputs,
         mode_tools: Option<&[String]>,
+        filter: &ToolFilter,
     ) -> WithheldTools {
         let offered = tool_digests(&fresh.schemas);
         self.tools
@@ -275,6 +280,9 @@ impl RequestPrefix {
                 } else if offered.contains_key(name) {
                     return None;
                 } else if self.live.contains(name) {
+                    if live_binding_runs(fresh, name, filter) {
+                        return None;
+                    }
                     Withheld::Away
                 } else {
                     Withheld::Retired
@@ -288,11 +296,13 @@ impl RequestPrefix {
     /// this prefix's in a way the user was not told of yet: tools that
     /// left, new ones that only a rebuild brings, or recorded ones whose
     /// schema changed. Tools the mode leaves out come back with the mode,
-    /// so they are no change.
+    /// so they are no change, and neither is `tool_search`, whose schema
+    /// lists the tools still deferred and so changes with each load.
     pub(crate) fn untold_tool_change(
         &self,
         fresh: &RequestInputs,
         mode_tools: Option<&[String]>,
+        filter: &ToolFilter,
     ) -> bool {
         let offered = tool_digests(&fresh.schemas);
         let waiting = fresh
@@ -308,7 +318,7 @@ impl RequestPrefix {
             .collect();
         let change = ToolChange {
             retired: self
-                .withheld(fresh, mode_tools)
+                .withheld(fresh, mode_tools, filter)
                 .into_iter()
                 .filter(|(_, why)| *why != Withheld::OutsideMode)
                 .map(|(name, _)| name)
@@ -317,7 +327,10 @@ impl RequestPrefix {
             changed: self
                 .tools
                 .iter()
-                .filter(|(name, digest)| offered.get(*name).is_some_and(|now| now != *digest))
+                .filter(|(name, digest)| {
+                    offered.get(*name).is_some_and(|now| now != *digest)
+                        && !matches!(fresh.bindings.get(name), Some(TurnToolRoute::ToolSearch))
+                })
                 .map(|(name, _)| name.clone())
                 .collect(),
         };
@@ -472,6 +485,16 @@ fn section(key: &str, value: &str) -> String {
         format!("\n\n{key}:\n{value}")
     } else {
         format!("\n\n{key}: {value}")
+    }
+}
+
+/// Whether the tool {name}, which joined live, still runs under {fresh}
+/// and {filter}.
+fn live_binding_runs(fresh: &RequestInputs, name: &str, filter: &ToolFilter) -> bool {
+    match fresh.bindings.get(name) {
+        Some(TurnToolRoute::Mcp(binding)) => filter.matches_mcp(binding.qualified_name()),
+        Some(TurnToolRoute::ToolSearch) => filter.matches_mcp(TOOL_SEARCH_TOOL_NAME),
+        _ => false,
     }
 }
 
@@ -810,14 +833,18 @@ mod tests {
     fn a_tool_change_is_told_once_per_new_list() {
         let prefix = prefix(&PromptFrame::default(), &[KEPT_TOOL, DROPPED_TOOL]);
         let changed = inputs(&[KEPT_TOOL]);
-        assert!(prefix.untold_tool_change(&changed, None));
-        assert!(!prefix.untold_tool_change(&changed, None));
+        assert!(prefix.untold_tool_change(&changed, None, &ToolFilter::All));
+        assert!(!prefix.untold_tool_change(&changed, None, &ToolFilter::All));
         assert_eq!(
-            prefix.withheld(&changed, None),
+            prefix.withheld(&changed, None, &ToolFilter::All),
             WithheldTools::from([(DROPPED_TOOL.to_owned(), Withheld::Retired)])
         );
-        assert!(!prefix.untold_tool_change(&inputs(&[KEPT_TOOL, DROPPED_TOOL]), None));
-        assert!(prefix.untold_tool_change(&changed, None));
+        assert!(!prefix.untold_tool_change(
+            &inputs(&[KEPT_TOOL, DROPPED_TOOL]),
+            None,
+            &ToolFilter::All
+        ));
+        assert!(prefix.untold_tool_change(&changed, None, &ToolFilter::All));
     }
 
     /// A tool the mode leaves out is refused as outside the mode, and comes
@@ -830,9 +857,9 @@ mod tests {
         let prefix = prefix(&PromptFrame::default(), &[offered, DROPPED_TOOL]);
         let mode_tools = [listed.to_owned()];
         let every_mode = inputs(&[offered, DROPPED_TOOL]);
-        assert!(!prefix.untold_tool_change(&every_mode, Some(&mode_tools)));
+        assert!(!prefix.untold_tool_change(&every_mode, Some(&mode_tools), &ToolFilter::All));
         assert_eq!(
-            prefix.withheld(&every_mode, Some(&mode_tools)),
+            prefix.withheld(&every_mode, Some(&mode_tools), &ToolFilter::All),
             WithheldTools::from([(DROPPED_TOOL.to_owned(), Withheld::OutsideMode)])
         );
     }
@@ -847,9 +874,9 @@ mod tests {
             ])
         };
         let before = RequestPrefix::new(&described(FIRST_DATE), &PromptFrame::default(), None);
-        assert!(!before.untold_tool_change(&described(FIRST_DATE), None));
-        assert!(before.untold_tool_change(&described(SECOND_DATE), None));
-        assert!(!before.untold_tool_change(&described(SECOND_DATE), None));
+        assert!(!before.untold_tool_change(&described(FIRST_DATE), None, &ToolFilter::All));
+        assert!(before.untold_tool_change(&described(SECOND_DATE), None, &ToolFilter::All));
+        assert!(!before.untold_tool_change(&described(SECOND_DATE), None, &ToolFilter::All));
         let after = RequestPrefix::new(&described(SECOND_DATE), &PromptFrame::default(), None);
         let text = after
             .tool_note(&before)

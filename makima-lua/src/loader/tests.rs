@@ -2472,10 +2472,12 @@ fn callback_returning_nil_contributes_nothing() {
     assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
-#[test_case("nil"; "nil_result")]
-#[test_case("42"; "non_string_result")]
-#[test_case("error('missing callback result')"; "callback_failure")]
-fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str) {
+/// A callback that answers `nil` is observed with nothing, and one that
+/// fails before it ever answered is unanswered; either keeps its identity.
+#[test_case("nil", true; "nil_result")]
+#[test_case("42", false; "non_string_result")]
+#[test_case("error('missing callback result')", false; "callback_failure")]
+fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str, answers: bool) {
     const PLUGIN: &str = "observed";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
@@ -2494,10 +2496,16 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
         "#
         )
     };
+    let seen = |slots: &ResolvedSlots| {
+        let mut seen = slots.unanswered().to_vec();
+        seen.extend(slots.sources().iter().cloned());
+        seen
+    };
     host.load_source(PLUGIN, &source(missing, "")).unwrap();
     let absent = host.event_handle().collect_prompt_slots();
     assert_eq!(contents(&absent, SYSTEM, TOOL_USAGE), [SECOND]);
-    let observations = absent.sources();
+    assert_eq!(absent.fully_observed(), answers);
+    let observations = seen(&absent);
     assert_eq!(observations.len(), 3);
     assert_eq!(observations[0].content, None);
     assert_eq!(observations[1].content, None);
@@ -2523,8 +2531,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
     .unwrap();
     let missing_again = host.event_handle().collect_prompt_slots();
     assert_eq!(
-        missing_again
-            .sources()
+        seen(&missing_again)
             .iter()
             .filter(|entry| *entry.slot == *TOOL_USAGE)
             .map(key)
