@@ -52,6 +52,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_BATCH_CALL_ID: &str = "tool-batch-call";
 const TOOL_BATCH_TOOL: &str = "absent_tool";
 const EXPLICIT_RESPONSE: &str = "visible explicit response";
+const PROMPTS_PLUGIN: &str = "prompts";
+const PLUGIN_INIT: &str = "init.lua";
 
 /// {future}, or a panic with `context()` once `TEST_TIMEOUT` passes: a guard
 /// against hangs, never a wait.
@@ -2051,7 +2053,12 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
             let instruction_path = directory.path().join(INSTRUCTION_FILE);
             smol::fs::write(&instruction_path, RECORDED).await.unwrap();
             let canonical_path = instruction_path.canonicalize().unwrap();
-            let (backend, mut events) = BackendFixture::at(directory.path().to_path_buf());
+            let host =
+                makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
+            host.load_source(PROMPTS_PLUGIN, BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap())
+                .unwrap();
+            let (mut backend, mut events) = BackendFixture::at(directory.path().to_path_buf());
+            backend.options.prompt_slots = host.event_handle().prompt_slot_source();
             let (requests_tx, requests) = flume::bounded(1);
             let (release, released) = flume::bounded(1);
             let mut config = stub_policy()
@@ -2112,8 +2119,9 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     )
                     .unwrap();
                     assert_ne!(manager.generation(), generation);
-                    let (backend, resumed_events) =
+                    let (mut backend, resumed_events) =
                         BackendFixture::at(directory.path().to_path_buf());
+                    backend.options.prompt_slots = host.event_handle().prompt_slot_source();
                     events = resumed_events;
                     root = manager
                         .ensure_resident_with(root_id, |_| async {
