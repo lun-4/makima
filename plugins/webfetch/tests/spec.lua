@@ -169,6 +169,18 @@ for _, c in ipairs(MARKDOWN_VIEW_CASES) do
   end)
 end
 
+-- A view of one table per line of this would exhaust the plugin VM's memory.
+local NEWLINE_HEAVY_BYTES = 5 * 1024 * 1024
+
+case("markdown_view_of_a_newline_heavy_response", function()
+  local result, calls = drawing_markdown(nil, function()
+    local page = { status = 200, content_type = "text/markdown", body = string.rep("\n", NEWLINE_HEAVY_BYTES) }
+    return fetch({ url = URL }, page)
+  end)
+  eq(calls, 1)
+  eq(#result.llm_output, NEWLINE_HEAVY_BYTES)
+end)
+
 for _, c in ipairs({
   { name = "markdown", state = { markdown = true }, want = 1 },
   { name = "plain", state = nil, want = 0 },

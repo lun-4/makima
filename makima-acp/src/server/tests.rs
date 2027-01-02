@@ -6591,6 +6591,50 @@ fn a_switched_model_leads_the_models_of_the_next_session(by_option: bool) {
     });
 }
 
+/// A switch over ACP puts the model first in the models of its own session:
+/// in the answer to the option, and in what the client hears after a command.
+#[test_case(true ; "config_option")]
+#[test_case(false ; "model_command")]
+fn a_switched_model_leads_the_models_of_its_own_session(by_option: bool) {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+        let id = session
+            .srv
+            .session
+            .as_ref()
+            .unwrap()
+            .handle
+            .session_id
+            .to_string();
+        let switched = (
+            OTHER_SPEC.to_owned(),
+            vec![OTHER_SPEC.to_owned(), CURRENT_SPEC.to_owned()],
+        );
+
+        if by_option {
+            let request = serde_json::json!({
+                "params": { "sessionId": id, "configId": MODEL_OPTION_ID, "value": OTHER_SPEC }
+            });
+            let response = handle_set_config(&mut session.srv, &request).await.unwrap();
+            let AgentResponse::SetSessionConfigOptionResponse(response) = response else {
+                panic!("expected config option response");
+            };
+            let options = serde_json::to_value(&response.config_options).unwrap();
+            assert_eq!(offered_models(&options), Some(switched));
+        } else {
+            let command = format!("/model \"{OTHER_SPEC}\"");
+            let request = RequestId::Number(MODEL_COMMAND_REQUEST);
+            dispatch_prompt(&mut session.srv, &command, false, &request)
+                .await
+                .unwrap();
+            while updated_models(&session.out_rx).await != switched {}
+        }
+        close_session(&mut session.srv).await;
+    });
+}
+
 #[test]
 fn lost_credentials_shrink_the_client_catalog() {
     smol::block_on(async {

@@ -516,7 +516,7 @@ impl Home {
 
     fn copy_text(&mut self, text: &str) {
         match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Copied) => self.say("Copied"),
+            Ok(CopyResult::Copied | CopyResult::Sent) => self.say("Copied"),
             Ok(CopyResult::Noop) => {}
             Err(error) => self.complain(error),
         }
