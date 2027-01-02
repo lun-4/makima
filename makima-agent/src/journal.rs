@@ -785,6 +785,9 @@ pub(crate) struct JournalState {
     feeds: Vec<flume::Sender<Arc<JournalSessionRecord>>>,
     /// Of the drafts that were written last, by whichever client.
     given_images: VecDeque<GivenImages>,
+    /// US dollars spent since this process opened the session. The usage in
+    /// the snapshot also has what earlier runs spent.
+    run_cost: f64,
     /// The store does not have this session, and gets it, with everything in
     /// `unwritten`, once it has content.
     held: bool,
@@ -1088,6 +1091,7 @@ impl Default for SessionJournal {
                 compaction_watchers: Vec::new(),
                 feeds: Vec::new(),
                 given_images: VecDeque::new(),
+                run_cost: 0.0,
                 held: false,
             }),
             writer_error: Mutex::default(),
@@ -1543,8 +1547,13 @@ impl SessionJournal {
         self.lock().ready.usage.cost
     }
 
+    pub(crate) fn run_cost(&self) -> f64 {
+        self.lock().run_cost
+    }
+
     pub(crate) fn record_usage(&self, model: &ModelId, tokens: TokenUsage, cost: Option<f64>) {
         let mut state = self.lock();
+        state.run_cost += cost.unwrap_or_default();
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         let usage = Arc::make_mut(&mut snapshot.usage);

@@ -722,6 +722,10 @@ fn plan(scenario: &'static str) -> Talk {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has homes below /private/tmp, and the row of a plan with a long name is then longer than the lists, which were written with homes in /tmp"
+)]
 fn a_plan() {
     let mut talk = plan("plan");
     for _ in 0..2 {
@@ -732,6 +736,10 @@ fn a_plan() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS has homes below /private/tmp, and the row of a plan with a long name is then longer than the lists, which were written with homes in /tmp"
+)]
 fn a_plan_in_a_new_session() {
     let mut talk = plan("plan-anew");
     talk.tui.type_keys(DOWN);
@@ -746,6 +754,8 @@ pub(super) fn looks_back(tui: &mut Tui) {
     const CHOICE: &str = "Current context";
     const REFUSED: &str = "the agent is not idle";
     let is_refused = Cell::new(true);
+    // An answer is on screen before its turn ends, and until then the keys would stop the turn.
+    tui.wait_for_frame(WORKS, false);
     while is_refused.get() {
         tui.type_keys(ESCAPE_TWICE);
         tui.wait_until("what to go back to", |frame| {

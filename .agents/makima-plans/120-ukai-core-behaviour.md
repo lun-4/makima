@@ -9,12 +9,13 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **enrol-1** A code is found anywhere in a text: alone, in an address, in a command.
 - **enrol-2** A text without a code says so, and one of an older makima says to update that. *W only keeps the button off.*
 - **enrol-3** The key for a code is made once, and stored before the first dial. The same code goes with the same key again, also after a restart: the machine may have let it in without us hearing of it. Nothing counts as enrolled before both sides welcomed each other.
-- **enrol-4** Hello, hello, welcome, welcome. This device says that it only asks (`client_only`). A refusal is shown in the words of the machine.
-- **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update. A machine from before version 3 gets nothing but that: it cannot check what the others sign.
+- **enrol-4** Hello, hello, welcome, welcome. This device signs once, with the key that it makes for an enrollment, that it only asks (`client_only`), and its hello carries that. A refusal is shown in the words of the machine.
+- **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update. A machine from before version 4 gets nothing but that: it cannot check what the others sign.
 - **enrol-6** Once let in, it connects by itself.
-- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version from 3 on, which is good for nothing else.
+- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version from 4 on, which is good for nothing else.
 - **enrol-8** To forget deletes the key and everything known, and dials nobody.
 - **enrol-9** Tabs of a browser are one device. What one tab forgets, the others forget, and none writes the key back. When it becomes another device, they go on as that one. *New.*
+- **enrol-10** A browser that a daemon served and that forgets its token ends its login there first, and hangs up once the daemon says that it did. When the daemon is not reached or refuses, a notice that stays says that the login still lets it in there, and how to end it. When the daemon hangs up or does not say so within 10 s, the notice says that it may still. A browser that is logged in and uses a login code names the token that it had, and the daemon ends that login. *New.*
 
 ## Link
 
@@ -98,7 +99,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Asks
 
 - **asks-1** A permission shows tool and scopes. Each command is by itself, whatever lines it has, and the rest of a long line does not look like the next one. Letters that take no room, turn the order around or control a terminal are written out, as `<U+202E>`. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
-- **asks-2** Questions are read whatever their shape. They can be dismissed.
+- **asks-2** Questions are read whatever their shape. They can be dismissed. A message that the user writes goes with the answers, without the space around it, and not at all when it is blank or the questions were dismissed.
 - **asks-3** A refused login waits until the user says that it was renewed.
 - **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
 - **asks-5** Withdrawn: it goes without a word.
@@ -163,6 +164,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 - **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
+- **history-3** The pictures of a draft with a text go aside with it while an earlier message is in the field, also those that are still read, and come back with it. `Unrecall` brings the draft back from any earlier message, and the draft says when there is one (`is_earlier`). Pictures without a text stay in the field, and go with the earlier message. Who changes the earlier message leaves the text of the draft, and its pictures come back into the field.
+- **history-4** A screen without windows of plugins shows the list of the worker's machine as a dialog (`History`), the newest first. `/history` itself is left out. A choice is in the field as in history-2. One that is deleted is gone from the list and from the history of that machine, and the other clients of that thread hear of it, and drop it from an open list too. Clients of other threads on that machine see it when they next read the history. A deletion that fails reads the list again. A list that the client cannot read, from a worker of an older build, closes the dialog with a notice. A client of an older build reads no entry of the list that has ids: it has no history then, and only logs it. *A had no list.*
 
 ## Slash commands
 

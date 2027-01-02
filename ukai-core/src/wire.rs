@@ -76,7 +76,8 @@ pub(crate) enum PeerSaid<'a> {
         name: &'a str,
         secret: Option<&'a str>,
         contracts: BTreeMap<String, ()>,
-        client_only: bool,
+        /// What this device signed that it is, for whoever lets it in.
+        kind: Option<&'a SignedEntry>,
     },
     Welcome {},
     Digest {
@@ -93,6 +94,22 @@ record! {
         pub(crate) key: RawRef<'a>,
         pub(crate) author: Cow<'a, str>,
         pub(crate) stamp: Stamp,
+        /// Of two that a node said it is, both stay.
+        pub(crate) body: RawRef<'a>,
+    }
+}
+
+tagged! {
+    /// Of `ukai_directory::Key`, as far as this client tells them apart.
+    pub(crate) enum EntryKey by "kind" {
+        "kind" => Kind,
+    }
+}
+
+tagged! {
+    /// Of `ukai_directory::Body`, as far as this client tells them apart.
+    pub(crate) enum EntryBody by "type" {
+        "kind" => Kind { client_only: bool },
     }
 }
 
@@ -114,6 +131,7 @@ pub(crate) const ROUTE: &str = "_ukai/threads/route";
 pub(crate) const START: &str = "_ukai/threads/start";
 pub(crate) const IMPACT_OF: &str = "_ukai/nodes/impact";
 pub(crate) const REVOKE: &str = "_ukai/nodes/revoke";
+pub(crate) const END_LOGIN: &str = "_ukai/web/end_login";
 /// Of `Placement`.
 pub(crate) const WILL_COPY: &str = "will_copy";
 /// Of `Ask`.
@@ -322,6 +340,12 @@ pub(crate) struct StartOf<'a> {
     pub(crate) thread: &'a NewThread,
 }
 
+/// `None` is the login of the browser that asks.
+#[derive(Serialize)]
+pub(crate) struct EndLoginOf<'a> {
+    pub(crate) login: Option<&'a str>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct PlanOf<'a> {
     pub(crate) project: &'a str,
@@ -472,6 +496,12 @@ mod tests {
             decline_revocations: Vec::new(),
         };
         "a_revocation"
+    )]
+    #[test_case(
+        END_LOGIN,
+        &EndLoginOf { login: None },
+        &Request::EndBrowserLogin { login: None };
+        "an_own_login_that_ends"
     )]
     fn requests_are_those_of_the_protocol(
         method: &str,
@@ -704,7 +734,7 @@ mod tests {
         assert_read(&[written], vec![expected]);
     }
 
-    #[test_case(json!({ "type": "welcome", "device_token": TOKEN }), PeerHeard::Welcome ; "a_welcome")]
+    #[test_case(json!({ "type": "welcome" }), PeerHeard::Welcome ; "a_welcome")]
     #[test_case(json!({ "type": "digest", "digest": [[{ "kind": "node" }, NODE, {}]] }), PeerHeard::Digest ; "a_digest")]
     #[test_case(json!({ "type": NAME, "digest": [] }), PeerHeard::Unknown ; "something_new")]
     fn a_machine_is_understood(said: serde_json::Value, expected: PeerHeard) {

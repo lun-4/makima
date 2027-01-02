@@ -443,9 +443,17 @@ makima.api.register_tool({
     if timeout_secs then
       view:append({ { "Timed out after " .. timeout_secs .. "s", "dim" } })
     elseif is_error then
-      local body, code = output:match("^(.-)\nExit code: (%d+)$")
+      local body, code = output:match("^(.-)\nExit code: (%-?%d+)$")
       if body then
         view:append_text(body)
+      else
+        code = output:match("^Exit code: (%-?%d+)$")
+        if code then
+          view:clear()
+          view:append({ { "No output", "dim" } })
+        end
+      end
+      if code then
         view:append({ { "Exit code: " .. code, "dim" } })
       else
         view:append_text(output)

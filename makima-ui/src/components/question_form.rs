@@ -337,7 +337,6 @@ pub struct QuestionForm {
     cursor: usize,
     editor: TextBuffer,
     feedback: TextBuffer,
-    takes_feedback: bool,
     viewport: Viewport,
     /// What the last draw put where. Dropped on every change, so a click never
     /// acts on rows that moved.
@@ -369,19 +368,10 @@ impl QuestionForm {
             cursor: 0,
             editor: TextBuffer::new(String::new()),
             feedback: TextBuffer::new(String::new()),
-            takes_feedback: true,
             viewport: Viewport::default(),
             targets: Vec::new(),
             scrollbar: None,
         })
-    }
-
-    /// For who cannot pass the feedback on, so that nobody types it in vain.
-    pub fn without_feedback(self) -> Self {
-        Self {
-            takes_feedback: false,
-            ..self
-        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -418,8 +408,8 @@ impl QuestionForm {
     pub fn handle_paste(&mut self, text: &str) -> bool {
         match self.mode {
             Mode::Editing | Mode::Feedback => {}
-            Mode::Reviewing if self.takes_feedback => self.mode = Mode::Feedback,
-            Mode::Selecting | Mode::Reviewing => return false,
+            Mode::Reviewing => self.mode = Mode::Feedback,
+            Mode::Selecting => return false,
         }
         self.input().insert_text(text);
         self.changed();
@@ -792,9 +782,6 @@ impl QuestionForm {
                 QuestionAction::Consumed
             }
             Some(Nav::Esc | Nav::Interrupt) => QuestionAction::Dismissed,
-            Some(Nav::Up | Nav::Down | Nav::Next) | None if !self.takes_feedback => {
-                QuestionAction::Ignored
-            }
             Some(Nav::Down) => self.open_feedback(),
             Some(Nav::Next) if event.code == KeyCode::Tab => self.open_feedback(),
             Some(Nav::Up | Nav::Next) | None => self.type_feedback(event),
@@ -985,10 +972,10 @@ impl QuestionForm {
         let mut screen = Screen {
             // A narrow form cuts the hints off from the left, so the optional
             // key goes first.
-            hints: match (self.is_editing(), self.takes_feedback) {
-                (true, _) => vec![NEWLINE, BACK, DONE],
-                (false, true) => vec![FEEDBACK, SUBMIT, BACK, DISMISS],
-                (false, false) => vec![SUBMIT, BACK, DISMISS],
+            hints: if self.is_editing() {
+                vec![NEWLINE, BACK, DONE]
+            } else {
+                vec![FEEDBACK, SUBMIT, BACK, DISMISS]
             },
             ..Screen::default()
         };
@@ -1021,10 +1008,8 @@ impl QuestionForm {
                 Span::styled(ANSWER_PREFIX, t.tool_dim),
             );
         }
-        if self.takes_feedback {
-            rows.push(separator_row(t, width));
-            screen.focus = self.push_feedback_rows(t, width.saturating_sub(1), rows);
-        }
+        rows.push(separator_row(t, width));
+        screen.focus = self.push_feedback_rows(t, width.saturating_sub(1), rows);
         rows.push(Row::plain(Vec::new()));
         screen
     }

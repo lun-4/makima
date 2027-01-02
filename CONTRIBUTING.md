@@ -22,6 +22,8 @@ cargo install --locked wasm-bindgen-cli@0.2.130   # the version in ukai-web/net/
 
 `nix develop` has all of it. `just web` leaves out the part for phones, which is enough for a browser on your own machine. It needs neither wasm-bindgen nor clang or zig. The Android app needs more, and [its README](android/README.md) lists it.
 
+In a container, ukai's workers hide in a PID namespace of their own, and the tests that look into them leave themselves out and pass. Start the container with `--cap-add SYS_PTRACE` to run them, and set `MAKIMA_TEST_REQUIRE_WORKER_INSPECTION=1` to have them fail where they cannot look, as CI does.
+
 Rebuilds are slow mostly because of the linker, so dev builds skip debug info for the dependencies and for the C we build from source (`profile.dev.build-override` is where `cc` picks up `-g`). Our own crates keep theirs, so debugging makima feels the same as always, and if you ever want to step into a dependency, add `[profile.dev.package.<name>] debug = true`, or comment out `[profile.dev.package."*"]` in `Cargo.toml` to get all of them back.
 
 My most useful prompts:

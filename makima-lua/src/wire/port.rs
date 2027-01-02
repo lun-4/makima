@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, ready};
 use makima_agent::AgentId;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
@@ -44,7 +44,7 @@ use super::convert::{
 };
 use super::host::OpenSaves;
 use super::patience::{PATIENCE, Unanswered, wait};
-use super::session::{SessionClient, Subscribing};
+use super::session::{Following, SessionClient, Subscribing};
 use super::session_call::SessionCall;
 use super::splash::{SplashCall, SplashFeed};
 use super::views::{FrontendSession, encode_views};
@@ -85,7 +85,7 @@ trait Route: Send + Sync {
     fn send(&self, message: PortMessage) -> bool;
     fn is_closed(&self) -> bool;
     fn modes(&self) -> Arc<ModeList>;
-    fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>>;
+    fn follow(&self, session_id: String) -> BoxFuture<'_, Result<Following, String>>;
     fn show_splash(&self, show: SplashShow) -> Option<SplashFeed>;
 
     /// How long a caller waits, which draws.
@@ -113,10 +113,11 @@ impl Route for WireRoute {
         self.modes.load_full()
     }
 
-    fn subscribe(&self, session_id: String) -> BoxFuture<'_, Result<SessionClient, String>> {
+    fn follow(&self, session_id: String) -> BoxFuture<'_, Result<Following, String>> {
         let subscription = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
         let queue = Arc::clone(&self.queue);
-        Box::pin(SessionClient::over_wire(queue, session_id, subscription))
+        let following = SessionClient::over_wire(queue, session_id, subscription);
+        Box::pin(ready(Ok(following)))
     }
 
     fn show_splash(&self, show: SplashShow) -> Option<SplashFeed> {
@@ -536,7 +537,15 @@ impl LuaPort {
     /// Follows a session that the worker has open. Resolves once the client
     /// has all of its journal.
     pub async fn subscribe(&self, session_id: String) -> Result<SessionClient, String> {
-        self.route.subscribe(session_id).await
+        let Following { client, replayed } = self.follow(session_id).await?;
+        replayed.wait().await?;
+        Ok(client)
+    }
+
+    /// Follows a session that the worker has open, and has its journal come to
+    /// the client while the worker reads it out.
+    pub async fn follow(&self, session_id: String) -> Result<Following, String> {
+        self.route.follow(session_id).await
     }
 
     /// Lets plugins resume what an opened session had saved.

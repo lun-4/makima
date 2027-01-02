@@ -15,6 +15,7 @@ flume = { workspace = true }
 futures-lite = { workspace = true }
 libc = { workspace = true }
 makima-agent = { workspace = true }
+makima-cli = { workspace = true }
 makima-domain = { workspace = true }
 makima-protocol = { workspace = true }
 makima-storage = { workspace = true, features = ["test-support"] }

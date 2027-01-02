@@ -1,9 +1,10 @@
 //! What the core itself has open between the user and the worker, as one
 //! [`Dialog`](crate::view::Dialog) at a time: going back to an earlier prompt, a plan that waits for
-//! the user, a login, and the MCP servers.
+//! the user, a login, the MCP servers, and the prompts that were sent.
 //!
 //! ```text
 //! Rewind: SESSION_WAKE --> REWIND --> choose -- REWIND_COMMIT --> the prompt is in the field again
+//! History: STATE_GET --> remove -- STATE_SET --> ... --> choose --> the prompt is in the field
 //! Plan:   it is written, and the agent rests --> shown -- PLAN_APPROVE --> the agent works
 //!                  ^-- another turn ends --+-- closed --> hidden until then, or until it is wanted
 //! Login:  LOGIN --> asked, answered, ... --> done, and the agent uses that provider
@@ -18,20 +19,22 @@ use makima_json::from_str;
 use makima_protocol::method::{
     LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, MCP_TOGGLE, MODELS_REFRESH, PLAN_APPROVE,
     PLAN_APPROVE_CANCEL, PLAN_EDIT, PLAN_READ, REWIND, REWIND_CANCEL, REWIND_COMMIT,
-    SESSION_CONFIGURE, SESSION_PLAN, SESSION_WAKE,
+    SESSION_CONFIGURE, SESSION_PLAN, SESSION_WAKE, STATE_GET, STATE_SET,
 };
 use serde::Serialize;
 
 use crate::{
     action::DialogAction,
+    composer::MOST_RECALLED,
     connection::Call,
     out::{Go, Notice, Out, json, read},
     session::Word,
     values::Raw,
     view::{Dialog, DialogField, DialogKind, DialogOption, PlanChoice, PlanOffer, SessionPart},
     wire::{
-        Approval, Failure, GoBack, LoginNews, LoginNotice, LoginPrompt, LoginReport, ModelName,
-        Offer, PlanEntry, PlanText, Rewound, Server, ServerStatus, Servers,
+        Approval, Failure, GoBack, History, HistoryEntry, HistoryOf, LoginNews, LoginNotice,
+        LoginPrompt, LoginReport, ModelName, Offer, PlanEntry, PlanText, Rewound, Server,
+        ServerStatus, Servers,
     },
 };
 
@@ -52,6 +55,12 @@ const MODEL_TITLE: &str = "The model that implements the plan";
 const LOGIN_TITLE: &str = "Log in";
 const SERVERS_TITLE: &str = "MCP servers";
 const NO_SERVERS: &str = "No MCP servers are configured.";
+const HISTORY_TITLE: &str = "Prompt history";
+const NO_PROMPTS: &str = "No prompts yet";
+/// It goes into the history as every command that is typed, and is left out of the list.
+const HISTORY_COMMAND: &str = "/history";
+const UNREAD_PROMPTS: &str =
+    "The prompts of that machine cannot be read here. It may run another build.";
 const BETWEEN: &str = "\n\n";
 
 /// What there is to do outside of here.
@@ -64,6 +73,11 @@ pub(crate) enum Do {
     Draft {
         agent: String,
         text: String,
+    },
+    /// The one at `at` of the prompts that were sent, the oldest first, goes into the field.
+    Recall {
+        listed: Vec<String>,
+        at: usize,
     },
     /// The agent submitted this.
     Plan {
@@ -86,6 +100,10 @@ pub(crate) enum Asked {
     Approved(String),
     /// The user is done with the plan of this agent.
     Edited(String),
+    /// The prompts that were sent.
+    History,
+    /// One of them is to be deleted.
+    Removed,
     /// Only a failure is told.
     Told,
 }
@@ -139,6 +157,8 @@ enum Open {
     },
     Servers,
     Model,
+    /// The oldest first. `None` until the worker answers.
+    History(Option<Vec<HistoryEntry>>),
 }
 
 pub(crate) struct Dialogs {
@@ -290,6 +310,18 @@ fn option(label: impl Into<String>, detail: &str) -> DialogOption {
         section: None,
         is_on: None,
     }
+}
+
+/// Its first line, and how many follow.
+fn entry_option(text: &str) -> DialogOption {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let more = match lines.count() {
+        0 => String::new(),
+        1 => "+1 line".to_owned(),
+        count => format!("+{count} lines"),
+    };
+    option(first, &more)
 }
 
 fn options(targets: Vec<(usize, DialogOption)>) -> Vec<DialogOption> {
@@ -760,6 +792,65 @@ impl Dialogs {
         self.ask(PLAN_APPROVE, params, Asked::Approved(scene.agent.clone()));
     }
 
+    // The prompts that were sent
+
+    pub(crate) fn show_history(&mut self) {
+        self.open(Open::History(None));
+        self.ask_history();
+    }
+
+    fn ask_history(&mut self) {
+        let limit = MOST_RECALLED;
+        let listed = Call::new(STATE_GET, &HistoryOf::List { limit });
+        self.todos.push(Do::Ask(listed, Asked::History));
+    }
+
+    fn listed(&mut self, out: &mut Out, mut entries: Vec<HistoryEntry>) {
+        let Some(Open::History(listed)) = &mut self.open else {
+            return;
+        };
+        entries.retain(|entry| entry.text != HISTORY_COMMAND);
+        if entries.is_empty() {
+            out.notice(NO_PROMPTS.to_owned(), false);
+            return self.close();
+        }
+        *listed = Some(entries);
+        self.id += 1;
+    }
+
+    fn remove(&mut self, choice: usize) {
+        let Some(Open::History(Some(entries))) = &mut self.open else {
+            return;
+        };
+        let Some(at) = entries.len().checked_sub(choice + 1) else {
+            return;
+        };
+        let HistoryEntry { id, .. } = entries.remove(at);
+        let is_empty = entries.is_empty();
+        let removed = Call::new(STATE_SET, &HistoryOf::Remove { id });
+        self.todos.push(Do::Ask(removed, Asked::Removed));
+        self.id += 1;
+        if is_empty {
+            self.close();
+        }
+    }
+
+    /// Somebody deleted it, here or on another client.
+    pub(crate) fn prompt_removed(&mut self, id: u64) {
+        let Some(Open::History(Some(entries))) = &mut self.open else {
+            return;
+        };
+        let count = entries.len();
+        entries.retain(|entry| entry.id != id);
+        if entries.len() == count {
+            return;
+        }
+        self.id += 1;
+        if entries.is_empty() {
+            self.close();
+        }
+    }
+
     // What the worker says
 
     pub(crate) fn answered(
@@ -787,6 +878,17 @@ impl Dialogs {
                     }
                     Asked::Approved(agent) => {
                         self.plan_of(agent.clone()).approval = None;
+                    }
+                    Asked::History => {
+                        if matches!(self.open, Some(Open::History(_))) {
+                            self.close();
+                        }
+                    }
+                    // The prompt is still there.
+                    Asked::Removed => {
+                        if matches!(self.open, Some(Open::History(_))) {
+                            self.ask_history();
+                        }
                     }
                     Asked::Plan(_) | Asked::Told | Asked::Edited(_) => {}
                 }
@@ -847,7 +949,15 @@ impl Dialogs {
                 self.id += 1;
             }
             Asked::Edited(agent) => self.plan_of(agent).is_asked = false,
-            Asked::Told => {}
+            Asked::History => match read(out, STATE_GET, &answer) {
+                Some(History { entries }) => self.listed(out, entries),
+                None if matches!(self.open, Some(Open::History(_))) => {
+                    out.notice(UNREAD_PROMPTS.to_owned(), true);
+                    self.close();
+                }
+                None => {}
+            },
+            Asked::Removed | Asked::Told => {}
         }
         None
     }
@@ -880,8 +990,10 @@ impl Dialogs {
     /// Whether nothing comes of it without a link. All else is lost with that but the plan, which can
     /// be put away and prepared.
     pub(crate) fn needs_the_worker(&self, id: u32, act: &DialogAction) -> bool {
-        let DialogAction::Choose { option } = act else {
-            return false;
+        let option = match act {
+            DialogAction::Choose { option } => option,
+            DialogAction::Remove { .. } => return self.id == id,
+            DialogAction::Write { .. } | DialogAction::Close => return false,
         };
         let plans = self.plans.iter();
         let mut plans = plans.filter(|(of, _)| *of == self.scene.agent);
@@ -910,6 +1022,7 @@ impl Dialogs {
                 self.put_plan_away();
             }
             DialogAction::Choose { option } => self.choose(out, option as usize),
+            DialogAction::Remove { option } => self.remove(option as usize),
             DialogAction::Write { text } => {
                 let is_field =
                     |asked: &mut (u64, LoginPrompt)| matches!(asked.1, LoginPrompt::Input { .. });
@@ -990,7 +1103,15 @@ impl Dialogs {
                     self.stage(Some(&model));
                 }
             }
-            Some(Open::Rewind { .. }) => {}
+            Some(Open::History(Some(entries))) => {
+                let Some(at) = entries.len().checked_sub(choice + 1) else {
+                    return;
+                };
+                let listed = entries.iter().map(|entry| entry.text.clone()).collect();
+                self.close();
+                self.todos.push(Do::Recall { listed, at });
+            }
+            Some(Open::Rewind { .. } | Open::History(None)) => {}
         }
     }
 
@@ -1007,6 +1128,7 @@ impl Dialogs {
             options: Vec::new(),
             is_waiting: false,
             plan: None,
+            removes: false,
         };
         let Some(open) = &self.open else {
             let mut plans = self.plans.iter();
@@ -1096,6 +1218,15 @@ impl Dialogs {
                 Dialog {
                     options: models.map(|model| option(model.as_str(), "")).collect(),
                     ..dialog(DialogKind::Model, MODEL_TITLE)
+                }
+            }
+            Open::History(entries) => {
+                let entries = entries.iter().flatten().rev();
+                Dialog {
+                    options: entries.map(|entry| entry_option(&entry.text)).collect(),
+                    is_waiting: matches!(open, Open::History(None)),
+                    removes: true,
+                    ..dialog(DialogKind::History, HISTORY_TITLE)
                 }
             }
         })
@@ -1189,7 +1320,7 @@ mod tests {
             let todos = self.dialogs.take_todos().into_iter();
             let calls = todos.filter_map(|todo| match todo {
                 Do::Ask(call, _) | Do::Tell(call) => Some(call),
-                Do::Draft { .. } | Do::Plan { .. } | Do::Go(_) => None,
+                Do::Draft { .. } | Do::Recall { .. } | Do::Plan { .. } | Do::Go(_) => None,
             });
             let calls = calls.map(|call| {
                 let call: Value = serde_json::from_str(&format!("{{{}}}", call.text())).unwrap();

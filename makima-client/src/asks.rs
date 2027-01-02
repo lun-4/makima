@@ -83,15 +83,21 @@ pub(crate) struct Asks {
 
 /// In the shape of `makima_protocol::ask::QuestionResult`.
 #[derive(Serialize)]
-struct QuestionAnswer {
-    answer: Chosen,
+struct QuestionAnswer<'a> {
+    answer: Chosen<'a>,
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Chosen {
-    Answers(Vec<Vec<String>>),
-    Dismissed(bool),
+#[serde(untagged)]
+enum Chosen<'a> {
+    Answers {
+        answers: Vec<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback: Option<&'a str>,
+    },
+    Dismissed {
+        dismissed: bool,
+    },
 }
 
 fn key(AnswerKey { agent_id, ask_id }: &AnswerKey) -> String {
@@ -265,9 +271,19 @@ impl Asks {
         self.answer_with(ask, is_it, json(&permitted(choice)))
     }
 
-    /// Without answers it is dismissed.
-    pub(crate) fn answer(&mut self, ask: &str, answers: Option<Vec<Vec<String>>>) -> Option<Reply> {
-        let answer = answers.map_or(Chosen::Dismissed(true), Chosen::Answers);
+    /// Without answers it is dismissed, and the feedback goes with the answers only if it says
+    /// something.
+    pub(crate) fn answer(
+        &mut self,
+        ask: &str,
+        answers: Option<Vec<Vec<String>>>,
+        feedback: Option<&str>,
+    ) -> Option<Reply> {
+        let feedback = feedback.map(str::trim).filter(|text| !text.is_empty());
+        let answer = match answers {
+            Some(answers) => Chosen::Answers { answers, feedback },
+            None => Chosen::Dismissed { dismissed: true },
+        };
         let is_it = |ask: &Ask| matches!(ask, Ask::Question { .. });
         self.answer_with(ask, is_it, json(&QuestionAnswer { answer }))
     }
@@ -528,16 +544,22 @@ mod tests {
         assert_eq!(result["_meta"]["answer"], expected);
     }
 
-    #[test_case(Some(vec![vec!["right".to_owned()]]), json!({ "answers": [["right"]] }) ; "answered")]
-    #[test_case(None, json!({ "dismissed": true }) ; "dismissed")]
-    fn a_question_is_answered(answers: Option<Vec<Vec<String>>>, answer: Value) {
+    #[test_case(Some(vec![vec!["right".to_owned()]]), None, json!({ "answers": [["right"]] }) ; "answered")]
+    #[test_case(Some(vec![vec!["right".to_owned()]]), Some(" go on "), json!({ "answers": [["right"]], "feedback": "go on" }) ; "with_feedback")]
+    #[test_case(Some(vec![vec!["right".to_owned()]]), Some(" \n"), json!({ "answers": [["right"]] }) ; "with_blank_feedback")]
+    #[test_case(None, Some("go on"), json!({ "dismissed": true }) ; "dismissed")]
+    fn a_question_is_answered(
+        answers: Option<Vec<Vec<String>>>,
+        feedback: Option<&str>,
+        answer: Value,
+    ) {
         let mut asks = Asks::default();
         asks.asked(raw(&json!(1)), question(&json!([])));
         assert_eq!(asks.permit(&id_of(1), PermissionChoice::Deny), None);
-        let reply = asks.answer(&id_of(1), answers).unwrap();
+        let reply = asks.answer(&id_of(1), answers, feedback).unwrap();
         let result: QuestionResult = serde_json::from_str(&reply.result).unwrap();
         assert_eq!(result, QuestionResult { answer });
-        assert_eq!(asks.answer(&id_of(1), None), None);
+        assert_eq!(asks.answer(&id_of(1), None, None), None);
     }
 
     #[test]

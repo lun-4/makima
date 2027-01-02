@@ -16,10 +16,32 @@ function M.parse_frontmatter(content)
   local yaml_str = rest:sub(1, end_pos)
   local body = trim(rest:sub(end_pos + 4))
   local fm, _ = makima.yaml.decode(yaml_str)
-  if not fm then
+  if type(fm) ~= "table" then
     fm = {}
   end
   return fm, body
+end
+
+local function text(value)
+  return type(value) == "string" and trim(value) ~= ""
+end
+
+-- `{ name, description }` of a skill, from its frontmatter {fm} and the
+-- folder {folder} it is in, which names it when the frontmatter does not.
+-- Nil and the field that is not a non-empty string otherwise: every skill
+-- stands in one list, and one that cannot be listed must not break it.
+function M.skill_fields(fm, folder)
+  local name = fm.name
+  if name == nil then
+    name = folder
+  end
+  if not text(name) then
+    return nil, "name"
+  end
+  if not text(fm.description) then
+    return nil, "description"
+  end
+  return { name = name, description = fm.description }
 end
 
 function M.parse_bool(value)

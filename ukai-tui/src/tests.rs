@@ -26,7 +26,8 @@ use ukai_core_host::{
     RevokeAction, SessionAction, SourceAnswer, Time, View, Written,
 };
 use ukai_protocol::{
-    CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo, REVOKED_THREADS_GO_ON,
+    CopyPlan, EntryInfo, EntryState, Invitation, KEPT_ENROLL_AGAIN, PluginsInfo,
+    REVOKED_THREADS_GO_ON,
 };
 
 use makima_ui::app::REWIND_WARNING;
@@ -52,6 +53,7 @@ const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
 const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
+const FEEDBACK: &str = "left, but slowly";
 /// Into a file, in `$EDITOR`.
 const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
@@ -862,6 +864,7 @@ fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
         options: options.collect(),
         is_waiting: false,
         plan: None,
+        removes: false,
     }
 }
 
@@ -1165,6 +1168,10 @@ fn an_empty_thread_has_a_splash() {
 }
 
 fn question() -> Ask {
+    asked(false)
+}
+
+fn asked(takes_many: bool) -> Ask {
     let option = |label: &str| view::QuestionOption {
         label: label.to_owned(),
         description: None,
@@ -1174,16 +1181,21 @@ fn question() -> Ask {
         from: None,
         questions: vec![view::Question {
             text: "Which way?".to_owned(),
-            takes_many: false,
+            takes_many,
             options: vec![option("left"), option("right")],
         }],
     }
 }
 
 fn answer(label: &str) -> SessionAction {
+    answer_with(label, None)
+}
+
+fn answer_with(label: &str, feedback: Option<&str>) -> SessionAction {
     SessionAction::Answer {
         ask: "ask".to_owned(),
         answers: Some(vec![vec![label.to_owned()]]),
+        feedback: feedback.map(str::to_owned),
     }
 }
 
@@ -1195,6 +1207,19 @@ fn a_question_is_answered() {
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
     assert_eq!(screen.told(), [answer("right")]);
+}
+
+#[test]
+fn the_message_on_the_review_tab_goes_with_the_answers() {
+    let mut screen = opened();
+    screen.part(SessionPart::Asks(vec![asked(true)]));
+    for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::Down] {
+        screen.key(code);
+    }
+    screen.keys(FEEDBACK);
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [answer_with("left", Some(FEEDBACK))]);
 }
 
 impl Screen {
@@ -1367,6 +1392,32 @@ fn a_click_beside_a_window_closes_one(closes: bool) {
     assert!(!screen.window_heard().contains(&json!("close")), "inside");
     screen.click(SMALL.0 - 1, 1);
     assert_eq!(screen.window_heard().contains(&json!("close")), closes);
+}
+
+/// A notice moves a window, which has the same size then. The list of `/history` waits for a second
+/// Ctrl+D, and a new size would begin that anew.
+#[test]
+fn a_window_that_only_moves_hears_of_no_new_size() {
+    let mut screen = opened();
+    screen.part(window(Some(answer_window())));
+    screen.find("an answer");
+    screen.show(View::Notice(Notice {
+        text: REASON.to_owned(),
+        is_error: false,
+        thread: None,
+        is_kept: false,
+    }));
+    screen.find(REASON);
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(ctrl_d));
+    screen.draw(SMALL);
+    let told = screen.told().into_iter().filter_map(|act| match act {
+        SessionAction::Surface { event, .. } => Some(event.text().to_owned()),
+        _ => None,
+    });
+    let drawn = r#"{"type":"resize","width":38,"height":4}"#;
+    let pressed = r#"{"type":"key","key":{"code":{"char":"d"},"ctrl":true}}"#;
+    assert_eq!(told.collect::<Vec<_>>(), [drawn, pressed]);
 }
 
 /// As in makima: a letter is for the message, and the menu goes.
@@ -1967,6 +2018,7 @@ fn a_selected_copy_says_where_it_came_from() {
 }
 
 fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
+    let keeps = fates.iter().any(|(_, is_kept)| *is_kept);
     let fates = fates.iter().map(|(key, is_kept)| Fate {
         key: (*key).to_owned(),
         label: format!("Keep {key}"),
@@ -1977,6 +2029,7 @@ fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
         name: "desk".to_owned(),
         fates: fates.collect(),
         goes_on: REVOKED_THREADS_GO_ON.to_owned(),
+        after_keeping: keeps.then(|| KEPT_ENROLL_AGAIN.to_owned()),
         is_asking,
     }))
 }
@@ -1993,6 +2046,9 @@ fn a_revocation_asks_what_happens_to_the_others() {
     assert!(shown.contains("Revoke desk?"), "{shown}");
     assert!(shown.contains("Keep tablet") && shown.contains("Keep camera"));
     assert!(shown.contains(REVOKED_THREADS_GO_ON), "{shown}");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let inside = words(&shown.replace('│', " "));
+    assert!(inside.contains(KEPT_ENROLL_AGAIN), "{shown}");
     screen.key(KeyCode::Down);
     screen.keys(" ");
     let key = "camera".to_owned();
@@ -2029,6 +2085,7 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
     const TICKET: &str = "ukai1abc";
     let invitation = Invitation {
         ticket: TICKET.to_owned(),
+        phone_ticket: String::new(),
         url: None,
         qr: vec!["#.".repeat(28) + "#"; 57],
     };
@@ -2516,6 +2573,22 @@ fn an_enter_that_closes_a_box_does_not_reach_the_field(boxes: usize) {
     screen.home.pass_a_moment();
     screen.key(KeyCode::Enter);
     assert_eq!(screen.told(), [SessionAction::Compose(ComposeAction::Send)]);
+}
+
+/// What the user has to do about a machine is too long for its row.
+#[test_case(SMALL ; "small")]
+#[test_case(BIG ; "big")]
+fn the_problem_of_a_machine_is_shown_in_full(size: (u16, u16)) {
+    const PROBLEM: &str = "every machine that this one came in through was revoked elsewhere, so it \
+        trusts only itself and whom it let in. Enroll it again: run `makima ukai invite` on a \
+        machine that you trust, then `makima ukai enroll <TICKET>` here";
+    let mut world = world();
+    world.machines[0].problem = Some(PROBLEM.to_owned());
+    let mut screen = Screen::of(world);
+    screen.keys("3");
+    let shown = screen.draw(size).join(" ");
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(&shown).contains(PROBLEM), "{shown}");
 }
 
 /// The copy to the laptop is gone, and made again.

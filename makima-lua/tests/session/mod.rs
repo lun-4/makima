@@ -1,6 +1,7 @@
 mod background;
 mod defaults;
 mod events_slots;
+mod inherit;
 mod managed;
 mod real_plugins_restore;
 mod restart;
