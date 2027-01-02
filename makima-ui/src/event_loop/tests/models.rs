@@ -264,8 +264,10 @@ fn popup_rows(event_loop: &EventLoop<'_>) -> Vec<String> {
 /// which is the first row, one to switch to, and one that a filter matches
 /// closer than both.
 fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId, &ModelId)) {
-    let models = [LAST_RUN, SWITCHED, CLOSEST].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
-    let [last_run, switched, closest] = &models;
+    // In catalog order the stored model comes last, so only the store puts it
+    // first.
+    let models = [SWITCHED, CLOSEST, LAST_RUN].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
+    let [switched, closest, last_run] = &models;
     let infos = models
         .iter()
         .map(|model| ModelInfo::id_only(model.id.to_string()))
