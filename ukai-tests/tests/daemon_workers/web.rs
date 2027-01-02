@@ -69,6 +69,17 @@ fn start_threads(desk: &mut Machine, titles: &[&str]) {
     }
 }
 
+/// Allow stays disabled only for a moment, which a poll can miss on a loaded machine.
+fn latch_allow_disabled(page: &Page) {
+    page.eval(&format!(
+        "new MutationObserver((_, observer) => {{
+            if (document.querySelector('[role=dialog]') || {ALLOW}?.matches(':disabled') !== true) return;
+            observer.disconnect();
+            window.wasDisabled = true;
+        }}).observe(document.body, {{ attributes: true, attributeFilter: ['disabled'], childList: true, subtree: true }})"
+    ));
+}
+
 fn send(page: &Page, text: &str) {
     page.click("Message");
     page.write(text);
@@ -214,6 +225,10 @@ fn two_tabs_keep_the_drafts_of_both() {
     for (tab, title, text) in [(&page, "alpha", FIRST), (&other, "beta", SECOND)] {
         tab.wait_for_text(title);
         tab.click(title);
+        tab.wait_until(&format!(
+            "document.title === {}",
+            json!(format!("ukai - {title}"))
+        ));
         tab.wait_until("document.querySelector('.composer') !== null");
         tab.click("Message");
         tab.write(text);
@@ -597,6 +612,175 @@ fn what_comes_up_under_the_mouse_is_not_answered() {
     page.click("Allow");
     desk.home.provider.next_turn().finish("done");
     page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// A tap that was meant for a menu of the page answers nothing that was below it.
+#[test]
+fn an_answer_right_after_a_menu_closes_does_not_count() {
+    let takes = format!("{ALLOW}?.matches(':disabled') === false");
+    let mut desk = Machine::new();
+    desk.home.set_init(PLUGIN);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/menu");
+    page.click("Ask before a tool runs");
+    page.wait_until_gone("Ask before a tool runs");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+    turn.call("bash", &json!({ "command": "echo it ran" }));
+    page.wait_until(&takes);
+
+    page.click("Keys");
+    page.wait_for_text("Says so");
+    page.eval(&format!(
+        "new MutationObserver((_, observer) => {{
+            if (document.querySelector('[role=dialog]')) return;
+            observer.disconnect();
+            {ALLOW}.click();
+        }}).observe(document.body, {{ childList: true, subtree: true }})"
+    ));
+    latch_allow_disabled(&page);
+    page.press("Escape");
+    page.wait_until("window.wasDisabled === true");
+    page.wait_until(&takes);
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// What came up behind the browser's file chooser is not answered by a click right after it closes.
+#[test]
+fn an_answer_right_after_a_file_is_chosen_does_not_count() {
+    let takes = format!("{ALLOW}?.matches(':disabled') === false");
+    let mut desk = Machine::new();
+    let providers = desk.home.place.config().join("providers.toml");
+    let config = fs::read_to_string(&providers).unwrap();
+    fs::write(providers, format!("{config}supports_vision = true\n")).unwrap();
+    desk.home.set_init(PLUGIN);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.intercept_file_chooser();
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/menu");
+    page.click("Ask before a tool runs");
+    page.wait_until_gone("Ask before a tool runs");
+    send(&page, "go on");
+    let turn = desk.home.provider.next_turn();
+
+    page.click("Attach an image");
+    turn.call("bash", &json!({ "command": "echo it ran" }));
+    page.wait_until(&takes);
+    page.eval(&format!(
+        "void addEventListener('change', () => {{ {ALLOW}.click(); }}, {{ once: true }})"
+    ));
+    let picture = desk.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    latch_allow_disabled(&page);
+    page.attach(&picture);
+    page.wait_until("window.wasDisabled === true");
+    page.wait_until(&takes);
+    page.click("Allow");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// A plugin's panel, such as the one with the todos, stands above the field and takes nothing from the
+/// conversation.
+#[test]
+fn a_panel_stands_above_the_field() {
+    const PANEL: &str = r#"
+local panel
+makima.api.register_command({
+  name = "panel", tui_only = true, description = "Opens a panel",
+  handler = function()
+    local buf = makima.ui.buf()
+    buf:line({ { "a row of the panel" } })
+    panel = makima.ui.open_win(buf, { split = "panel", height = 3, title = " Panel ", focus = false })
+  end,
+})
+"#;
+    let mut desk = Machine::new();
+    desk.home.set_init(PANEL);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/panel");
+    page.wait_for_text("a row of the panel");
+    let is_above_the_field = "document.querySelector('.panels + .composer') !== null \
+        && document.querySelector('[role=dialog]') === null";
+    assert_eq!(page.eval(is_above_the_field), true);
+    send(&page, "go on");
+    desk.home.provider.next_turn().finish("done");
+    page.wait_for_text("done");
+    assert_eq!(page.eval(is_above_the_field), true);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// However many rows the panels have, on a low screen too, the conversation keeps room, the field stays on
+/// screen and keeps the keys.
+#[test]
+fn a_tall_panel_leaves_room_for_the_conversation_and_the_field() {
+    const TALL_PANEL: &str = r#"
+makima.api.register_command({
+  name = "panel", tui_only = true, description = "Opens a tall panel",
+  handler = function()
+    local buf = makima.ui.buf()
+    for row = 1, 24 do
+      buf:line({ { "row " .. row .. " of the panel" } })
+    end
+    makima.ui.open_win(buf, { split = "panel", height = 26, title = " Panel ", focus = false })
+  end,
+})
+"#;
+    const FIELD: &str = "document.querySelector('[aria-label=Message]')";
+    const LEAST_CONVERSATION_PX: f64 = 60.0;
+    let mut desk = Machine::new();
+    desk.home.set_init(TALL_PANEL);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Low);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    page.click("Message");
+    page.write("/panel");
+    page.press("Enter");
+    page.wait_for_text("row 24 of the panel");
+    let conversation =
+        page.eval("document.querySelector('.conversation').getBoundingClientRect().height");
+    assert!(
+        conversation.as_f64().unwrap() >= LEAST_CONVERSATION_PX,
+        "the conversation has {conversation}px"
+    );
+    let is_field_seen = format!(
+        "(() => {{ const field = {FIELD}.closest('.composer').getBoundingClientRect(); \
+        return field.top >= 0 && field.bottom <= innerHeight; }})()"
+    );
+    assert_eq!(page.eval(&is_field_seen), true);
+    let scrolls = "(() => { const panels = document.querySelector('.panels'); \
+        return panels.scrollHeight > panels.clientHeight; })()";
+    assert_eq!(page.eval(scrolls), true);
+    assert_eq!(
+        page.eval(&format!("document.activeElement === {FIELD}")),
+        true
+    );
     assert_quiet(&page);
     drop(browser);
     desk.stop();
@@ -1330,10 +1514,10 @@ fn an_address_lets_in_the_page_that_is_open_and_all_tabs_forget_together() {
     let browser = Browser::start();
     let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
     page.wait_for_text("not logged in");
-    page.eval("void (location.hash = '#%')");
+    page.eval_and_load("void (location.hash = '#%')");
     page.wait_until("location.hash === ''");
     page.wait_for_text("not logged in");
-    page.eval(&format!("void (location.href = {})", json!(address)));
+    page.eval_and_load(&format!("void (location.href = {})", json!(address)));
     page.wait_for_text("No threads yet");
     assert_eq!(page.eval("location.hash"), "");
 

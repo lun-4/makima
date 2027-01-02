@@ -14,8 +14,8 @@ use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
 use crate::text_buffer::markers::without_markers;
 
-use crate::stop::StopRequest;
 use crate::terminal;
+use makima_agent::stop::StopRequest;
 use ratatui::DefaultTerminal;
 
 use super::{

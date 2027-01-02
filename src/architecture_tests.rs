@@ -300,11 +300,6 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     ("makima-ui/src/input.rs", "recv", "on the thread that reads"),
     (
-        "makima-ui/src/stop.rs",
-        "block_on",
-        "right after a suspend, for a second at most",
-    ),
-    (
         "makima-ui/src/terminal.rs",
         "block_on",
         "while an editor has the terminal",

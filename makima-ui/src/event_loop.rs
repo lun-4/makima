@@ -23,8 +23,8 @@ use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
 use crate::repaint::{Dirty, IDLE_POLL};
-use crate::stop::StopRequest;
 use crate::workers::{Launcher, TabWorker};
+use makima_agent::stop::StopRequest;
 
 use crate::terminal;
 use ratatui::DefaultTerminal;

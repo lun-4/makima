@@ -28,13 +28,13 @@ use crossterm::event::{
 };
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use futures_lite::future::or;
+use makima_agent::stop::StopRequest;
 use makima_config::NotificationMethod;
 use makima_config::env::ClientEnv;
 use makima_domain::LockExt;
 use smol::process::Command as AsyncCommand;
 use tempfile::{Builder, TempPath};
 
-use crate::stop::StopRequest;
 use crate::terminal_da::Da1Feature;
 
 const TMUX_ENV: &str = "TMUX";
@@ -435,7 +435,7 @@ fn restore() {
 /// Threads and child processes inherit the mask, so set the returned one again
 /// before this thread starts any.
 #[cfg(unix)]
-pub(crate) fn allow_from_background() -> libc::sigset_t {
+fn allow_from_background() -> libc::sigset_t {
     // SAFETY: a zeroed set is valid, and only this thread's mask changes.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -447,12 +447,33 @@ pub(crate) fn allow_from_background() -> libc::sigset_t {
     }
 }
 
+/// Gives the terminal back before a forced exit, which [`StopRequest`] runs
+/// on its watching thread. Call it before the UI changes anything.
+#[cfg(unix)]
+pub fn release_on_forced_exit() -> Option<Box<dyn Fn() + Send + Sync>> {
+    const STANDARD_FDS: [RawFd; 3] = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
+    // SAFETY: only asks the kernel about the descriptor.
+    let terminal = STANDARD_FDS
+        .into_iter()
+        .find(|&fd| unsafe { libc::isatty(fd) == 1 })?;
+    let release = Release::new(terminal)?;
+    Some(Box::new(move || {
+        allow_from_background();
+        release.run();
+    }))
+}
+
+#[cfg(not(unix))]
+pub fn release_on_forced_exit() -> Option<Box<dyn Fn() + Send + Sync>> {
+    None
+}
+
 /// Restores the terminal for a forced exit, whatever the other threads do.
 /// Everything is prepared, so it takes no lock, not even that of the standard
 /// output, and it does not wait: a terminal that takes no output keeps the
 /// screen of the UI, but gets its own input mode back.
 #[cfg(unix)]
-pub(crate) struct Release {
+struct Release {
     terminal: RawFd,
     mode: libc::termios,
     /// The terminal again, opened so that a write does not wait.
@@ -464,7 +485,7 @@ pub(crate) struct Release {
 #[cfg(unix)]
 impl Release {
     /// Call it before the UI changes anything in {terminal}.
-    pub(crate) fn new(terminal: RawFd) -> Option<Self> {
+    fn new(terminal: RawFd) -> Option<Self> {
         // SAFETY: a zeroed termios is valid, and the call fills it.
         let mode = unsafe {
             let mut mode = std::mem::zeroed();
@@ -488,7 +509,7 @@ impl Release {
         })
     }
 
-    pub(crate) fn run(&self) {
+    fn run(&self) {
         let held = HELD.swap(Held::Nothing as u8, Ordering::AcqRel);
         let sequence = if held == Held::Screen as u8 {
             &self.screen_off

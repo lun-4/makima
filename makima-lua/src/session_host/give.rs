@@ -15,10 +15,8 @@ use super::{NOT_LIVE_ERR, Refusal, SessionHost};
 
 pub const DAEMONS_ALREADY: &str = "the ukai daemon runs this session already";
 const NOT_SAVED: &str = "it could not be saved";
-#[cfg(not(test))]
+/// For a store that does not answer: one that fails says so at once.
 const SAVE_LIMIT: Duration = Duration::from_secs(10);
-#[cfg(test)]
-const SAVE_LIMIT: Duration = Duration::from_millis(200);
 
 fn waiting(manager: &AgentManagerHandle, waiting_for: Vec<String>) -> Given {
     Given {
@@ -72,7 +70,7 @@ impl SessionHost {
         };
         // Whoever opens it does so from the store, also one without a message.
         manager.journal().save_held();
-        let saved = async { writer.settle().await.map_err(|error| error.to_string()) };
+        let saved = async { writer.drain().await.map_err(|error| error.to_string()) };
         let late = async {
             smol::Timer::after(SAVE_LIMIT).await;
             Err(NOT_SAVED.to_owned())

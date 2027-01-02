@@ -15,10 +15,23 @@ function M.markdown(text, width)
   return ok and type(lines) == "table" and lines or nil
 end
 
+-- Whether any of the Markdown {lines} shows some text: a lone `<br>`
+-- renders as no line at all.
+function M.shows_text(lines)
+  for _, line in ipairs(lines) do
+    for _, span in ipairs(line) do
+      if span[1] ~= "" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 -- The Markdown lines of {text}, else {text} as one plain line.
 function M.markdown_or_plain(text, width)
   local lines = M.markdown(text, width)
-  if not lines or #lines == 0 then
+  if not lines or not M.shows_text(lines) then
     return { { { text, "" } } }
   end
   return lines
