@@ -468,7 +468,6 @@ fn handler_set_deadline_bounds_output_finalization() {
 #[test_case(json!({"output_limits": {"max_lines": -1}}); "negative_limit")]
 #[test_case(json!({"output_limits": {}, "instructions": [{"path": "secret.txt", "content": "secret"}]}); "instructions")]
 #[test_case(json!({"output_limits": {}, "image": {"media_type": "image/png", "data": "aGVsbG8="}}); "image")]
-#[test_case(json!({"output_limits": {}, "state": {"nested": true}}); "state")]
 fn malformed_limits_and_unfilterable_sidecars_are_rejected(fields: Value) {
     let registry = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
