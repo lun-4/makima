@@ -29,7 +29,7 @@ use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD};
 use makima_lua::{PluginHost, RestoreItem, SessionSource};
 use makima_providers::{ContentBlock, Message, Role};
 use ratatui::backend::TestBackend;
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -3704,9 +3704,9 @@ fn intent_tokens_show_as_their_plugins_draw_them() {
     panel.add(said(Vec::new()));
     render(&mut panel, 80, 4);
     assert!(line_text(&panel, 0).contains(SAID));
-    let look = serde_json::json!({ "text": PLAIN, "chip": true,
+    let look = json!({ "text": PLAIN, "chip": true,
         "spans": [{ "text": "skill", "style": { "named": "keyword" } }, { "text": "rev" }] });
-    let reference = serde_json::from_value(serde_json::json!({
+    let reference = from_value(json!({
         "start": 0, "end": 11, "text": PLAIN, "look": look,
     }))
     .unwrap();

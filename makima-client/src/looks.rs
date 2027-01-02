@@ -9,6 +9,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    iter,
 };
 
 use makima_protocol::{
@@ -99,7 +100,7 @@ impl Looks {
         let drawn = drawn
             .unwrap_or_default()
             .into_iter()
-            .chain(std::iter::repeat(None));
+            .chain(iter::repeat(None));
         let mut changed = BTreeSet::new();
         for (token, drawn) in tokens.into_iter().zip(drawn) {
             let Some(look) = self.0.get_mut(&token) else {

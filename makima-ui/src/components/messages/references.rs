@@ -5,6 +5,9 @@
 //! the place of its stand-in, in the style of what surrounds it. Lines wrap after that, so the
 //! spans need not be as wide as the token.
 
+use std::mem;
+use std::ops::Range;
+
 use makima_client::view::Reference;
 use makima_lua::as_json;
 use ratatui::style::{Color, Style};
@@ -15,7 +18,7 @@ use crate::components::tool_display::resolve_overlay_span_style;
 use crate::theme;
 
 /// Of the Supplementary Private Use Area-A, which no text has by itself.
-const STAND_INS: std::ops::Range<u32> = 0xF0000..0xFFFFE;
+const STAND_INS: Range<u32> = 0xF0000..0xFFFFE;
 
 /// What a token becomes. Without its own style a span takes that of the text around it.
 pub(super) enum Drawn {
@@ -65,7 +68,7 @@ pub(super) fn put_back(lines: &mut [Line<'static>], drawn: &[Drawn]) {
         {
             continue;
         }
-        let spans = std::mem::take(&mut line.spans);
+        let spans = mem::take(&mut line.spans);
         line.spans = spans
             .into_iter()
             .flat_map(|span| split(span, drawn))
@@ -82,7 +85,7 @@ fn split(span: Span<'static>, drawn: &[Drawn]) -> Vec<Span<'static>> {
             continue;
         };
         if !plain.is_empty() {
-            spans.push(Span::styled(std::mem::take(&mut plain), span.style));
+            spans.push(Span::styled(mem::take(&mut plain), span.style));
         }
         match found {
             Drawn::Spans(parts) => spans.extend(
@@ -139,7 +142,7 @@ fn index_of(c: char) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use makima_client::view::Reference;
-    use serde_json::json;
+    use serde_json::{Value, from_value, json};
     use test_case::test_case;
 
     use super::*;
@@ -148,8 +151,8 @@ mod tests {
     const SAID: &str = "<skill:rev> and <x:y>";
     const ARROW: bool = false;
 
-    fn reference(look: serde_json::Value) -> Reference {
-        serde_json::from_value(json!({
+    fn reference(look: Value) -> Reference {
+        from_value(json!({
             "start": 0, "end": 11, "text": "skill rev", "look": look,
         }))
         .unwrap()
