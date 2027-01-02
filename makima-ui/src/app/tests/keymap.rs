@@ -21,6 +21,7 @@ const PLAN_FILE: &str = "plan.md";
 const EDITOR_HINT: &str = "to open in editor";
 const TASKS_HINT: &str = "for Tasks";
 const CHILD: &str = "reviewer";
+const PERM_TOOL: &str = "bash";
 const CTRL_C: (KeyCode, KeyModifiers) = (KeyCode::Char('c'), KeyModifiers::CONTROL);
 const CUT_KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('y'), CTRL_SHIFT);
 const PLUGIN_DESC: &str = "Say hello";
@@ -327,6 +328,38 @@ fn stop_key_stops_a_turn_whatever_it_is_bound_to(
 
     assert!(matches!(actions.first(), Some(Action::CancelAgent)));
     assert!(!app.help_modal.is_open());
+}
+
+/// What is asked takes the key first; once it is put off, the key stops the turn.
+#[test_case(ESC ; "esc")]
+#[test_case(CTRL_C ; "ctrl_c")]
+fn stop_key_bound_to_defer_input_puts_off_what_is_asked(key: (KeyCode, KeyModifiers)) {
+    let mut app = streaming_app();
+    bind(&mut app, key, KeymapRhs::Action(BuiltinAction::DeferInput));
+    open_permission(&mut app, PERM_TOOL);
+
+    press(&mut app, key);
+    assert!(app.is_put_off());
+
+    app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
+    app.last_esc = Some(Instant::now());
+    let actions = press(&mut app, key);
+    assert!(matches!(actions.first(), Some(Action::CancelAgent)));
+}
+
+#[test_case(ESC ; "esc")]
+#[test_case(CTRL_C ; "ctrl_c")]
+fn stop_key_stops_a_turn_while_a_plan_is_ready(key: (KeyCode, KeyModifiers)) {
+    let mut app = streaming_app();
+    app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
+    app.last_esc = Some(Instant::now());
+    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_FILE));
+    set_root_mode(&mut app, Mode::Plan);
+    bind(&mut app, key, KeymapRhs::Action(BuiltinAction::PlanToggle));
+
+    let actions = press(&mut app, key);
+
+    assert!(matches!(actions.first(), Some(Action::CancelAgent)));
 }
 
 #[test]

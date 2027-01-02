@@ -1714,8 +1714,11 @@ impl App {
     }
 
     fn dispatch_overlay(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
-        // It is consumed also when nothing is asked.
-        if bound == Some(Bound::Action(BuiltinAction::DeferInput)) && !self.stops_turn(key) {
+        // It is consumed also when nothing is asked, unless it stops the turn.
+        let asks = matches!(self.front(), Front::Permission | Front::Question);
+        if bound == Some(Bound::Action(BuiltinAction::DeferInput))
+            && (asks || !self.stops_turn(key))
+        {
             return Some(self.run_builtin(BuiltinAction::DeferInput));
         }
 
@@ -1816,7 +1819,10 @@ impl App {
             return Some(vec![]);
         }
 
-        if keybindings::is_key_of(BuiltinAction::PlanToggle, key) && self.plan_toggle_ready() {
+        if keybindings::is_key_of(BuiltinAction::PlanToggle, key)
+            && self.plan_toggle_ready()
+            && !self.stops_turn(key)
+        {
             return Some(self.run_builtin(BuiltinAction::PlanToggle));
         }
 
@@ -2216,6 +2222,16 @@ impl App {
 
     fn stops_turn(&self, key: KeyEvent) -> bool {
         is_streaming_stop_key(key) && self.focused_can_cancel()
+    }
+
+    /// Whether the key that puts off an ask stops the running turn instead
+    /// while nothing is asked, so it cannot bring a put off ask back.
+    pub(super) fn defer_key_stops_turn(&self) -> bool {
+        [key::QUIT.to_key_event(), KeyEvent::from(KeyCode::Esc)]
+            .into_iter()
+            .any(|stop| {
+                keybindings::is_key_of(BuiltinAction::DeferInput, stop) && self.stops_turn(stop)
+            })
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {

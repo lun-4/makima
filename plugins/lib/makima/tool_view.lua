@@ -286,8 +286,8 @@ end
 -- highlight thread, which a busy machine can make slow, so a tool call must
 -- never wait on it. An {opts.prefix} span starts every line, narrowing the
 -- wrap width to fit it. Only the source lines the view keeps are rendered,
--- and the rest count as omitted. A rendering without lines keeps the plain
--- ones. Returns false when {text} is empty.
+-- and the rest count as omitted. A rendering that shows no text keeps the
+-- plain lines. Returns false when {text} is empty.
 function ToolView:set_markdown(text, opts)
   opts = opts or {}
   if type(text) ~= "string" then
@@ -327,7 +327,7 @@ function ToolView:set_markdown(text, opts)
     math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS - prefix_cols, ToolView.MIN_BODY_COLS)
   makima.async.run(function()
     local lines = tool_text.markdown(text, width)
-    if not lines or #lines == 0 then
+    if not lines or not tool_text.shows_text(lines) then
       return
     end
     self:clear()
@@ -472,7 +472,7 @@ end
 function ToolView.restore_markdown(output, is_error, opts)
   if not is_error then
     local md_lines = tool_text.markdown(output, opts.width)
-    if md_lines and #md_lines > 0 then
+    if md_lines and tool_text.shows_text(md_lines) then
       return ToolView.restore_lines(md_lines, opts)
     end
   end

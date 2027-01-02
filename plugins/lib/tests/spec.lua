@@ -1496,7 +1496,6 @@ case("set_markdown_keeps_plain_lines_when_nothing_renders", function()
   local ok, err = pcall(view.set_markdown, view, REFERENCES_ONLY)
   makima.async.run = original_run
   assert(ok, tostring(err))
-  eq(#makima.ui.markdown(REFERENCES_ONLY, 80), 0, "the renderer draws no line")
   eq(buf.lines[1][1][1], REFERENCES_ONLY)
 end)
 
