@@ -1301,11 +1301,9 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     let child = focused_target(&app);
     app.update(Msg::Paste(text.into()));
     let image = ImageSource::new(ImageMediaType::Png, Arc::from(TEST_IMAGE_DATA));
-    app.input_box.attach_image(image.clone());
-    let sub = Submission {
-        text: text.into(),
-        images: vec![image],
-    };
+    app.input_box.attach_image(image);
+    let sub = app.input_box.current_submission().unwrap();
+    let sent = sub.text.clone();
     app.waking_agents.insert(child.id());
     app.active_chat = 0;
     app.update(Msg::Paste(ROOT_DRAFT.into()));
@@ -1319,13 +1317,14 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
         // It is for the next message.
         assert_eq!(app.parked_inputs[&Some(child.id())].typed().images.len(), 1);
     } else {
-        assert_eq!(received_input(&input_rx).message, text);
+        assert_eq!(received_input(&input_rx).message, sent);
     }
     assert!(!app.main_chat().last_message_text().contains("ls"));
     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
     app.active_chat = 1;
     app.update(Msg::Key(kb::UNDO.to_key_event()));
-    assert_eq!(app.input_box.buffer.value(), "");
+    let kept = if text == "!ls" { "[Image 1]" } else { "" };
+    assert_eq!(app.input_box.buffer.value(), kept);
 }
 
 /// A closed agent gets no more events, and what its last call drew stays to be

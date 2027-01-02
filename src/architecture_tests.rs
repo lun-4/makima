@@ -293,6 +293,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "block_on",
         "the wait for the next event, with a limit",
     ),
+    (
+        "makima-ui/src/image.rs",
+        "block_on",
+        "on the thread that reads an image from the web",
+    ),
     ("makima-ui/src/input.rs", "recv", "on the thread that reads"),
     (
         "makima-ui/src/terminal.rs",

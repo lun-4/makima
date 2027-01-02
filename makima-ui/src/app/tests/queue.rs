@@ -199,13 +199,13 @@ fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
 }
 
 /// `|` is the caret, and the user goes on with `more`. In the input of an agent that is not in front, too.
-#[test_case("|", &["a"], "a\n|", "a\nmore" ; "to_an_empty_input")]
-#[test_case("|", &["a", "b"], "a\nb\n|", "a\nb\nmore" ; "two_to_an_empty_input")]
-#[test_case("|", &["a", ""], "a\n|", "a\nmore" ; "one_that_was_only_an_image")]
-#[test_case("|", &[""], "|", "more" ; "only_an_image")]
-#[test_case("typ|ed", &["a", "b"], "typ|ed\na\nb", "typmoreed\na\nb" ; "below_a_text")]
-#[test_case("typed|", &["a"], "typed|\na", "typedmore\na" ; "below_a_text_with_the_caret_at_its_end")]
-#[test_case("é\nty|", &["a"], "é\nty|\na", "é\ntymore\na" ; "below_two_lines")]
+#[test_case("|", &["a"], "a [Image 1]\n|", "a [Image 1]\nmore" ; "to_an_empty_input")]
+#[test_case("|", &["a", "b"], "a [Image 1]\nb [Image 2]\n|", "a [Image 1]\nb [Image 2]\nmore" ; "two_to_an_empty_input")]
+#[test_case("|", &["a", ""], "a [Image 1] [Image 2]\n|", "a [Image 1] [Image 2]\nmore" ; "one_that_was_only_an_image")]
+#[test_case("|", &[""], "[Image 1]\n|", "[Image 1]\nmore" ; "only_an_image")]
+#[test_case("typ|ed", &["a", "b"], "typ|ed\na [Image 1]\nb [Image 2]", "typmoreed\na [Image 1]\nb [Image 2]" ; "below_a_text")]
+#[test_case("typed|", &["a"], "typed|\na [Image 1]", "typedmore\na [Image 1]" ; "below_a_text_with_the_caret_at_its_end")]
+#[test_case("é\nty|", &["a"], "é\nty|\na [Image 1]", "é\ntymore\na [Image 1]" ; "below_two_lines")]
 fn what_waited_when_the_user_stopped(typed: &str, waited: &[&str], shown: &str, sent: &str) {
     let (before, after) = typed.split_once('|').unwrap();
     for in_front in [true, false] {

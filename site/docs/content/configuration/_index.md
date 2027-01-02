@@ -73,7 +73,7 @@ All fields are optional. Typos in field names cause an error right away.
 |-------|------|---------|-----|-------------|
 | `splash_animation` | bool | `true` | - | Show splash animation on startup |
 | `scrollbar` | bool | `true` | - | Show a draggable vertical scrollbar in scrollable areas |
-| `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support (Kitty graphics and tmux passthrough are detected automatically without manual multiplexer flags), falling back to an [image] line when off |
+| `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support (Kitty graphics and tmux passthrough are detected automatically without manual multiplexer flags), and the images of the prompt as thumbnails above its text, falling back to an [image] line and to chips when off |
 | `copy_markdown` | bool | `true` | - | Copy messages as Markdown when selecting them with the mouse. When off, the text is copied as it is drawn |
 | `powerline_arrows` | bool | `true` | - | End message and tool labels in a Powerline arrow, which needs a Nerd Font or a terminal that draws the glyph itself. When off, they end in a plain `>` |
 | `notifications` | string | `auto` | - | Terminal notification method: auto, osc9, bell, or off |

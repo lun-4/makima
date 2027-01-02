@@ -10,6 +10,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::{Action, App, FLASH_NO_AGENT_CHAT, InputAction, Notice};
 use crate::click::{ScrollOwner, Surface};
+use crate::components::Overlay;
 use crate::components::input::InputBox;
 use crate::components::pointer::{Beneath, Cover, Hit, Pointer};
 use crate::repaint::Dirty;
@@ -177,6 +178,10 @@ impl App {
             }
             Surface::Float(id) => {
                 self.screen.floats.dismiss(id);
+                vec![]
+            }
+            Surface::Image => {
+                self.image_viewer.close();
                 vec![]
             }
             _ => vec![],

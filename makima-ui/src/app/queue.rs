@@ -17,6 +17,7 @@ use super::{Action, App, Notice, Status, shell};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
+use crate::text_buffer::markers::without_markers;
 use crate::theme;
 
 #[cfg(test)]
@@ -288,7 +289,8 @@ impl App {
         Ok(vec![])
     }
 
-    /// The images stay for the next message.
+    /// The images stay for the next message, and their `[Image N]` are no part
+    /// of the command.
     fn send_shell_command(
         &mut self,
         agent: Option<AgentId>,
@@ -311,7 +313,11 @@ impl App {
         }
         let chat = self.chat_key(target);
         self.accept_submission_in(chat, &sub);
-        if let Err(error) = self.send(target, sub.clone(), false) {
+        let command = Submission {
+            text: without_markers(&sub.text, sub.images.len()),
+            images: sub.images.clone(),
+        };
+        if let Err(error) = self.send(target, command, false) {
             self.give_back_to(chat, sub.text, sub.images, &error);
         }
         self.follow_outbox();

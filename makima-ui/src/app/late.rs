@@ -10,7 +10,9 @@ use makima_providers::ImageSource;
 use super::composer::{MAYBE_SENT, with_images};
 use super::{App, Notice};
 use crate::components::input::Submission;
+use crate::components::input::joined;
 use crate::repaint::Dirty;
+use crate::text_buffer::markers::with_all_markers;
 
 pub(super) const WORKER_BUSY: &str = "The session is busy. This goes on once it has answered.";
 pub(super) const WORKER_BUSY_KEY: &str = "worker_busy";
@@ -18,6 +20,7 @@ const NOT_SENT: &str = "This was not sent";
 const DROPPED: &str =
     "The agent was stopped or went back, and did not get what is in the input again";
 const DROPPED_KEY: &str = "dropped_prompt";
+const LINE_BREAK: &str = "\n";
 
 /// A message that left the input box, or is on its way back, and for which there
 /// is no answer yet.
@@ -29,15 +32,15 @@ type GoesOn = Box<dyn FnMut(&mut App) -> bool + Send>;
 #[derive(Default)]
 pub(super) struct LateAnswers(Vec<GoesOn>);
 
-/// What is typed, behind a message that was not sent.
-fn before(text: String, mut images: Vec<ImageSource>, typed: Submission) -> Submission {
-    images.extend(typed.images);
-    let text = match (text.is_empty(), typed.text.is_empty()) {
-        (_, true) => text,
-        (true, false) => typed.text,
-        (false, false) => format!("{text}\n{}", typed.text),
+/// What is typed, behind a message that was not sent. Its markers count on
+/// from those of the message.
+fn before(text: String, images: Vec<ImageSource>, typed: Submission) -> Submission {
+    let text = with_all_markers(text, images.len());
+    let between = match text.is_empty() || typed.text.is_empty() {
+        true => "",
+        false => LINE_BREAK,
     };
-    Submission { text, images }
+    joined(Submission { text, images }, typed, between)
 }
 
 impl App {
@@ -235,7 +238,11 @@ mod tests {
         app.follow_saved();
         let left = app.typed_journal();
         let kept = left.draft(None).unwrap();
-        assert_eq!((kept.text(), kept.images().len()), (draft.as_str(), 1));
+        let with_marker = format!("{TEXT} [Image 1]\n{TYPED}");
+        assert_eq!(
+            (kept.text(), kept.images().len()),
+            (with_marker.as_str(), 1)
+        );
 
         let mut again = test_app();
         let journal = again.journal().unwrap();
@@ -246,7 +253,8 @@ mod tests {
             Some(kept.images().to_vec()),
         );
         again.restore_resumed_session();
-        assert_eq!(again.input_box.buffer.value(), draft);
+        let marked = format!("{draft} [Image 1]");
+        assert_eq!(again.input_box.buffer.value(), marked);
         assert_eq!(again.input_box.pending_images().len(), 1);
     }
 
@@ -364,7 +372,11 @@ mod tests {
         assert!(app.hear_lines());
         assert!(!app.is_sending() && app.input_box.is_empty());
         app.swap_input(Some(child));
-        assert!(app.input_box.typed() == removed);
+        let marked = Submission {
+            text: format!("{TEXT} [Image 1]"),
+            ..removed
+        };
+        assert!(app.input_box.typed() == marked);
     }
 
     /// Or it would be sent twice.
@@ -480,7 +492,7 @@ mod tests {
         let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
         app.give_back(TEXT.to_owned(), vec![image], REFUSED);
         let typed = app.input_box.typed();
-        assert_eq!(typed.text, format!("{TEXT}\nsomething new"));
+        assert_eq!(typed.text, format!("{TEXT} [Image 1]\nsomething new"));
         assert_eq!(typed.images.len(), 1);
         let notice = app.last_notice().unwrap();
         assert!(notice.contains(REFUSED) && notice.contains(NOT_SENT));
@@ -705,5 +717,26 @@ mod tests {
         app.follow_lines();
         assert!(worker.has_refusal(REQUEST));
         assert!(!app.permission_active());
+    }
+
+    #[test_case("a [Image 1]", "b [Image 1]", "a [Image 1]\nb [Image 2]" ; "both_with_markers")]
+    #[test_case("a", "b [Image 1]", "a [Image 1]\nb [Image 2]" ; "a_message_without_its_marker")]
+    #[test_case("", "b [Image 1]", "[Image 1]\nb [Image 2]" ; "only_an_image")]
+    fn what_comes_back_goes_first_and_the_typed_markers_count_on(
+        back: &str,
+        typed: &str,
+        expected: &str,
+    ) {
+        let (returned, mine) = (
+            image(),
+            ImageSource::new(ImageMediaType::Png, "bWluZQ==".into()),
+        );
+        let typed = Submission {
+            text: typed.into(),
+            images: vec![mine.clone()],
+        };
+        let both = super::before(back.into(), vec![returned.clone()], typed);
+        assert_eq!(both.text, expected);
+        assert_eq!(both.images, [returned, mine]);
     }
 }
