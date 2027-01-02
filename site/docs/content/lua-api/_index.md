@@ -10495,6 +10495,10 @@ function ToolView:highlight(text, ext, line_for, hl_opts)
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
 -- prints its notice first and shifts them.
 function ToolView:visible_count()
+
+-- The one hidden line, if the view kept it. Lines past the expansion cap, or
+-- omitted from the source, are not kept, and a notice tells of them instead.
+function ToolView:single_hidden_line()
 function ToolView:toggle()
 function ToolView:flush()
 function ToolView:update_line(all_idx, line)
