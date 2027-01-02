@@ -1048,7 +1048,9 @@ makima.api.register_prompt_template({spec})
 Register a prompt template: the text an agent's system prompt is built
 from. Each `{{slot}}` marker in `text` takes the contributions of
 `register_prompt_hint` (a `many` slot) or `set_prompt` (a `single`
-slot), and `{{instructions}}` takes the project instructions. Hints may
+slot), and `{{instructions}}` takes the project instructions. The text
+outside the markers takes the prompt variables (`{cwd}`, `{platform}`,
+`{date}`, `{identity_name}`); what plugins contribute stays as given. Hints may
 name a template that registers later; the host matches them when it
 assembles a prompt.
 
@@ -1099,7 +1101,7 @@ plugin is loading.
 **Parameters:**
 
 - `{spec}` (`table`) Text specification:
-  - `name` (`string`) Required. One of the host's text names (`environment`, `model_identity`, `empty_response`, `output_limit`, `interrupt`, `late_reports`, `saved_output`, `compaction_continue`).
+  - `name` (`string`) Required. One of the host's text names (`environment`, `model_identity`, `empty_response`, `output_limit`, `interrupt`, `late_reports`, `saved_output`, `compaction_continue`, `changed_values`, `retired_tool`, `outside_mode_tool`).
   - `text` (`string`) Required. The text, with the variables its name documents. Max 1 MiB.
 
 **Example:**

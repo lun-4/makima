@@ -6,11 +6,11 @@
 //! compaction, a switch to another provider, `/reload-context`, and opening
 //! the session (which starts without one). Between those, a prompt value
 //! that changes (the date, the working directory, the mode, instructions,
-//! prompt hints, the model of the same provider) reaches the model as one
-//! system note with only what changed, each at its latest value. The values
-//! a note gives are digests in the note itself, so what the model was told
-//! is read from the history, and a rewind that drops a note drops what it
-//! told.
+//! the prompt template and its slots, the model of the same provider)
+//! reaches the model as one system note with only what changed, each at its
+//! latest value. The values a note gives are digests in the note itself, so
+//! what the model was told is read from the history, and a rewind that
+//! drops a note drops what it told.
 //!
 //! Tools that leave stay in the list and are refused when called. New ones
 //! wait for a rebuild, except those that join live: the tools a plugin

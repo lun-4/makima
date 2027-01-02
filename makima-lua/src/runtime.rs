@@ -114,10 +114,12 @@ pub(crate) struct PromptHintRegistration {
 
 pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistration>>;
 
-/// What each hint callback last answered, by plugin, slot and name, so one
-/// that fails keeps giving it.
+/// The plugin, slot and name of a prompt hint.
+pub(crate) type HintKey = (Arc<str>, Arc<str>, Arc<str>);
+
+/// What each hint callback last answered, so one that fails keeps giving it.
 #[derive(Default)]
-pub(crate) struct LastHintAnswers(HashMap<(Arc<str>, Arc<str>, Arc<str>), Option<String>>);
+pub(crate) struct LastHintAnswers(HashMap<HintKey, Option<String>>);
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {
