@@ -273,6 +273,23 @@ fn a_choice_takes_the_place_of_an_own_answer_that_was_left() {
     assert_eq!(form.dismissal(), chosen);
 }
 
+/// Ctrl+C while the field shows no own answer: there is none.
+#[test]
+fn an_own_answer_that_was_emptied_is_gone() {
+    const OWN: &str = "mine";
+    let mut form = form(json!([
+        { "question": "A?", "options": [{ "label": "a1" }], (DRAFT): [OWN] },
+    ]));
+    press(&mut form, &[KeyCode::Down, KeyCode::Enter]);
+    assert!(form.is_editing());
+    press(&mut form, &[KeyCode::Backspace; OWN.len()]);
+    assert_eq!(form.handle_key(ctrl('c')), QuestionAction::Dismissed);
+    assert_eq!(
+        form.dismissal(),
+        json!({ "dismissed": true, "answers": [[]] })
+    );
+}
+
 #[test]
 fn a_draft_is_what_the_form_begins_with() {
     let form = form(json!([

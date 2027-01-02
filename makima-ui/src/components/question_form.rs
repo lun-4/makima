@@ -652,7 +652,13 @@ impl QuestionForm {
         let mut answers = self.answers.clone();
         let mut unsent = self.unsent.clone();
         if self.mode == Mode::Editing {
-            unsent[self.tab] = self.typed();
+            let typed = self.typed();
+            let own = self.questions[self.tab].custom_index(&answers[self.tab]);
+            // The field is the answer: one that was emptied is gone.
+            if let Some(index) = own.filter(|_| typed.is_empty()) {
+                answers[self.tab].remove(index);
+            }
+            unsent[self.tab] = typed;
         }
         for (tab, typed) in unsent.into_iter().enumerate() {
             let question = &self.questions[tab];

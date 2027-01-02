@@ -24,7 +24,9 @@ pub struct QuestionParams {
     pub subagent: Option<Box<Subagent>>,
     /// Tool call id.
     pub id: String,
-    /// The `question` tool's own JSON, passed through.
+    /// The `question` tool's own JSON, passed through. A question may carry
+    /// `"draft"`, the labels it was answered with when the same questions were
+    /// dismissed last, and the first one `"draft_feedback"`, to begin with.
     pub questions: Value,
 }
 
@@ -34,6 +36,9 @@ pub struct QuestionResult {
     /// `{"answers": [["label"], ...]}` with one array per question, or
     /// `{"dismissed": true}`. A `"feedback"` next to the answers is what the
     /// user said on the form as a whole. It is trimmed, and absent when blank.
+    /// A dismissal may carry the answers and the feedback entered by then,
+    /// which the tool keeps as a draft. Without `"answers"` an earlier draft
+    /// stays, and with nothing entered it is dropped.
     pub answer: Value,
 }
 

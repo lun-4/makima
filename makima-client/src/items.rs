@@ -14,9 +14,8 @@ use crate::{
     calls::{Calls, MADE_ROWS},
     connection::Call,
     journal::{Change, Journal, Piece},
-    live::LiveNames,
     view::{Item, MadeCall, Milestone, SessionPart, ToolState},
-    writers::{Writer, Writers},
+    writers::{Names, Writer, Writers},
 };
 
 /// Of one step.
@@ -193,24 +192,13 @@ impl Items {
         self.writers.changed(is_thinking);
     }
 
-    /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by). Both names are asked
-    /// for while it writes, so that what it wrote keeps them once it is saved.
-    pub(crate) fn live_writer(&mut self, journal: &Journal) -> LiveNames {
+    /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by).
+    pub(crate) fn live_writers(&mut self, journal: &Journal) -> Names {
         let agent = self.agent(journal).to_owned();
         let Some(generation) = journal.generation(&agent) else {
-            return LiveNames::default();
+            return Names::default();
         };
-        let mut name = |is_thinking| {
-            self.writers.name(Writer {
-                agent: agent.clone(),
-                is_thinking,
-                generation,
-            })
-        };
-        LiveNames {
-            answer: name(false),
-            thought: name(true),
-        }
+        self.writers.names(&agent, generation)
     }
 
     /// As it is shown now.
@@ -782,17 +770,15 @@ pub(crate) mod tests {
         assert_eq!(session.texts(), ["a", "b"]);
     }
 
-    const NAME: &str = "slow";
-
-    fn config() -> Value {
-        let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
-            "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
-        json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } })
-    }
-
     #[test]
     fn whoever_wrote_is_named_once_the_name_is_there() {
-        let mut session = Session::new([config(), of(AGENT, "a"), of(AGENT, "b")]);
+        const NAME: &str = "slow";
+        const THINKS: &str = "slow thinks";
+        let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
+            "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
+        let config =
+            json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
+        let mut session = Session::new([config, of(AGENT, "a"), of(AGENT, "b")]);
         let writers = |session: &Session| {
             let writers = session.screen.0.iter().map(|item| match item {
                 Some(Item::Agent { writer, .. }) => writer.clone(),
@@ -827,33 +813,41 @@ pub(crate) mod tests {
         assert_eq!(session.step(), 2);
         let name = Some(NAME.to_owned());
         assert_eq!(writers(&session), [name.clone(), name.clone()]);
-        assert_eq!(session.items.live_writer(&session.journal).answer, name);
+        let live = session.items.live_writers(&session.journal);
+        assert_eq!((live.text, live.thinking), (name.clone(), None));
+        let (thinker, call) = session.items.ask_writers(&session.journal).remove(0);
+        let params = LabelParams {
+            label: MessageLabel::Thinking,
+            ..params
+        };
+        assert_eq!(call, Call::new(MESSAGE_LABEL, &params));
+        session.items.named(thinker, Some(THINKS.to_owned()));
+        let live = session.items.live_writers(&session.journal);
+        assert_eq!(live.thinking.as_deref(), Some(THINKS));
         session.items.names_changed(false);
-        let asked = session.items.ask_writers(&session.journal);
-        let asked: Vec<bool> = asked.iter().map(|(writer, _)| writer.is_thinking).collect();
-        assert_eq!(asked, [false, true]);
+        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
         session.items.lost();
-        assert_eq!(session.items.ask_writers(&session.journal).len(), 2);
+        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
     }
 
-    /// Thoughts that were written with a name are saved with it, not with the one of nobody.
+    /// What was written while the names were known keeps them once it is saved.
     #[test]
     fn what_was_written_keeps_its_names_once_it_is_saved() {
+        const NAME: &str = "slow";
         const THOUGHTS: &str = "slow[thinking]";
-        let mut session = Session::new([config(), of(AGENT, "a")]);
+        let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
+            "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
+        let config =
+            json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
+        let mut session = Session::new([config, of(AGENT, "a")]);
         session.step();
-        session.items.live_writer(&session.journal);
+        session.items.live_writers(&session.journal);
         for (writer, _) in session.items.ask_writers(&session.journal) {
             let name = if writer.is_thinking { THOUGHTS } else { NAME };
             session.items.named(writer, Some(name.to_owned()));
         }
-        let names = LiveNames {
-            answer: Some(NAME.to_owned()),
-            thought: Some(THOUGHTS.to_owned()),
-        };
-        assert_eq!(session.items.live_writer(&session.journal), names);
         let thought = json!({ "type": "thinking", "thinking": "hm" });
-        let answer = json!({ "type": "text", "text": "a" });
+        let answer = json!({ "type": "text", "text": "b" });
         session.record([json!({ "t": "msg", "id": "m", "agent": AGENT,
             "d": { "role": "assistant", "content": [thought, answer] } })]);
         session.step();

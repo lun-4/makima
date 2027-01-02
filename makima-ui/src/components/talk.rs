@@ -1115,29 +1115,8 @@ mod tests {
             is_anew,
             text: text.to_owned(),
             thinking: thinking.to_owned(),
-            writer: None,
-            thinker: None,
-            coming: Vec::new(),
-            retry: None,
+            ..Live::default()
         }
-    }
-
-    /// Live thoughts carry the name that they keep once they are saved.
-    #[test]
-    fn live_text_and_thoughts_have_their_own_names() {
-        const ANSWERS: &str = "m-1";
-        const THOUGHTS: &str = "m-1[thinking]";
-        let mut talk = talk();
-        talk.live(&Live {
-            writer: Some(ANSWERS.to_owned()),
-            thinker: Some(THOUGHTS.to_owned()),
-            ..writes("so", "hm", false)
-        });
-        assert_eq!(talk.panel.streaming_text.prefix(), &chip_prefix(ANSWERS));
-        assert_eq!(
-            talk.panel.streaming_thinking.prefix(),
-            &label_prefix(THOUGHTS)
-        );
     }
 
     #[test]
@@ -1588,5 +1567,20 @@ mod tests {
         talk.live(&live(false, "more"));
         talk.live(&live(true, ""));
         assert!(talk.panel.streaming_text.is_empty());
+    }
+
+    #[test]
+    fn thoughts_have_the_name_of_whoever_thinks() {
+        const WRITER: &str = "writes";
+        const THINKER: &str = "thinks";
+        let mut talk = talk();
+        talk.live(&Live {
+            writer: Some(WRITER.to_owned()),
+            thinker: Some(THINKER.to_owned()),
+            ..writes("text", "thoughts", true)
+        });
+        let panel = &talk.panel;
+        assert_eq!(panel.streaming_text.prefix(), &chip_prefix(WRITER));
+        assert_eq!(panel.streaming_thinking.prefix(), &label_prefix(THINKER));
     }
 }
