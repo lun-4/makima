@@ -54,6 +54,7 @@ import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Notice
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadLink
+import pm.l4.ukai.Cover
 import pm.l4.ukai.Navigation
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Screen
@@ -146,6 +147,9 @@ private fun Screens(navigation: Navigation) {
     val world = client.world
     client.form?.let { form -> world?.let { NewThreadSheet(form, it, navigation::stopWriting) } }
     navigation.held?.let { Held(navigation, it, back) }
+    val isCovered = navigation.held != null || client.form != null
+    (screen as? Screen.InThread)?.let { Covers(it.thread, isCovered) }
+    navigation.answering?.let { Covers(it, isCovered) }
     if (isForgetting) {
         Confirm(
             "Forget this phone?",
@@ -160,6 +164,9 @@ private fun Screens(navigation: Navigation) {
         )
     }
 }
+
+@Composable
+private fun Covers(thread: OpenThread, isCovered: Boolean) = LaunchedEffect(thread, isCovered) { thread.cover(Cover.SHEET, isCovered) }
 
 /** What a thread asks, over the list. It closes once nothing is left to answer. */
 @Composable

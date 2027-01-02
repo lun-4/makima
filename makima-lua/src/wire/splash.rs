@@ -4,15 +4,13 @@
 
 use std::future::pending;
 use std::sync::Arc;
+#[cfg(debug_assertions)]
+use std::thread;
 use std::time::{Duration, Instant};
 
 use makima_protocol::buffer::{BufferDiff, BufferSnapshot, BufferUpdate};
-#[cfg(debug_assertions)]
-use makima_protocol::method::read;
 use makima_protocol::method::{SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SPLASH_UPDATE, notice};
 use makima_protocol::rpc::CodecError;
-#[cfg(debug_assertions)]
-use makima_protocol::rpc::Message;
 use makima_protocol::splash::{SplashHide, SplashShow, SplashTaken, SplashUpdate};
 use smol::Timer;
 
@@ -290,16 +288,10 @@ fn encode_taken(show: u64, version: Option<u64>) -> Result<String, CodecError> {
 }
 
 /// The frames of a splash that a UI shows. Dropping it hides the splash.
-pub struct SplashFeed(Feed);
-
-enum Feed {
-    Wire {
-        queue: Arc<CallQueue>,
-        show: u64,
-        frames: flume::Receiver<SplashLines>,
-    },
-    #[cfg(debug_assertions)]
-    Direct(Box<DirectSplash>),
+pub struct SplashFeed {
+    queue: Arc<CallQueue>,
+    show: u64,
+    frames: flume::Receiver<SplashLines>,
 }
 
 impl SplashFeed {
@@ -309,127 +301,41 @@ impl SplashFeed {
         let id = show.show;
         queue
             .send(PortMessage::Splash(SplashCall::Show { show, frames }))
-            .then(|| {
-                Self(Feed::Wire {
-                    queue: Arc::clone(queue),
-                    show: id,
-                    frames: received,
-                })
+            .then(|| Self {
+                queue: Arc::clone(queue),
+                show: id,
+                frames: received,
             })
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn direct(host: EventHandle, show: SplashShow) -> Option<Self> {
-        let mut splash = DirectSplash {
-            host,
-            painter: SplashPainter::new(show),
-            answer: None,
-            shown: ShownSplash::default(),
-        };
-        splash.ask();
-        splash
-            .answer
-            .is_some()
-            .then(|| Self(Feed::Direct(Box::new(splash))))
     }
 
     /// The next frame if it is there. Only then is another one drawn.
     pub fn take(&mut self) -> Option<SplashLines> {
-        match &mut self.0 {
-            Feed::Wire {
-                queue,
-                show,
-                frames,
-            } => {
-                let lines = frames.try_recv().ok()?;
-                queue.send(PortMessage::Splash(SplashCall::Taken { show: *show }));
-                Some(lines)
-            }
-            #[cfg(debug_assertions)]
-            Feed::Direct(splash) => splash.take(),
-        }
+        let lines = self.frames.try_recv().ok()?;
+        self.queue
+            .send(PortMessage::Splash(SplashCall::Taken { show: self.show }));
+        Some(lines)
     }
 
     /// No further frame can come.
     pub fn is_closed(&self) -> bool {
-        match &self.0 {
-            Feed::Wire { frames, .. } => frames.is_disconnected() && frames.is_empty(),
-            #[cfg(debug_assertions)]
-            Feed::Direct(splash) => splash.host.is_disconnected(),
-        }
+        self.frames.is_disconnected() && self.frames.is_empty()
     }
 
     /// Blocks until the frame that is being drawn is there to take.
     #[cfg(debug_assertions)]
     pub fn wait_for_test(&mut self, timeout: Duration) {
-        let Feed::Direct(splash) = &mut self.0 else {
-            unreachable!("only a direct splash is waited for");
-        };
-        let Some(answer) = splash.answer.take() else {
-            return;
-        };
-        let (reply, ready) = flume::bounded(1);
-        match answer.recv_timeout(timeout) {
-            Ok(frame) => reply.send(frame).expect("the receiver is here"),
-            Err(flume::RecvTimeoutError::Disconnected) => {}
-            Err(flume::RecvTimeoutError::Timeout) => panic!("the splash host did not answer"),
+        let deadline = Instant::now() + timeout;
+        while self.frames.is_empty() && !self.frames.is_disconnected() {
+            assert!(Instant::now() < deadline, "the splash host did not answer");
+            thread::yield_now();
         }
-        splash.answer = Some(ready);
     }
 }
 
 impl Drop for SplashFeed {
     fn drop(&mut self) {
-        match &self.0 {
-            Feed::Wire { queue, show, .. } => {
-                queue.send(PortMessage::Splash(SplashCall::Hide { show: *show }));
-            }
-            #[cfg(debug_assertions)]
-            Feed::Direct(_) => {}
-        }
+        let show = self.show;
+        self.queue
+            .send(PortMessage::Splash(SplashCall::Hide { show }));
     }
-}
-
-/// Paints when the UI looks, for tests that answer the host's requests
-/// themselves. Frames still pass the codec.
-#[cfg(debug_assertions)]
-struct DirectSplash {
-    host: EventHandle,
-    painter: SplashPainter,
-    answer: Option<flume::Receiver<Option<SplashFrame>>>,
-    shown: ShownSplash,
-}
-
-#[cfg(debug_assertions)]
-impl DirectSplash {
-    fn ask(&mut self) {
-        if self.painter.wants_frame() {
-            self.answer = self.painter.request(&self.host);
-        }
-    }
-
-    fn take(&mut self) -> Option<SplashLines> {
-        let answer = self.answer.as_ref().map(flume::Receiver::try_recv);
-        if let Some(Err(flume::TryRecvError::Empty)) = answer {
-            return None;
-        }
-        let lines = answer.and_then(Result::ok).and_then(|frame| {
-            let update = self.painter.drawn(frame);
-            let lines = self.shown.update(cross(&update).update);
-            self.painter.taken(self.shown.version());
-            lines
-        });
-        self.answer = None;
-        self.ask();
-        lines
-    }
-}
-
-#[cfg(debug_assertions)]
-fn cross(update: &SplashUpdate) -> SplashUpdate {
-    let line = notice::<SPLASH_UPDATE>(update).expect("a frame encodes");
-    let Ok(Message::Notification(received)) = Message::decode(&line) else {
-        panic!("a frame is a notification");
-    };
-    read::<SPLASH_UPDATE>(received.params).expect("a frame survives the codec")
 }

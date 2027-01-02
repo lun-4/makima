@@ -1777,6 +1777,39 @@ fn note(text: String, is_error: bool) -> Piece {
     Piece::Note { text, is_error }
 }
 
+/// Each answer of {agent} in {records} with the model that a screen names for it, the oldest first.
+/// For tests of what writes journals.
+#[cfg(any(test, feature = "test-support"))]
+pub fn answer_models<'a>(
+    records: impl IntoIterator<Item = &'a str>,
+    agent: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut journal = Journal::new(false);
+    for record in records {
+        journal.read(&mut Out::default(), record);
+    }
+    let answers = journal.pieces(agent, 0).filter_map(|piece| match piece {
+        Piece::Answer {
+            text,
+            is_thinking: false,
+            generation,
+            ..
+        } => Some((text.clone(), *generation)),
+        _ => None,
+    });
+    let model_of = |place| {
+        journal
+            .config(agent, place)
+            .map(|(_, config)| &config.model)
+    };
+    answers
+        .map(|(text, generation)| {
+            let model = generation.and_then(model_of);
+            (text, model.map(|it| format!("{}/{}", it.provider, it.id)))
+        })
+        .collect()
+}
+
 fn answer(text: String, is_thinking: bool, generation: Option<u64>) -> Piece {
     Piece::Answer {
         text,

@@ -1,7 +1,7 @@
 //! `/rc`: a session of a makima closes there, and the daemon opens it.
 //!
 //! Where a test kills one side, that side or the other one waits at a named step
-//! of the handover (`makima_storage::halt`), so no case depends on timing.
+//! of the handover (`ukai_client::halt`), so no case depends on timing.
 
 use std::env;
 use std::fs;
@@ -11,13 +11,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use makima_protocol::hello::PROTOCOL_VERSION;
-use makima_storage::halt::HALT_ENV;
 use makima_storage::session_lock::OPEN_ELSEWHERE_MSG;
 use makima_storage::store::{SqliteStore, Store};
 use makima_store_remote::discovery::HostId;
 use makima_ui::KEPT_BY_DAEMON;
 use serde_json::{Value, json};
 use test_case::test_case;
+use ukai_client::halt::HALT_ENV;
 use ukai_daemon::{DaemonFile, IDLE_LIMIT, ThreadState};
 use ukai_protocol::{ProjectInfo, Request};
 
@@ -38,7 +38,7 @@ const NEWER_PROTOCOL: u32 = 99;
 pub(super) const ENTER: &[u8] = b"\r";
 pub(super) const ESCAPE: &[u8] = b"\x1b";
 pub(super) const INTERRUPT: &[u8] = b"\x03";
-const PROMPT_MARK: &str = "❯";
+pub(super) const PROMPT_MARK: &str = "❯";
 const ON_DAEMON: &str = "[daemon]";
 const TO_DAEMON: &str = "[to daemon, after";
 const HERE_AGAIN: &str = "stays here";

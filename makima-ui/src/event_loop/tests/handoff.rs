@@ -169,7 +169,9 @@ fn what_is_typed_while_the_session_is_closed_is_in_the_history_when_makima_leave
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].app.phase == Phase::Giving
         });
+        catch_up(&event_loop.sessions[0]);
         let app = &mut event_loop.sessions[0].app;
+        app.hear_saved();
         app.remember_what_no_session_has();
         assert_eq!(app.input_box.buffer.value(), DRAFT, "the session has it");
         app.input_box.set_input(TYPED.into());

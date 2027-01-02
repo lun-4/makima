@@ -20,11 +20,10 @@ use makima_agent::{
         Draft as TypedDraft, Head, JournalMessage, JournalPlace, JournalReplica,
         SessionJournalSnapshot,
     },
-    message_labels::MessageConfigs,
 };
 use makima_domain::id::{AgentId, MakimaId, RANDOM_BYTES, TurnId};
 use makima_json::{Spanned, from_str};
-use makima_providers::{ContentBlock, Message as Typed, Role, TokenUsage};
+use makima_providers::{ContentBlock, Message as Typed, TokenUsage};
 use makima_storage::calls::{CallOp, SavedCall};
 use makima_storage::plans::{PLAN_STATE_KEY, PlanSlot};
 use makima_storage::session_state::{StateChange, StoredCallOp};
@@ -42,7 +41,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{Config, Conversation, Cursor, Journal, Piece};
-use crate::{out::Out, saved::Draft, values::Raw, wire::OutputLines};
+use crate::{answer_models, out::Out, saved::Draft, values::Raw, wire::OutputLines};
 
 const JOURNALS: usize = 1_000;
 const MOST_STEPS: usize = 40;
@@ -55,11 +54,7 @@ const JOURNALS_ENV: &str = "MAKIMA_TEST_JOURNALS";
 const OBSERVATION: &str = "observation";
 const SYSTEM_NOTE: &str = "system_note";
 /// What differs, and what this crate does then.
-const KNOWN: [(&str, &str); 4] = [
-    (
-        "writer",
-        "what was said in no turn has the setup of the last one, and there none or the newest",
-    ),
+const KNOWN: [(&str, &str); 3] = [
     ("last turn", "it does not hear that a rewind cleared a turn"),
     (
         "last end",
@@ -71,7 +66,7 @@ const KNOWN: [(&str, &str); 4] = [
     ),
 ];
 /// Those of them that a random journal has which is no copy.
-const KNOWN_IN_ANY: [&str; 2] = ["writer", "last turn"];
+const KNOWN_IN_ANY: [&str; 1] = ["last turn"];
 const CENTS: f64 = 1e6;
 const POSTS: &str = "posts of ";
 const REFUSED: &str = "refused";
@@ -232,7 +227,7 @@ fn shown(piece: &Piece) -> Option<Value> {
 }
 
 /// The messages that the model has, each with what is shown of it, unless it came with a compaction.
-fn own_messages(conversation: &Conversation) -> Vec<(String, Option<Value>, Option<u64>)> {
+fn own_messages(conversation: &Conversation) -> Vec<(String, Option<Value>)> {
     let ids: BTreeMap<usize, &String> = conversation
         .known
         .iter()
@@ -247,12 +242,8 @@ fn own_messages(conversation: &Conversation) -> Vec<(String, Option<Value>, Opti
         }
         if let Some(id) = ids.get(&place) {
             let pieces = &conversation.pieces[moment.pieces.clone()];
-            let generation = pieces.iter().find_map(|piece| match piece {
-                Piece::Answer { generation, .. } => *generation,
-                _ => None,
-            });
             let shown: Vec<Value> = pieces.iter().filter_map(shown).collect();
-            found.push(((*id).clone(), Some(json!(shown)), generation));
+            found.push(((*id).clone(), Some(json!(shown))));
         }
         at = moment.before;
     }
@@ -324,15 +315,9 @@ fn own_facts(client: &Client) -> Facts {
         let messages = own_messages(conversation);
         let ids: Vec<&String> = messages.iter().map(|(id, ..)| id).collect();
         fact(named(agent, "messages"), json!(ids));
-        for (id, shown, generation) in &messages {
+        for (id, shown) in &messages {
             if *shown != Some(json!([])) || !client.kept.contains(id) {
                 fact(named(id, "text"), json!(shown));
-            }
-            if let Some(generation) = generation {
-                let of = journal
-                    .config(agent, *generation)
-                    .map(|it| own_config(&it.1));
-                fact(named(id, "writer"), json!(of));
             }
         }
         let posts = conversation.past().flat_map(|it| it.pieces.clone());
@@ -450,7 +435,6 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
     }
     let snapshot = client.replica.projection().map_err(|it| it.to_string())?;
     let view = snapshot.fold().map_err(|it| it.to_string())?;
-    let writers = MessageConfigs::project(&snapshot);
     let root = snapshot.root_agent_id();
     let mut facts = Facts::new();
     let mut fact = |name: String, value: Value| {
@@ -493,20 +477,6 @@ fn typed_facts(client: &mut TypedClient) -> Result<Facts, String> {
         fact(named(agent, "messages"), json!(*history.ids));
         for (id, message) in history.ids.iter().zip(history.messages.iter()) {
             fact(named(id, "text"), typed_text(message));
-            let writes = |it: &ContentBlock| match it {
-                ContentBlock::Text { text } | ContentBlock::Thinking { thinking: text, .. } => {
-                    !text.trim().is_empty()
-                }
-                ContentBlock::Image { .. } => true,
-                _ => false,
-            };
-            if message.role == Role::Assistant && message.content.iter().any(writes) {
-                let config = writers
-                    .message(agent, *id)
-                    .and_then(|seq| writers.config(agent, seq))
-                    .map(|it| &it.config);
-                fact(named(id, "writer"), json!(config.map(typed_config)));
-            }
             for block in &message.content {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
@@ -1663,15 +1633,35 @@ fn of_the_main_agent(records: Vec<Value>) -> Vec<Value> {
 }
 
 /// What was wrong once.
-#[test_case(after_a_command() ; "a prompt after a command and a switch of the model")]
-#[test_case(after_waiting() ; "a switch of the model while a prompt waited")]
-#[test_case(after_a_restart() ; "another model after a restart")]
 #[test_case(titled_in_a_copy() ; "the title of a copy")]
 #[test_case(sized_in_a_copy() ; "the size of the context in a copy")]
 #[test_case(rewound_to_behind_a_post() ; "a rewind to the prompt behind a post")]
 fn nothing_differs(records: Vec<Value>) {
     let found = compare(&at_once(&of_the_main_agent(records)));
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// What was wrong once.
+#[test_case(after_a_command(), &[1, 2] ; "a prompt after a command and a switch of the model")]
+#[test_case(after_waiting(), &[2] ; "a switch of the model while a prompt waited")]
+#[test_case(after_a_restart(), &[1] ; "another model after a restart")]
+fn an_answer_has_the_model_of_its_turn(records: Vec<Value>, models: &[u64]) {
+    let records: Vec<String> = of_the_main_agent(records)
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    let answers = answer_models(records.iter().map(String::as_str), &agent_id(0).to_string());
+    let models: Vec<Option<String>> = models
+        .iter()
+        .map(|it| Some(format!("mock/model {it}")))
+        .collect();
+    assert_eq!(
+        answers
+            .into_iter()
+            .map(|(_, model)| model)
+            .collect::<Vec<_>>(),
+        models
+    );
 }
 
 /// One that is mended does not belong in [`KNOWN`] any more.

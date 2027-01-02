@@ -549,7 +549,7 @@ fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) 
             ..Default::default()
         }),
     );
-    app.take_turn();
+    app.hear_until_now();
     app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
     let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
     (app, screen)

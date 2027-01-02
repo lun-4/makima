@@ -1142,8 +1142,9 @@ had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
-`parent_tool_id` for a call that another call made, such as one in a `batch`
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id`, `tool`, `cwd` (the
+agent's working directory, against which its tools resolve relative paths),
+and `parent_tool_id` for a call that another call made, such as one in a `batch`
 (so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
 of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
@@ -1300,7 +1301,7 @@ makima.api.exec_autocmds("MyEvent", {
 ### `makima.api.declare_slot()` {#makima-api-declare_slot}
 
 ```lua
-makima.api.declare_slot({name}, {default})
+makima.api.declare_slot({name}, {default}, {opts?})
 ```
 
 Create a named extension point owned by your plugin. You provide a
@@ -1310,6 +1311,10 @@ layer first, then inward, ending at {default}.
 
 Throws if another plugin already owns a slot with the same {name}, or
 if {name} starts with `"tool."`, which the host fires itself.
+
+A layer can make the slot do anything its default could. When that takes a
+permission, name it in {opts}.`requires`: the layers of plugins that do not
+hold it are left out, and the chain runs as if they were not there.
 
 The chain is async: the default and every layer may park (`makima.fs.*`,
 `makima.fn.jobwait`, `makima.agent.call_tool`, ...), and so does the
@@ -1322,6 +1327,7 @@ cancels the layers it is waiting on.
 
 - `{name}` (`string`) Unique slot name, e.g. `"myplugin.render"`.
 - `{default}` (`function`) Default implementation, called when no layers wrap it.
+- `{opts?}` (`table?`) `{ requires? }`, the permission a layer must hold, named as in `plugin.toml` (`"run"`).
 
 **Returns:** (`function`) Callable that dispatches through all layers.
 
@@ -10554,31 +10560,23 @@ function TextInput:click(rendered, row, col)
 ```lua
 -- Text the tool plugins share with each other and with the model.
 
-local M = {}
-
 -- Marks a failed tool result wherever the model meets one: a batch child or
 -- a call `code_execution`'s `gather` kept going past.
 M.ERROR_PREFIX = "[ERROR] "
 M.CANCELLED = "cancelled"
+
 -- The rule under a tool's header.
 M.SEPARATOR = "──────"
 
 -- {text} rendered as Markdown wrapped at {width}, or nil when rendering fails.
 function M.markdown(text, width)
-  local ok, lines = pcall(makima.ui.markdown, text, width)
-  return ok and type(lines) == "table" and lines or nil
-end
+
+-- Whether any of the Markdown {lines} shows some text: a lone `<br>`
+-- renders as no line at all.
+function M.shows_text(lines)
 
 -- The Markdown lines of {text}, else {text} as one plain line.
 function M.markdown_or_plain(text, width)
-  local lines = M.markdown(text, width)
-  if not lines or #lines == 0 then
-    return { { { text, "" } } }
-  end
-  return lines
-end
-
-return M
 ```
 
 ### `require("makima.tool_view")`
@@ -10637,7 +10635,8 @@ function ToolView:set_highlight(content, ext)
 -- highlight thread, which a busy machine can make slow, so a tool call must
 -- never wait on it. An {opts.prefix} span starts every line, narrowing the
 -- wrap width to fit it. Only the source lines the view keeps are rendered,
--- and the rest count as omitted. Returns false when {text} is empty.
+-- and the rest count as omitted. A rendering that shows no text keeps the
+-- plain lines. Returns false when {text} is empty.
 function ToolView:set_markdown(text, opts)
 
 -- Shows {content} of the file at {path}: Markdown rendered, anything else

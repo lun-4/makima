@@ -33,6 +33,7 @@ import org.junit.Test
 
 private const val THREAD = "t"
 private const val TITLE = "a title"
+private const val THINKER = "the muse"
 
 private class ScriptedCore : CoreInterface {
     val acts = mutableListOf<Action>()
@@ -131,6 +132,29 @@ class ClientTest {
         assertEquals("half an answer", opened.live.text)
         assertEquals("saved", opened.writing.value.text)
         assertNull(client.world?.warning)
+    }
+
+    @Test
+    fun a_thought_has_the_name_of_its_thinker_once_it_comes() {
+        val opened = client.open(THREAD)
+        fun think(thinking: String, thinker: String?) =
+            show(View.Thread(THREAD, ThreadPart.Live(Live(false, "", thinking, null, thinker, emptyList(), null))))
+        think("**Looking**\nat it", null)
+        assertEquals(ThoughtSoFar(null, "Looking\nat it"), opened.live.thought)
+        think(" closely", THINKER)
+        assertEquals(ThoughtSoFar(THINKER, "Looking\nat it closely"), opened.live.thought)
+    }
+
+    @Test
+    fun an_open_picker_covers_the_thread_until_it_gives_back_what_was_picked() {
+        val opened = client.open(THREAD)
+        core.acts.clear()
+        opened.cover(Cover.PICKER, isCovered = true)
+        opened.cover(Cover.SHEET, isCovered = true)
+        opened.cover(Cover.SHEET, isCovered = false)
+        opened.cover(Cover.PICKER, isCovered = false)
+        val told = core.acts.map { ((it as Action.Thread).act as ThreadAction.Cover).isCovered }
+        assertEquals(listOf(true, false), told)
     }
 
     @Test

@@ -54,7 +54,7 @@ impl App {
             input,
             displayed: None,
         });
-        self.take_turn();
+        self.hear_until_now();
         pushed.is_ok()
     }
 }

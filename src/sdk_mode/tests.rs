@@ -196,6 +196,7 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
         session_options: Default::default(),
         lua_handle: makima_lua::EventHandle::disconnected_for_test(),
         elsewhere: None,
+        stop: StopRequest::default(),
     }
 }
 
@@ -317,7 +318,7 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
             std::fs::remove_dir(&plans).unwrap();
             std::fs::write(&plans, RESET_STATE_VALUE).unwrap();
         }
-        let (user_tx, dispatcher) = session.spawn_dispatcher();
+        let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
         let send = |prompt: &str| {
             let message = serde_json::json!({ "type": "user", "message": { "content": prompt } });
             assert!(
@@ -1736,6 +1737,71 @@ fn an_unprompted_turn_cancelled_before_it_starts_has_a_result_only_for_a_message
     assert_eq!(result["num_turns"], 1);
 }
 
+/// A stop request cancels the turn in flight as an interrupt does, and its
+/// result reaches the client before the session ends.
+#[test]
+fn a_stop_request_cancels_the_turn_in_flight_and_reports_it() {
+    let session = pending_sdk_session();
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    smol::block_on(finish_unless_stopped(
+        &stop,
+        &session.shared,
+        &session.handle.manager,
+        finish_in_flight(
+            &session.shared,
+            &session.handle.manager,
+            &session.handle.answers,
+            async { Ok(()) },
+            None,
+        ),
+    ))
+    .unwrap();
+    let result = session
+        .out_rx
+        .try_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .find(|message| message["type"] == "result")
+        .expect("the cancelled turn reported before the stop went on");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["subtype"], SDK_ERROR_RESULT_SUBTYPE);
+    smol::block_on(session.coordinator.close()).unwrap();
+}
+
+#[test_case(false ; "waiting_for_a_line")]
+#[test_case(true ; "with_a_line_waiting")]
+fn a_stop_request_ends_the_input(line_waits: bool) {
+    let (input, lines) = flume::unbounded();
+    if line_waits {
+        input.send(Ok(SDK_ROOT_PROMPT.to_owned())).unwrap();
+    }
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    assert!(next_line(&lines, &stop).is_none());
+}
+
+#[test]
+fn a_queued_prompt_does_not_start_after_a_stop() {
+    let (queue, queued) = flume::unbounded();
+    queue
+        .send((SDK_ROOT_PROMPT.to_owned(), Vec::new()))
+        .unwrap();
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    assert!(smol::block_on(next_prompt(&queued, &stop)).is_none());
+}
+
+#[test]
+fn lines_are_read_until_the_input_ends() {
+    const INPUT: &[u8] = b"first\n\nlast\n";
+    let lines = read_lines(INPUT);
+    let stop = StopRequest::default();
+    let read: Vec<String> = iter::from_fn(|| next_line(&lines, &stop))
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(read, ["first", "", "last"]);
+}
+
 impl PendingSdkSession {
     fn admit(&self) {
         let input = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
@@ -2005,7 +2071,7 @@ fn session_end_closes_retired_runtimes_after_output_loss() {
     let (session, retired, _out_rx) = session_with_a_retired_runtime(&directory);
     let current = session.current();
     close_output(&current.shared);
-    end_session(session, std::future::pending()).unwrap();
+    end_session(session, std::future::pending(), &StopRequest::default()).unwrap();
     for runtime in [current, retired] {
         let id = runtime.handle.session_id.id();
         assert!(SessionCoordinatorHandle::resolve(id).is_err());
@@ -2021,7 +2087,7 @@ fn a_failed_close_still_ends_the_session() {
     let current_id = session.current().handle.session_id.id();
     smol::block_on(retired.handle.writer().unwrap().close()).unwrap();
     drop(retired);
-    assert!(end_session(session, async { Ok(()) }).is_err());
+    assert!(end_session(session, async { Ok(()) }, &StopRequest::default()).is_err());
     assert!(SessionCoordinatorHandle::resolve(current_id).is_err());
     assert!(out_rx.is_disconnected());
 }
@@ -2157,7 +2223,7 @@ fn protocol_reports_auth_failure_without_an_answer() {
 
     let (out_tx, out_rx) = flume::unbounded();
     let session = SdkSession::new(params, storage, out_tx).unwrap();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     let prompt = serde_json::json!({"type": "user", "message": {"content": SDK_ROOT_PROMPT}});
     assert!(
         handle_sdk_message(&session, &user_tx, serde_json::from_value(prompt).unwrap()).unwrap()
@@ -2216,7 +2282,7 @@ fn sdk_continuation_off_holds_queued_root_prompts() {
     let session = session.unwrap();
     let runtime = session.current();
     let id = runtime.handle.session_id.id().to_string();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
     requests.recv_timeout(HANG_GUARD).unwrap();
     let actor = runtime.root.target.actor().unwrap();
@@ -2310,7 +2376,7 @@ fn sdk_permission_mode_with_pending_root(
         save_default.then_some(false)
     );
     let id = runtime.handle.session_id.id();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
     requests.recv_timeout(HANG_GUARD).unwrap();
     let turn = runtime
@@ -2513,7 +2579,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     ));
     let session = SdkSession::new(params, storage, out_tx).unwrap();
     let runtime = session.current();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     let send = |message| {
         assert!(
             handle_sdk_message(&session, &user_tx, serde_json::from_value(message).unwrap())
@@ -2670,7 +2736,7 @@ impl BtwSession {
         params.model = params.providers.model(&params.model.id).unwrap();
         let session = SdkSession::new(params, state.clone(), out_tx).unwrap();
         host.wait_for_worker_barrier_for_test();
-        let (user_tx, dispatcher) = session.spawn_dispatcher();
+        let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
         send_user(&session, &user_tx, serde_json::json!(SDK_ROOT_PROMPT));
         let turn = requests.recv_timeout(HANG_GUARD).unwrap();
         Self {
@@ -4685,7 +4751,7 @@ fn a_set_model_request_is_remembered() {
         .expect("the control request is answered");
     assert_eq!(response["response"]["subtype"], "success");
     drop(user_tx);
-    end_session(session, async { Ok(()) }).unwrap();
+    end_session(session, async { Ok(()) }, &StopRequest::default()).unwrap();
     assert_eq!(
         makima_storage::model::stored_recents(&storage)
             .unwrap()

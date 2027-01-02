@@ -1316,6 +1316,7 @@ fn overflow() -> AgentError {
 mod attachments;
 mod authority;
 mod btw;
+mod checks;
 mod compactions;
 mod goal;
 mod resend;

@@ -10,7 +10,7 @@ use std::fs::write;
 use std::{
     collections::BTreeMap,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     slice,
     sync::{
         Arc, Mutex,
@@ -20,6 +20,7 @@ use std::{
 };
 
 use futures_lite::future::{or, poll_once, yield_now};
+use makima_client::answer_models;
 use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, Message, Model, ObservationSource, PreparedProvider, Role, provider::unconfigured,
@@ -56,9 +57,8 @@ use crate::{
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
     },
-    message_labels::MessageConfigs,
     session::writer::SessionWriter,
-    test_util::{HANG_GUARD, MockBackend, poll_until},
+    test_util::{HANG_GUARD, MockBackend, poll_until, replayed_records},
     tools::{ToolRegistry, offload::OffloadStore},
 };
 use crate::{CompactionOutcome, ConfigChange, ConfigPatch};
@@ -470,7 +470,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         let actor = agent.actor().unwrap();
         let binding = journal.incarnation(id);
         let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
-        let mut shutdown = Box::pin(manager.shutdown(Duration::ZERO));
+        let mut shutdown = pin!(manager.shutdown(Duration::ZERO));
         let report = poll_once(shutdown.as_mut())
             .await
             .expect("zero-deadline shutdown must not wait for the publication writer");
@@ -4252,24 +4252,11 @@ fn switch_model(model: &str) -> ConfigChange {
 }
 
 /// The model each reply of {agent} names, and the one its label shows.
-fn reply_labels(journal: &SessionJournal, agent: AgentId) -> Vec<(String, String)> {
-    let snapshot = journal.snapshot();
-    let configs = MessageConfigs::project(&snapshot);
-    let history = &snapshot.histories[&agent];
-    history
-        .messages
-        .iter()
-        .zip(history.ids.iter())
-        .filter(|(message, _)| message.role == Role::Assistant)
-        .map(|(message, id)| {
-            let label = configs.message(agent, *id).unwrap();
-            let config = &configs.config(agent, label).unwrap().config;
-            let [ContentBlock::Text { text }] = &message.content[..] else {
-                panic!("the backend replies with one text")
-            };
-            (text.clone(), config.model.to_string())
-        })
-        .collect()
+fn reply_labels(journal: &Arc<SessionJournal>, agent: AgentId) -> Vec<(String, String)> {
+    let records = replayed_records(journal);
+    let replies = answer_models(records.iter().map(String::as_str), &agent.to_string());
+    let labelled = |(text, model): (String, Option<String>)| (text, model.expect("a label"));
+    replies.into_iter().map(labelled).collect()
 }
 
 fn labelled(models: &[&str]) -> Vec<(String, String)> {

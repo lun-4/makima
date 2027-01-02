@@ -108,6 +108,8 @@ fn workflow_toggle_completion_does_not_mutate_another_runtime() {
 
         spawn_root_workflow_toggle(&changed).await.unwrap();
 
+        catch_up(&changed);
+        catch_up(&untouched);
         changed.app.hear_unshown();
         untouched.app.hear_unshown();
         assert!(changed.app.root_config().workflow);
@@ -570,6 +572,7 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
         let commits = actor.subscribe_config_commits();
         discover_fast_support(&actor).await;
         let queued = actor.reserve_prepared_operation(None).unwrap();
+        catch_up(&runtime);
         runtime.app.hear_unshown();
         assert!(runtime.follow_config());
         let change = match switch {
@@ -580,6 +583,7 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
             }),
         };
         queued.commit_when_ready(Some(change)).await.unwrap();
+        catch_up(&runtime);
         runtime.app.hear_unshown();
         assert!(runtime.follow_config());
         let settled = settled_config(&actor).await;
@@ -1442,6 +1446,7 @@ fn pump_directory_change(event_loop: &mut EventLoop<'_>) -> Result<(), String> {
 }
 
 fn observed_cwds(event_loop: &EventLoop<'_>, host: &PluginHost) -> Vec<String> {
+    event_loop.settle_calls();
     host.drain_tasks_for_test();
     event_loop
         .ctx

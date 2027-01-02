@@ -250,6 +250,7 @@ fn print_cancellation_returns_with_persistence_still_gated() {
         let result = run_and_settle(
             task,
             Some(cleanup),
+            &StopRequest::default(),
             async |_| {},
             || {
                 FailingOutput.write_all(b"result")?;
@@ -616,7 +617,7 @@ fn print_failure_cancels_pending_headless_before_next_tool(panic: bool) {
     let actor = root.actor().unwrap();
     let session_id = session.handle.session_id.id();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        with_print_session(session, |_| {
+        with_print_session(session, &StopRequest::default(), |_| {
             if panic {
                 std::panic::panic_any(OUTPUT_ERROR);
             }
@@ -752,6 +753,7 @@ fn run_background(
     replies: Vec<Reply>,
     gates: Vec<Sender<()>>,
     wait_limit: Option<Duration>,
+    stop: StopRequest,
 ) -> BackgroundRun {
     let (end, ended) = flume::bounded(1);
     let tool = local_tool(ToolAudience::all(), move |input, ctx| {
@@ -791,12 +793,19 @@ fn run_background(
             text: Vec::new(),
             gates: [end].into_iter().chain(gates).collect(),
         };
-        let reply = with_print_session(session, |session| {
+        let reply = with_print_session(session, &stop, |session| {
             if !from_prompt {
                 let root = session.root.target.actor().unwrap();
                 smol::block_on(root.latest_ticket().unwrap().wait());
             }
-            collect_turns(session, from_prompt, wait_limit, &mut None, &mut stderr)
+            collect_turns(
+                session,
+                &stop,
+                from_prompt,
+                wait_limit,
+                &mut None,
+                &mut stderr,
+            )
         });
         finished.send((reply.unwrap().0, stderr.text)).unwrap();
     });
@@ -825,7 +834,13 @@ fn received(messages: &[Message], output: &str) -> usize {
 #[test_case(false; "turn_of_a_command")]
 fn a_run_waits_for_its_background_call_and_replies_to_the_result(from_prompt: bool) {
     let replies = vec![Reply::Calls(&[FIRST_CALL]), Reply::Text(FIRST_REPLY)];
-    let run = run_background(from_prompt, replies, Vec::new(), None);
+    let run = run_background(
+        from_prompt,
+        replies,
+        Vec::new(),
+        None,
+        StopRequest::default(),
+    );
     assert_eq!(
         run.stderr,
         format!(
@@ -850,7 +865,7 @@ fn a_run_ends_once_its_agent_stops_the_last_background_call() {
         Reply::Text(FIRST_REPLY),
         Reply::Stop(SECOND_CALL, gate),
     ];
-    let run = run_background(true, replies, vec![proceed], None);
+    let run = run_background(true, replies, vec![proceed], None, StopRequest::default());
     let [both, remaining] = run.stderr.lines().collect::<Vec<_>>()[..] else {
         panic!("{}", run.stderr);
     };
@@ -873,7 +888,7 @@ fn a_failed_turn_ends_the_run_at_once(succeeds_first: bool, notices: usize) {
     }
     // The first call can end before its turn failed, so a second notice can follow.
     let (spare, _spare) = flume::bounded(1);
-    let run = run_background(true, replies, vec![spare], None);
+    let run = run_background(true, replies, vec![spare], None, StopRequest::default());
     assert!(run.reply.is_error);
     assert!(run.reply.result_text.contains(OUTPUT_ERROR));
     assert!(run.stderr.lines().count() >= notices);
@@ -886,7 +901,13 @@ fn a_failed_turn_ends_the_run_at_once(succeeds_first: bool, notices: usize) {
 fn a_run_interrupts_the_calls_left_at_its_wait_limit() {
     let replies = vec![Reply::Calls(&[SECOND_CALL]), Reply::Text(FIRST_REPLY)];
     let (spare, _spare) = flume::bounded(1);
-    let run = run_background(true, replies, vec![spare], Some(Duration::ZERO));
+    let run = run_background(
+        true,
+        replies,
+        vec![spare],
+        Some(Duration::ZERO),
+        StopRequest::default(),
+    );
     let names = format!("{BACKGROUND_TOOL}: {BACKGROUND_TOOL} ({SECOND_CALL})");
     assert_eq!(
         run.stderr,
@@ -898,6 +919,28 @@ fn a_run_interrupts_the_calls_left_at_its_wait_limit() {
     assert!(!run.reply.is_error);
     assert_eq!(run.reply.result_text, FIRST_REPLY);
     assert_eq!(received(&run.last_request, BACKGROUND_STOPPED), 0);
+}
+
+/// The second call never ends and the run has no limit, so only the stop
+/// request that comes once it waits for that call ends it.
+#[test]
+fn a_stop_request_ends_the_wait_for_background_calls() {
+    let stop = StopRequest::default();
+    let (waiting, waits) = flume::bounded(1);
+    let requester = stop.clone();
+    std::thread::spawn(move || {
+        if waits.recv().is_ok() {
+            requester.request_for_test();
+        }
+    });
+    let replies = vec![
+        Reply::Calls(&[FIRST_CALL, SECOND_CALL]),
+        Reply::Text(FIRST_REPLY),
+    ];
+    let run = run_background(true, replies, vec![waiting], None, stop);
+    assert!(run.reply.is_error);
+    assert_eq!(run.reply.result_text, RUN_STOPPED);
+    assert!(run.reply.stop_reason.is_none());
 }
 
 /// The run's own provider is discovered before the session is handed
@@ -967,7 +1010,7 @@ fn print_root_starts_on_its_discovered_provider() {
     )
     .unwrap();
 
-    with_print_session(session, |session| {
+    with_print_session(session, &StopRequest::default(), |session| {
         let config = session.handle.root().effective_config().unwrap().unwrap();
         assert_eq!(config.model.context_window, DISCOVERED_WINDOW);
         host.wait_for_worker_barrier_for_test();
@@ -1013,7 +1056,7 @@ fn print_starts_past_a_check_that_never_finishes() {
         |_, _| Discovery::idle(),
     )
     .unwrap();
-    with_print_session(session, |session| {
+    with_print_session(session, &StopRequest::default(), |session| {
         assert_eq!(session.root.template.listed_models(), [model]);
         Ok(())
     })
@@ -1065,7 +1108,7 @@ fn turn_end_autocmd_reads_its_own_print_session() {
         |_, _| Discovery::idle(),
     )
     .unwrap();
-    with_print_session(session, |session| {
+    with_print_session(session, &StopRequest::default(), |session| {
         host.wait_for_worker_barrier_for_test();
         let ticket = smol::block_on(session.handle.input_tx.admit(input(PRINT_PROMPT)))
             .map_err(|error| eyre!(error))?;
@@ -1100,7 +1143,7 @@ fn print_run_removes_offload_dir() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("saved.txt"), "output").unwrap();
 
-    with_print_session(session, |_| {
+    with_print_session(session, &StopRequest::default(), |_| {
         received.recv_timeout(HANG_GUARD).unwrap();
         Ok(())
     })
@@ -1309,7 +1352,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
     let session_id = session.handle.session_id.id();
     let dir = offload_dir(&state_dir.path().join(SESSIONS_DIR), session_id);
     let mut ran = false;
-    let result = with_print_session(session, |session| {
+    let result = with_print_session(session, &StopRequest::default(), |session| {
         let handle = &session.handle;
         let root = handle.root().clone();
         assert!(session.root.template.opts.fast);
@@ -1353,7 +1396,13 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
         }
         let admission =
             PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
-        let work = dispatch_print(&registry, target, literal, &admission)?;
+        let work = dispatch_print(
+            &registry,
+            target,
+            literal,
+            &admission,
+            &StopRequest::default(),
+        )?;
         if let PrintWork::Reply(Ok(reply)) = &work {
             assert_eq!(
                 root.effective_config().unwrap().unwrap().context.cwd(),
@@ -1508,10 +1557,16 @@ fn dispatch_idle(registry: &CommandRegistry, literal: AgentInput) -> Result<Prin
         |_, _| Discovery::idle(),
     )
     .unwrap();
-    with_print_session(session, |session| {
+    with_print_session(session, &StopRequest::default(), |session| {
         let admission =
             PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
-        dispatch_print(registry, &session.commands, literal, &admission)
+        dispatch_print(
+            registry,
+            &session.commands,
+            literal,
+            &admission,
+            &StopRequest::default(),
+        )
     })
 }
 
@@ -1615,10 +1670,16 @@ fn btw_reply_is_the_result(reply: Reply, expected: Result<&str, &str>) {
         makima_agent::ImageMediaType::Png,
         Arc::from(TINY_PNG),
     ));
-    let work = with_print_session(session, |session| {
+    let work = with_print_session(session, &StopRequest::default(), |session| {
         let admission =
             PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
-        dispatch_print(&registry, &session.commands, literal, &admission)
+        dispatch_print(
+            &registry,
+            &session.commands,
+            literal,
+            &admission,
+            &StopRequest::default(),
+        )
     });
     let PrintWork::Reply(reply) = work.unwrap() else {
         panic!("/btw did not reply");

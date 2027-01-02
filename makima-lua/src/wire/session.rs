@@ -2,9 +2,6 @@
 //! puts journal records, agent events and live tool buffers in one order; the
 //! frontend's [`SessionClient`] hands them out as they come.
 
-#[cfg(debug_assertions)]
-mod direct;
-
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::mem;
@@ -32,14 +29,12 @@ use makima_protocol::buffer::{BufferSnapshot, BufferUpdate};
 use makima_protocol::command::{
     CommandNewsParams, FrontendAnswer, FrontendParams, STALE_TARGET_CODE,
 };
-use makima_protocol::event::{
-    RootNewsParams, SessionEvent, SessionEventParams, Subagent, SubagentEntry,
-};
+use makima_protocol::event::{SessionEvent, SessionEventParams, Subagent, SubagentEntry};
 use makima_protocol::hello::ClientId;
 use makima_protocol::method::{
     COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND, COMMANDS_NEWS, JOURNAL, JOURNAL_REPLAY,
-    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, Method, SESSION_EVENT, SESSION_HOLD, SESSION_ROOT,
-    SESSION_SYNC, TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
+    JOURNAL_SAVED, JOURNAL_START, LOGIN_NEWS, Method, SESSION_EVENT, SESSION_HOLD, SESSION_SYNC,
+    TOOL_BUF, TOOL_BUF_RESYNC, notice, read,
 };
 #[cfg(test)]
 use makima_protocol::method::{SESSION_ADMITTED, SESSION_CANCELLED};
@@ -59,9 +54,7 @@ use smol::Timer;
 use super::asking::{Asking, SessionCalls, Telling};
 use super::asks::{AskOutlet, AskSource, Asks, Effect, SessionAsks};
 use super::call::{BodySink, HostRequest};
-#[cfg(test)]
-use super::convert::event::actor_event;
-use super::convert::event::{live_tool_buf, root_news, wire_event, wire_subagent, wire_work};
+use super::convert::event::{live_tool_buf, wire_event, wire_subagent, wire_work};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::passed::{Passed, ids_after, is_passed};
@@ -163,8 +156,6 @@ pub(super) struct SessionStream {
     actor: Option<flume::Receiver<ActorEvent>>,
     /// Taken from `actor`, and not sent yet.
     undelivered: VecDeque<ActorEvent>,
-    /// The root agent finished an answer and did not begin the next one.
-    is_between_answers: bool,
     asks: AskOutlet,
     bufs: ToolBufs,
     ready: VecDeque<String>,
@@ -219,7 +210,6 @@ impl SessionStream {
             held: None,
             actor,
             undelivered: VecDeque::new(),
-            is_between_answers: false,
             asks,
             bufs: ToolBufs::default(),
             ready: VecDeque::new(),
@@ -242,7 +232,13 @@ impl SessionStream {
             } else if let Some(effect) = self.asks.try_next() {
                 self.push_ask(effect)?;
             } else if let Some(event) = self.next_undelivered() {
-                self.push_root(event)?;
+                if let ActorEvent::Idle {
+                    settled: Some(settled),
+                    ..
+                } = event
+                {
+                    self.push_settled(settled)?;
+                }
             } else if let Some(Some((key, generation))) = self.bufs.changed.next().now_or_never() {
                 self.push_buffer(&key, generation)?;
             } else if let Some(answer) = self.input.try_answer() {
@@ -499,20 +495,6 @@ impl SessionStream {
         known.or_else(|| self.actor.as_ref()?.try_recv().ok())
     }
 
-    /// Sends the results of children that the root agent read before it began to write. They come on
-    /// a channel of their own, and would be in the middle of its answer or behind it.
-    fn push_deliveries(&mut self) -> Result<(), CodecError> {
-        let news = self.actor.iter().flat_map(flume::Receiver::try_iter);
-        self.undelivered.extend(news);
-        for event in mem::take(&mut self.undelivered) {
-            match event {
-                ActorEvent::Delivery(_) => self.push_root(event)?,
-                event => self.undelivered.push_back(event),
-            }
-        }
-        Ok(())
-    }
-
     /// Sends the records and states first that came before {envelope}.
     fn push_envelope(&mut self, mut envelope: Envelope) -> Result<(), CodecError> {
         if envelope.ask().is_some() {
@@ -524,13 +506,6 @@ impl SessionStream {
             && let Some(next) = self.next_envelope()
         {
             self.held = merge_delta(&mut envelope, next);
-        }
-        if envelope.subagent.is_none() {
-            if matches!(envelope.event, AgentEvent::TurnComplete(_)) {
-                self.is_between_answers = true;
-            } else if is_delta(&envelope.event) && mem::take(&mut self.is_between_answers) {
-                self.push_deliveries()?;
-            }
         }
         self.push_changes()?;
         let Envelope {
@@ -563,25 +538,6 @@ impl SessionStream {
                 work: identity.map(wire_work),
                 subagent,
             })?);
-        Ok(())
-    }
-
-    fn push_root(&mut self, event: ActorEvent) -> Result<(), CodecError> {
-        if let ActorEvent::Idle {
-            settled: Some(settled),
-            ..
-        } = event
-        {
-            return self.push_settled(settled);
-        }
-        if let Some(news) = root_news(event)? {
-            self.push_changes()?;
-            self.ready
-                .push_back(notice::<SESSION_ROOT>(&RootNewsParams {
-                    session_id: self.session_id.clone(),
-                    news,
-                })?);
-        }
         Ok(())
     }
 
@@ -1134,10 +1090,6 @@ impl SessionReceiver {
                 let params = read::<SESSION_EVENT>(params)?;
                 self.told = Some(Passed::Event(Box::new(params)));
             }
-            SESSION_ROOT => {
-                #[cfg(test)]
-                actor_event(read::<SESSION_ROOT>(params)?.news).map(|_| self.hand(Passed::Root))?;
-            }
             TOOL_BUF => self.hand(Passed::Buffer(Box::new(read::<TOOL_BUF>(params)?))),
             #[cfg(test)]
             SESSION_ADMITTED => self.calls.admitted(read::<SESSION_ADMITTED>(params)?),
@@ -1180,7 +1132,7 @@ pub(super) fn named_session(params: &Value) -> Option<&str> {
 pub struct SessionClient(Arc<ClientEnd>);
 
 struct ClientEnd {
-    link: Box<dyn Link>,
+    link: WireLink,
     session_id: String,
     common: Arc<Common>,
     inbound: Inbound,
@@ -1193,34 +1145,6 @@ struct Inbound {
     bodies: flume::WeakSender<Passed>,
 }
 
-/// The way to the session's worker. Tests have one without a worker, see
-/// [`direct`].
-trait Link: Send + Sync {
-    fn call(&self, call: SessionCall);
-    /// Sends an encoded response.
-    fn respond(&self, line: String);
-    /// Sends a line as it is, unless the connection {link} is over.
-    fn write(&self, line: String, link: u64);
-    /// Those of the requests in lines that are written come after it.
-    fn last_id(&self) -> i64;
-    /// {done} hears once this client has everything that happened before.
-    fn sync(&self, done: flume::Sender<()>);
-
-    /// Lets the worker's end go on, when that is on the calling thread too.
-    fn drive(&self) {}
-
-    /// As [`Self::drive`], for as long as somebody waits for the future.
-    fn drive_on(&self) -> BoxFuture<'_, ()> {
-        Box::pin(pending())
-    }
-
-    /// As [`Self::drive`], until {is_settled}.
-    fn settle(&self, _is_settled: &dyn Fn() -> bool) {}
-
-    #[cfg(debug_assertions)]
-    fn replace_actor_events(&self, _: flume::Receiver<ActorEvent>) {}
-}
-
 /// Dropping it ends the subscription.
 struct WireLink {
     queue: Arc<CallQueue>,
@@ -1229,7 +1153,7 @@ struct WireLink {
     subscription: u64,
 }
 
-impl Link for WireLink {
+impl WireLink {
     fn call(&self, call: SessionCall) {
         self.queue.send(PortMessage::Session {
             session_id: self.session_id.clone(),
@@ -1309,13 +1233,6 @@ pub struct Following {
 pub struct Replayed(flume::Receiver<Result<(), String>>);
 
 impl Replayed {
-    #[cfg(debug_assertions)]
-    pub(super) fn already() -> Self {
-        let (reply, answer) = flume::bounded(1);
-        let _ = reply.send(Ok(()));
-        Self(answer)
-    }
-
     pub async fn wait(&self) -> Result<(), String> {
         let answer = self.0.recv_async().await;
         answer.unwrap_or_else(|_| Err(WORKER_GONE.into()))
@@ -1346,11 +1263,11 @@ impl SessionClient {
         let (receiver, inbound) = ends();
         let (reply, answer) = flume::bounded(1);
         let client = Self(Arc::new(ClientEnd {
-            link: Box::new(WireLink {
+            link: WireLink {
                 queue: Arc::clone(&queue),
                 session_id: session_id.clone(),
                 subscription,
-            }),
+            },
             session_id: session_id.clone(),
             common: Arc::clone(&receiver.common),
             inbound,
@@ -1365,14 +1282,6 @@ impl SessionClient {
             client,
             replayed: Replayed(answer),
         }
-    }
-
-    fn drive(&self) {
-        self.0.link.drive();
-    }
-
-    async fn drive_on(&self) {
-        self.0.link.drive_on().await;
     }
 
     /// Asks for the journal from its beginning, if nobody did already: a record of it does not fit.
@@ -1392,7 +1301,6 @@ impl SessionClient {
 
     /// Whether everything that the worker said so far was handed out.
     pub fn is_quiet(&self) -> bool {
-        self.drive();
         #[cfg(debug_assertions)]
         if self.0.common.in_hand.load(Ordering::Acquire) {
             return false;
@@ -1403,20 +1311,12 @@ impl SessionClient {
     /// The next of the lines about messages and the queue. Fails once the worker let go of the
     /// session.
     pub fn try_line(&self) -> Result<Passed, flume::TryRecvError> {
-        self.drive();
         self.0.inbound.lines.try_recv()
     }
 
     /// `None` once the worker let go of the session.
     pub async fn next_line(&self) -> Option<Passed> {
-        or(
-            async { self.0.inbound.lines.recv_async().await.ok() },
-            async {
-                self.drive_on().await;
-                None
-            },
-        )
-        .await
+        self.0.inbound.lines.recv_async().await.ok()
     }
 
     /// The next line of the journal that {replayed} tells of, or the answer once no line waits.
@@ -1445,16 +1345,7 @@ impl SessionClient {
 
     /// As [`Self::try_line`], for a caller that draws and waited since then. It has little time.
     pub fn line_soon(&self, since: Instant) -> Option<Passed> {
-        let lines = &self.0.inbound.lines;
-        let is_settled = || !lines.is_empty() || lines.is_disconnected();
-        self.0.link.settle(&is_settled);
-        lines.recv_deadline(since + PATIENCE).ok()
-    }
-
-    /// Waits for `is_settled`, as long as the worker's end is on this thread too.
-    #[cfg(test)]
-    pub(super) fn settle_link(&self, is_settled: &dyn Fn() -> bool) {
-        self.0.link.settle(is_settled);
+        self.0.inbound.lines.recv_deadline(since + PATIENCE).ok()
     }
 
     /// Sends a line as it is, unless the connection {link} is over.
@@ -1544,13 +1435,8 @@ impl SessionClient {
         self.0
             .link
             .call(SessionCall::request(method, params, reply));
-        let client = self.clone();
         async move {
-            let answer = or(async { answer.recv_async().await.ok() }, async {
-                client.drive_on().await;
-                None
-            })
-            .await;
+            let answer = answer.recv_async().await.ok();
             asking.read(answer.unwrap_or_else(|| Err(WORKER_GONE.into()))?)
         }
     }
@@ -1570,12 +1456,6 @@ impl SessionClient {
         let (reply, answer) = flume::bounded(1);
         self.0.link.sync(reply);
         answer
-    }
-
-    /// Has {actor} stand in for the root agent's own events.
-    #[cfg(debug_assertions)]
-    pub fn replace_actor_events_for_test(&self, actor: flume::Receiver<ActorEvent>) {
-        self.0.link.replace_actor_events(actor);
     }
 }
 

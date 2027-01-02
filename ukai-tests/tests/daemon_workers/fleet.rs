@@ -2,7 +2,7 @@
 //! reach each other over real links.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use async_tungstenite::tungstenite::Message as Frame;
 use async_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1395,15 +1395,25 @@ fn a_folder_that_hangs_holds_up_its_own_thread_only() {
     let away = home.place.0.join("away");
     fs::create_dir(&away).unwrap();
     let is_away = Arc::new(AtomicBool::new(false));
+    // Looks that a snapshot began earlier, whose answer whoever asks meanwhile shares.
+    let deciding = Arc::new(AtomicUsize::new(0));
     let (answer, server) = flume::bounded::<()>(0);
     let pace = Pace {
         is_there: {
-            let (away, is_away) = (away.clone(), Arc::clone(&is_away));
+            let (away, is_away, deciding) =
+                (away.clone(), Arc::clone(&is_away), Arc::clone(&deciding));
             Arc::new(move |folder: &Path| {
-                if folder == away && is_away.load(Ordering::Acquire) {
+                if folder != away {
+                    return is_there(folder);
+                }
+                deciding.fetch_add(1, Ordering::AcqRel);
+                let there = is_there(folder);
+                let hangs = is_away.load(Ordering::Acquire);
+                deciding.fetch_sub(1, Ordering::AcqRel);
+                if hangs {
                     let _ = server.recv();
                 }
-                is_there(folder)
+                there
             })
         },
         ..Pace::default()
@@ -1423,6 +1433,9 @@ fn a_folder_that_hangs_holds_up_its_own_thread_only() {
         thread: session.clone(),
     });
     is_away.store(true, Ordering::Release);
+    poll_until("earlier looks at the folder to end", || {
+        deciding.load(Ordering::Acquire) == 0
+    });
 
     let (threads, opened) = (desk.host.threads.clone(), session.clone());
     let opening = thread::spawn(move || smol::block_on(threads.attach(&opened, PHONE)).map(drop));

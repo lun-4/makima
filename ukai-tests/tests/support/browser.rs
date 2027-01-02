@@ -39,11 +39,19 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 /// Where a run leaves pictures of its pages, if it is to.
 const PICTURES_ENV: &str = "MAKIMA_TEST_PICTURES";
+/// What the browser answers an evaluation that the page left for another document.
+const NAVIGATED: [&str; 2] = [
+    "Inspected target navigated or closed",
+    "Execution context was destroyed",
+];
+const TEXT: &str = "document.body ? document.body.innerText : ''";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Screen {
     Desktop,
     Phone,
+    /// A window with little height, as a browser of a phone on its side has.
+    Low,
 }
 
 fn program() -> PathBuf {
@@ -135,6 +143,7 @@ impl Browser {
             answers: Mutex::default(),
             complaints: Mutex::default(),
             last_id: AtomicU64::new(0),
+            documents: AtomicU64::new(0),
         });
         let hears = Arc::clone(&wire);
         thread::spawn(move || smol::block_on(hears.hear(receiver)));
@@ -152,6 +161,7 @@ impl Browser {
         let (width, height, mobile) = match screen {
             Screen::Desktop => (1280, 800, false),
             Screen::Phone => (390, 844, true),
+            Screen::Low => (844, 390, false),
         };
         let metrics = json!({
             "width": width, "height": height, "mobile": mobile,
@@ -162,7 +172,9 @@ impl Browser {
             let touch = json!({ "enabled": true, "maxTouchPoints": 5 });
             page.call("Emulation.setTouchEmulationEnabled", &touch);
         }
-        page.call("Page.navigate", &json!({ "url": url }));
+        page.loads_anew(|| {
+            page.call("Page.navigate", &json!({ "url": url }));
+        });
         page
     }
 }
@@ -173,6 +185,8 @@ struct Wire {
     /// Errors of the page and what its policy blocked.
     complaints: Mutex<Vec<String>>,
     last_id: AtomicU64,
+    /// How many documents the page had.
+    documents: AtomicU64,
 }
 
 impl Wire {
@@ -190,6 +204,9 @@ impl Wire {
                 continue;
             }
             let params = &message["params"];
+            if message["method"] == "Page.frameNavigated" && params["frame"]["parentId"].is_null() {
+                self.documents.fetch_add(1, Ordering::AcqRel);
+            }
             let complaint = match message["method"].as_str() {
                 Some("Runtime.exceptionThrown") => Some(params["exceptionDetails"].to_string()),
                 Some("Log.entryAdded") if params["entry"]["level"] == "error" => {
@@ -210,6 +227,11 @@ pub struct Page {
 
 impl Page {
     fn call(&self, method: &str, params: &Value) -> Value {
+        self.try_call(method, params)
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    }
+
+    fn try_call(&self, method: &str, params: &Value) -> Result<Value, Value> {
         let id = self.wire.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tell, answer) = flume::bounded(1);
         self.wire.answers.lock().unwrap().push((id, tell));
@@ -227,23 +249,46 @@ impl Page {
         let mut answer = answer
             .recv_timeout(HANG_GUARD)
             .unwrap_or_else(|error| panic!("the browser does not answer {method}: {error}"));
-        assert!(answer["error"].is_null(), "{method}: {}", answer["error"]);
-        answer["result"].take()
+        match answer["error"].take() {
+            Value::Null => Ok(answer["result"].take()),
+            error => Err(error),
+        }
+    }
+
+    fn evaluate(&self, expression: &str) -> Result<Value, Value> {
+        let params =
+            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
+        let mut result = self.try_call("Runtime.evaluate", &params)?;
+        let thrown = &result["exceptionDetails"];
+        assert!(thrown.is_null(), "{expression}: {thrown}");
+        Ok(result["result"]["value"].take())
     }
 
     /// What an expression comes to, once a promise is settled. An exception fails the test.
     pub fn eval(&self, expression: &str) -> Value {
-        let params =
-            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
-        let mut result = self.call("Runtime.evaluate", &params);
-        let thrown = &result["exceptionDetails"];
-        assert!(thrown.is_null(), "{expression}: {thrown}");
-        result["result"]["value"].take()
+        self.evaluate(expression)
+            .unwrap_or_else(|error| panic!("Runtime.evaluate: {error}"))
+    }
+
+    /// As [`Page::eval`], or nothing while the page goes to another document, as a reload does.
+    fn eval_settled(&self, expression: &str) -> Option<Value> {
+        let error = match self.evaluate(expression) {
+            Ok(value) => return Some(value),
+            Err(error) => error,
+        };
+        let message = error["message"].as_str().unwrap_or_default();
+        let navigated = NAVIGATED.iter().any(|it| message.starts_with(it));
+        assert!(navigated, "Runtime.evaluate: {error}");
+        None
     }
 
     pub fn text(&self) -> String {
-        let text = self.eval("document.body ? document.body.innerText : ''");
-        text.as_str().unwrap_or_default().to_owned()
+        self.eval(TEXT).as_str().unwrap_or_default().to_owned()
+    }
+
+    fn text_settled(&self) -> Option<String> {
+        let text = self.eval_settled(TEXT)?;
+        Some(text.as_str().unwrap_or_default().to_owned())
     }
 
     fn wait<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -265,16 +310,20 @@ impl Page {
     }
 
     pub fn wait_for_text(&self, text: &str) {
-        self.wait(text, || self.text().contains(text).then_some(()));
+        self.wait(text, || self.text_settled()?.contains(text).then_some(()));
     }
 
     pub fn wait_until_gone(&self, text: &str) {
         let what = format!("'{text}' to go");
-        self.wait(&what, || (!self.text().contains(text)).then_some(()));
+        self.wait(&what, || {
+            (!self.text_settled()?.contains(text)).then_some(())
+        });
     }
 
     pub fn wait_until(&self, expression: &str) {
-        self.wait(expression, || (self.eval(expression) == true).then_some(()));
+        self.wait(expression, || {
+            (self.eval_settled(expression)? == true).then_some(())
+        });
     }
 
     /// Clicks, as with a mouse, on the control that is called `name`, or whose name begins so. The
@@ -352,8 +401,36 @@ impl Page {
         self.call("DOM.setFileInputFiles", &files);
     }
 
+    /// The file chooser that the page opens shows no dialog, and stays open until files are given
+    /// with [`Self::attach`].
+    pub fn intercept_file_chooser(&self) {
+        self.call(
+            "Page.setInterceptFileChooserDialog",
+            &json!({ "enabled": true }),
+        );
+    }
+
     pub fn reload(&self) {
-        self.call("Page.reload", &json!({}));
+        self.loads_anew(|| {
+            self.call("Page.reload", &json!({}));
+        });
+    }
+
+    /// Runs `expression`, after which the page loads anew.
+    pub fn eval_and_load(&self, expression: &str) {
+        self.loads_anew(|| {
+            self.eval(expression);
+        });
+    }
+
+    /// Waits until `navigate` brought another document. What is asked of a page while it goes
+    /// gets no answer.
+    fn loads_anew(&self, navigate: impl FnOnce()) {
+        let before = self.wire.documents.load(Ordering::Acquire);
+        navigate();
+        self.wait("another document", || {
+            (self.wire.documents.load(Ordering::Acquire) > before).then_some(())
+        });
     }
 
     pub fn complaints(&self) -> Vec<String> {

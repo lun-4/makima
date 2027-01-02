@@ -9,7 +9,7 @@ group = "Guides"
 
 ukai is [experimental](/docs/ukai/), and so is the API of its plugins: it can change between versions.
 
-The [ukai daemon](/docs/cli/#makima-ukai) makes a few decisions that you may see differently: how a worker is started, what may be copied between your machines, when you hear about a finished turn. Each decision is a small plugin, and you can replace it.
+The [ukai daemon](/docs/ukai/) makes a few decisions that you may see differently: how a worker is started, what may be copied between your machines, when you hear about a finished turn. Each decision is a small plugin, and you can replace it.
 
 These are not [makima plugins](/docs/plugins/). They run in the daemon, in a Luau VM of their own, and have another API. Your makima plugins keep running in the workers.
 

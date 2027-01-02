@@ -20,7 +20,7 @@ use makima_storage::ordered_saves::OrderedSaves;
 use smol::{Task, Timer};
 use tracing::warn;
 
-use super::{AgentOrchestration, reserve_config_change};
+use super::{AgentOrchestration, TrustedTarget, reserve_config_change};
 use crate::model_capabilities::ModelCapabilityCache;
 
 /// How long a one-shot run waits for its own provider's models before its
@@ -266,11 +266,12 @@ impl ModelCatalog {
     }
 
     /// The user switched a session to {model}. It goes on top of the recent
-    /// models, and is saved off the caller's thread.
+    /// models, every attached session lists them so, and they are saved off
+    /// the caller's thread.
     pub fn record(&self, model: &ModelId) {
         let recents = &self.publisher.recents;
         if recents.push(model) {
-            self.publisher.tell();
+            self.publisher.recents_changed();
         }
         if let Some(saved) = &recents.saved {
             let recents = Arc::clone(recents);
@@ -566,7 +567,7 @@ impl Publisher {
                     }
                 };
                 if changed {
-                    publisher.tell();
+                    publisher.recents_changed();
                 }
                 let _ = reply.send(());
             });
@@ -591,6 +592,44 @@ impl Publisher {
     fn tell(&self) {
         self.news.generation.fetch_add(1, Ordering::Release);
         self.news.changed.notify(usize::MAX);
+    }
+
+    /// The order of the listed models changed, so the sessions hear of it.
+    fn recents_changed(&self) {
+        self.tell();
+        let publisher = self.clone();
+        smol::spawn(async move {
+            for orchestration in publisher.orchestrations() {
+                for root in orchestration.roots() {
+                    publisher.publish_ranked(&root).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn orchestrations(&self) -> Vec<Arc<AgentOrchestration>> {
+        self.attached
+            .lock_unpoisoned()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    /// Gives the session of {root} the listed models, the recent ones first,
+    /// which commits nothing when they are the same.
+    async fn publish_ranked(&self, root: &TrustedTarget) {
+        let Some(coordinator) = root
+            .template
+            .session_id
+            .as_ref()
+            .and_then(|session| SessionCoordinatorHandle::resolve(session.id()).ok())
+        else {
+            return;
+        };
+        if let Err(error) = coordinator.update_model_values(|| self.ranked()).await {
+            warn!(session = %coordinator.session_id(), %error, "failed to publish the listed models");
+        }
     }
 
     /// Follows {landings} until they end. Everything that landed together is
@@ -635,12 +674,7 @@ impl Publisher {
     /// flight overtook is refreshed from the config it commits over rather
     /// than lost.
     async fn publish(&self, answered: &[Arc<str>]) {
-        let orchestrations: Vec<_> = self
-            .attached
-            .lock_unpoisoned()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let orchestrations = self.orchestrations();
         let providers = &self.providers;
         let affected = |model: &Model| answered.contains(&model.id.provider);
         for orchestration in orchestrations {
@@ -677,16 +711,7 @@ impl Publisher {
                         warn!(agent = %target.id(), %error, "failed to refresh discovered model");
                     }
                 }
-                let Some(coordinator) = root
-                    .template
-                    .session_id
-                    .and_then(|session| SessionCoordinatorHandle::resolve(session.id()).ok())
-                else {
-                    continue;
-                };
-                if let Err(error) = coordinator.update_model_values(|| self.ranked()).await {
-                    warn!(session = %coordinator.session_id(), %error, "failed to publish the listed models");
-                }
+                self.publish_ranked(&root).await;
             }
         }
     }

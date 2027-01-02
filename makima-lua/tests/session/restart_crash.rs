@@ -1698,6 +1698,7 @@ fn queued_root_prompts_and_parent_send_run_once_in_order_after_crash() {
             Box::pin(async move {
                 provider.calls.fetch_add(1, Ordering::SeqCst);
                 provider.request(messages).await;
+                None
             })
         }),
     );

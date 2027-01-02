@@ -516,6 +516,7 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     let id = runtime.id();
     for visit in 0..3 {
         assert!(runtime.app.leave_input().is_empty());
+        catch_up(&runtime);
         runtime.app.hear_saved();
         assert!(runtime.app.typed_journal().has_drafts(), "visit {visit}");
         smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
@@ -534,6 +535,7 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     }
     runtime.app.input_box.take_pending_images();
     runtime.app.persist_input();
+    catch_up(&runtime);
     runtime.app.hear_saved();
     assert!(
         !runtime.app.typed_journal().has_drafts(),
