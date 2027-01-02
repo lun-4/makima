@@ -129,11 +129,6 @@ local function render_index(skeleton, path, ctx, ext, line_meta)
 end
 
 makima.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
-})
-
-makima.api.register_prompt_hint({
   slot = "efficient_tools",
   content = "index",
 })
@@ -144,9 +139,9 @@ makima.api.register_tool({
   description = [[
 Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
 
-- Use this FIRST to understand file structure before using read with offset/limit.
+- Use this first to understand file structure before reading a specific section.
 - Supports source files in different programming languages and markdown.
-- Falls back with an error on unsupported languages. Use read instead.]],
+- Falls back with an error on unsupported languages; read the file instead.]],
 
   schema = {
     type = "object",

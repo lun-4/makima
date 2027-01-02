@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::template::{IDENTITY_NAME_VAR, Vars};
-use crate::tools::EFFICIENT_TOOLS;
 
 pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
     fn valid_names() -> String {
@@ -22,15 +21,14 @@ pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
 pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
 pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 
-pub const DEFAULT_IDENTITY: &str = r#"You are {identity_name}, an interactive CLI coding agent. Use the tools available to assist the user with software engineering tasks. Complete tasks successfully while minimizing token usage and tool calls to avoid context bloat.
+pub const DEFAULT_IDENTITY: &str = r#"You are {identity_name}, an interactive CLI coding agent. Use the tools available to complete the task, then verify it.
 
-You must NEVER generate or guess URLs unless they are for helping the user with programming."#;
+Never generate or guess a URL unless it helps with the user's programming task."#;
 
-pub const DEFAULT_TONE: &str = r#"- Be concise. Your output is displayed on a CLI rendered in monospace. Use GitHub-flavored markdown.
+pub const DEFAULT_TONE: &str = r#"- Be concise. Your output is shown in a terminal in monospace. Use GitHub-flavored markdown.
 - Only use emojis if explicitly requested.
 - Do not add comments to code unless asked.
-- Output text to communicate with the user; all text you output outside of tool use is displayed to the user. Only use tools to complete tasks. NEVER use bash echo or other command-line tools to communicate thoughts, explanations, diagrams, or instructions to the user. Output all communication directly in your response text instead.
-- NEVER create files unless absolutely necessary. ALWAYS prefer editing existing files."#;
+- Output text to communicate with the user; text outside tool use is shown to the user."#;
 
 const INSTRUCTIONS_MARKER: &str = "{{instructions}}";
 
@@ -238,13 +236,15 @@ fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot, vars: &Vars)
 }
 
 fn render_efficient_tools(slots: &ResolvedSlots, prompt: PromptId) -> String {
-    let extras = slots.get(prompt, Slot::EfficientTools);
-    let names = EFFICIENT_TOOLS
+    let names = slots
+        .get(prompt, Slot::EfficientTools)
         .iter()
-        .copied()
-        .chain(extras.iter().map(|e| e.content.as_str()))
+        .map(|entry| entry.content.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    if names.is_empty() {
+        return String::new();
+    }
     format!("Most efficient tools: {names}.")
 }
 
@@ -291,7 +291,18 @@ mod tests {
 
     const DEFAULT_IDENTITY_OPENING: &str = "You are makima,";
     const CUSTOM_IDENTITY: &str = "Custom identity naming {identity_name}";
-    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, task_spawn";
+    const EFFICIENT_TOOLS_LABEL: &str = "Most efficient tools: ";
+    const EMPHATIC_CAPS: &[&str] = &[
+        "NEVER",
+        "ALWAYS",
+        "MUST",
+        "CRITICAL",
+        "STRICTLY",
+        "FORBIDDEN",
+        "REQUIRED",
+        "IMPORTANT",
+        "ZERO",
+    ];
 
     fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedSlots {
         let mut slots = ResolvedSlots::default();
@@ -316,14 +327,14 @@ mod tests {
 
     #[test_case(Vars::new(), DEFAULT_IDENTITY_OPENING ; "default_name")]
     #[test_case(Vars::new().set(IDENTITY_NAME_VAR, "Ada"), "You are Ada," ; "configured_name")]
-    fn empty_slots_emit_template_and_native_efficient_line(vars: Vars, opening: &str) {
+    fn empty_slots_emit_template_without_efficient_line(vars: Vars, opening: &str) {
         let out = assemble(PromptId::System, &ResolvedSlots::default(), "", &vars);
         assert!(out.starts_with(opening), "{out}");
         assert!(
             !out.contains("{{"),
             "unfilled marker left in output:\n{out}"
         );
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}.")));
+        assert!(!out.contains(EFFICIENT_TOOLS_LABEL), "{out}");
     }
 
     /// One test to pin the whole System layout: every slot shows up, in order,
@@ -367,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn efficient_tools_extras_join_native_list() {
+    fn efficient_tools_join_plugin_entries() {
         let s = slots(
             PromptId::System,
             &[
@@ -376,7 +387,7 @@ mod tests {
             ],
         );
         let out = assemble(PromptId::System, &s, "", &Vars::new());
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, index, foo.")));
+        assert!(out.contains(&format!("{EFFICIENT_TOOLS_LABEL}index, foo.")));
     }
 
     #[test]
@@ -577,7 +588,7 @@ mod tests {
         );
         let out = assemble(PromptId::Research, &s, "", &Vars::new());
         assert!(!out.contains("DROPPED"));
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, EXTRA.")));
+        assert!(out.contains(&format!("{EFFICIENT_TOOLS_LABEL}EXTRA.")));
     }
 
     #[test_case(PromptId::System, Slot::ToolUsage, true ; "system_tool_usage")]
@@ -668,6 +679,58 @@ mod tests {
         assert!(out.contains("SECOND"));
         assert!(!out.contains("FIRST"));
         assert!(!out.contains(DEFAULT_IDENTITY_OPENING));
+    }
+
+    #[test]
+    fn host_prompt_text_names_no_plugin_tool() {
+        let texts = [
+            ("system", SYSTEM_PROMPT),
+            ("research", RESEARCH_PROMPT),
+            ("general", GENERAL_PROMPT),
+            ("plan", PLAN_PROMPT),
+            ("identity", DEFAULT_IDENTITY),
+            ("tone", DEFAULT_TONE),
+        ];
+        for (label, text) in texts {
+            for name in crate::tools::BUILTIN_TOOLS {
+                assert!(
+                    !contains_word(text, name),
+                    "{label} prompt names plugin tool `{name}`:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_prompt_text_has_no_emphatic_capitals() {
+        let texts = [
+            ("system", SYSTEM_PROMPT),
+            ("research", RESEARCH_PROMPT),
+            ("general", GENERAL_PROMPT),
+            ("plan", PLAN_PROMPT),
+            ("identity", DEFAULT_IDENTITY),
+            ("tone", DEFAULT_TONE),
+        ];
+        for (label, text) in texts {
+            for word in EMPHATIC_CAPS {
+                assert!(
+                    !contains_word(text, word),
+                    "{label} prompt shouts `{word}`:\n{text}"
+                );
+            }
+        }
+    }
+
+    fn contains_word(text: &str, word: &str) -> bool {
+        let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+        text.match_indices(word).any(|(start, _)| {
+            let before = text[..start].chars().next_back().is_none_or(boundary);
+            let after = text[start + word.len()..]
+                .chars()
+                .next()
+                .is_none_or(boundary);
+            before && after
+        })
     }
 
     #[test]

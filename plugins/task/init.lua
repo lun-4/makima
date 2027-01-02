@@ -41,7 +41,7 @@ waiting agent yields its turn capacity while its descendants run. Submit
 follow-up instructions with `task_send` and close the child subtree with `task_despawn`.
 
 Notes:
-1. Launch multiple tasks concurrently when possible.
+1. Launch multiple tasks concurrently when possible, and keep working while they run.
 2. The agent's result is not visible to the user. Summarize it in your response.
 3. Each invocation starts fresh - inline any needed context into the prompt.
 4. Tell it to return concise summaries with file:line refs, not full file contents.
@@ -1015,4 +1015,9 @@ makima.api.register_reference_renderer("subagent", ReferenceChip.renderer("subag
 makima.api.register_prompt_hint({
   slot = "after_instructions",
   content = "A `<subagent:type>` token in a user message (typed as `@subagent:type`) is a delegation request: launch a subagent with task_spawn and observe it with task_wait, setting `subagent_type` to `type`.",
+})
+
+makima.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "task_spawn",
 })

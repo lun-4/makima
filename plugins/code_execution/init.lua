@@ -113,7 +113,7 @@ end
 
 local description = [[Execute Python in a sandbox where every tool is an async function.
 
-Use for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!
+Use for chained or dependent tool calls and for filtering or processing results, such as filtering web tool output. It is much cheaper than sequential tool calls.
 
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Tool results are complete; only what you print or return is capped. Parse output yourself.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`.
@@ -121,7 +121,7 @@ Use for chained/dependent tool calls and filtering/processing results, e.g. filt
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
-- NOT a thinking scratchpad. Reason in your response text.
+- This is not a thinking scratchpad; reason in your response text.
 ]]
 
 local schema = {
@@ -131,7 +131,7 @@ local schema = {
   properties = {
     code = {
       type = "string",
-      description = "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`.",
+      description = "Python code. Tools return strings, not objects, and every call must be awaited: `result = await read(path='/file', offset=1, limit=0)`.",
     },
     timeout = {
       type = "integer",

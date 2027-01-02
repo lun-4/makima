@@ -181,11 +181,6 @@ local function parse_llm_output(text)
   return entries, trailer
 end
 
-makima.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = "- Use the **grep** tool when searching for specific content across files.",
-})
-
 makima.api.register_tool({
   name = "grep",
   kind = "search",
@@ -193,8 +188,8 @@ makima.api.register_tool({
 
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
-- Prefer speculative parallel searches over sequential rounds of glob+grep.
-- Do NOT wrap the pattern in quotes. Do NOT double-escape (e.g. `\[` not `\\[`).
+- Prefer speculative parallel searches over sequential rounds of search.
+- Do not wrap the pattern in quotes or double-escape it (use `\[` not `\\[`).
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
   schema = {

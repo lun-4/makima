@@ -245,8 +245,8 @@ Commands run in ]]
   .. [[ by default.
 
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
-- Do NOT use to communicate text to the user.
-- Chain dependent commands with `&&`. Use batch for independent ones.
+- Do not use this tool to communicate text to the user.
+- Chain dependent commands with `&&`; run independent commands in parallel.
 - Provide a short `description` (3-5 words).
 - Output sent to the model beyond 2000 lines or 50KB is saved to a file; the result shows its start and end and gives the path.
 - Use `background = true` for long builds, tests, or servers; the call returns at once and the result arrives as a message.
