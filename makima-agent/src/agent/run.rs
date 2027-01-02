@@ -884,7 +884,7 @@ impl<'h> Agent<'h> {
     /// {frame} with the model the identity line names, when the system
     /// prompt has that line.
     fn framed(&self, frame: &PromptFrame) -> PromptFrame {
-        if self.exact_system {
+        if self.exact_system || self.prompt_slots.text(TextId::ModelIdentity).is_none() {
             frame.clone()
         } else {
             frame.with_model(&self.model.id)

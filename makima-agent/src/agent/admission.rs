@@ -214,13 +214,9 @@ pub(crate) async fn resolve_prompt_inputs(
             && let Some(binding) = &context.binding
             && let Some(ready) = &mut prompt.ready
         {
+            let complete = ready.slots_error.is_none() && ready.slots.fully_observed();
             let (effective, update) = binding
-                .prepare(
-                    &prompt.instructions,
-                    &ready.slots,
-                    ready.slots_error.is_none(),
-                    policy,
-                )
+                .prepare(&prompt.instructions, &ready.slots, complete, policy)
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
             let live = mem::replace(&mut ready.slots, Arc::clone(&effective.slots));
             context.observed = Some(Arc::new(RootContext {
@@ -228,10 +224,13 @@ pub(crate) async fn resolve_prompt_inputs(
                     &mut prompt.instructions,
                     effective.instructions.clone(),
                 ),
-                // Plugins that did not answer changed nothing that was recorded.
-                slots: match ready.slots_error {
-                    None => live,
-                    Some(_) => Arc::clone(&effective.slots),
+                // Plugins that did not all answer, or no default template
+                // (its plugin failed to load), changed nothing that was
+                // recorded: the turn still runs on the recorded template.
+                slots: if complete && live.default_template().is_some() {
+                    live
+                } else {
+                    Arc::clone(&effective.slots)
                 },
             }));
             context.effective = Some(effective);
@@ -367,7 +366,8 @@ mod tests {
     use crate::context::{CONTEXT_CHANGED_NOTICE, ContextPolicy, ContextUpdate, RootContext};
     use crate::journal::{JournalCommit, SessionJournal};
     use crate::mcp::test_support::{gated, stub_prompt_session};
-    use crate::prompt::{PromptSource, ResolvedSlots, SlotEntry};
+    use crate::prompt::test_support::{TEST_TEMPLATE, with_test_template};
+    use crate::prompt::{FailedLoad, PromptSource, ResolvedSlots, SlotEntry};
     use crate::state::StateAccess;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
     use crate::{
@@ -386,6 +386,10 @@ mod tests {
     const RECORDED_SLOT: &str = "recorded identity";
     const CHANGED_SLOT: &str = "changed identity";
     const CONTEXT_PLUGIN: &str = "admission-context";
+    const FAILED_PLUGIN: &str = "prompts";
+    const CONTEXT_SLOT: &str = "identity";
+    const CONTEXT_HINT: &str = "default";
+    const FAILED_ERROR: &str = "syntax error near 'end'";
 
     fn setup(slots: PromptSlotSource) -> TurnSetup {
         TurnSetup {
@@ -579,9 +583,13 @@ mod tests {
     }
 
     fn slot_source(content: Option<&'static str>) -> PromptSlotSource {
+        source_of(context_slots(content))
+    }
+
+    fn source_of(slots: ResolvedSlots) -> PromptSlotSource {
         PromptSlotSource::new(move || {
             let (sender, receiver) = flume::bounded(1);
-            sender.send(context_slots(content)).unwrap();
+            sender.send(slots.clone()).unwrap();
             receiver
         })
     }
@@ -755,6 +763,71 @@ mod tests {
                 assert!(Arc::ptr_eq(&observed.slots, &effective.slots));
             }
             assert_eq!(journal.snapshot().seq, before);
+        });
+    }
+
+    fn failed_template_plugin() -> ResolvedSlots {
+        let mut slots = ResolvedSlots::default();
+        slots.set_failed_loads(vec![FailedLoad {
+            plugin: Arc::from(FAILED_PLUGIN),
+            error: FAILED_ERROR.into(),
+        }]);
+        slots
+    }
+
+    fn unanswered_hint() -> ResolvedSlots {
+        let mut slots = with_test_template();
+        slots.mark_unobserved();
+        slots
+    }
+
+    /// A session resumed while the plugin of its template fails to load,
+    /// or while a hint fails before it ever answered, runs on what it
+    /// recorded, and what the model is told is measured against that too.
+    #[test_case(failed_template_plugin ; "template_plugin_failed")]
+    #[test_case(unanswered_hint ; "hint_never_answered")]
+    fn a_resumed_session_keeps_what_its_plugins_do_not_say(live: fn() -> ResolvedSlots) {
+        smol::block_on(async {
+            let (journal, access) = root_journal();
+            let mut recorded = with_test_template();
+            recorded.insert(
+                TEST_TEMPLATE,
+                CONTEXT_SLOT,
+                SlotEntry {
+                    plugin: CONTEXT_PLUGIN.into(),
+                    name: CONTEXT_HINT.into(),
+                    content: RECORDED_SLOT.into(),
+                },
+            );
+            let started = resolve_prompt_inputs(
+                context_snapshot(&access, source_of(recorded), RECORDED_INSTRUCTIONS),
+                true,
+                ContextPolicy::Admission,
+            )
+            .await
+            .unwrap();
+            journal
+                .commit(JournalCommit {
+                    context_updates: vec![effective_context(&started).1],
+                    ..Default::default()
+                })
+                .unwrap();
+            let resumed = resolve_prompt_inputs(
+                context_snapshot(&access, source_of(live()), RECORDED_INSTRUCTIONS),
+                true,
+                ContextPolicy::Admission,
+            )
+            .await
+            .unwrap();
+            let (effective, _) = effective_context(&resumed);
+            assert_eq!(effective.slots.default_template(), Some(TEST_TEMPLATE));
+            assert_eq!(effective.slots.missing_default_template(), None);
+            assert_eq!(
+                effective.slots.get(TEST_TEMPLATE, CONTEXT_SLOT)[0].content,
+                RECORDED_SLOT
+            );
+            let observed = resumed.prompt_inputs.unwrap().observed_context().unwrap();
+            assert!(Arc::ptr_eq(&observed.slots, &effective.slots));
         });
     }
 

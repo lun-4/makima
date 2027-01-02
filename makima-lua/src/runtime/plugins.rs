@@ -421,8 +421,13 @@ impl LuaRuntime {
     }
 
     /// What the hint callback {func} of {source} gives: its text, nothing
-    /// for `nil`, and when it fails what it last gave.
-    async fn run_hint_callback(&self, source: &PromptSource, func: Function) -> Option<String> {
+    /// for `nil`, and when it fails what it last gave. One that fails
+    /// before it ever answered gives `None`: nobody knows what it holds.
+    async fn run_hint_callback(
+        &self,
+        source: &PromptSource,
+        func: Function,
+    ) -> Option<Option<String>> {
         let result: mlua::Result<LuaValue> =
             run_detached(&self.lua, func.call_async::<LuaValue>(())).await;
         let key = (
@@ -450,13 +455,13 @@ impl LuaRuntime {
                     keeps_last = last.is_some(),
                     "prompt hint callback failed"
                 );
-                return last.flatten();
+                return last;
             }
         };
         if let Some(mut answers) = self.lua.app_data_mut::<LastHintAnswers>() {
             answers.0.insert(key, answer.clone());
         }
-        answer
+        Some(answer)
     }
 
     /// The templates, texts and failed loads as they are now, and each hint
@@ -546,7 +551,11 @@ impl LuaRuntime {
                     let Some(observation) = item.observations.first() else {
                         continue;
                     };
-                    self.run_hint_callback(observation, func).await
+                    let answer = self.run_hint_callback(observation, func).await;
+                    if answer.is_none() {
+                        slots.mark_unobserved();
+                    }
+                    answer.flatten()
                 }
                 None => None,
             };

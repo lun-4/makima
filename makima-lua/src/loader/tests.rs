@@ -2409,10 +2409,39 @@ fn a_failing_hint_callback_keeps_its_last_answer() {
     assert_eq!(contents(&slots, SYSTEM, TOOL_USAGE), [GIVEN]);
     let failed = host.event_handle().collect_prompt_slots();
     assert_eq!(contents(&failed, SYSTEM, TOOL_USAGE), [GIVEN]);
+    assert!(failed.fully_observed());
     let nil = host.event_handle().collect_prompt_slots();
     assert!(contents(&nil, SYSTEM, TOOL_USAGE).is_empty());
     let failed_after_nil = host.event_handle().collect_prompt_slots();
     assert!(contents(&failed_after_nil, SYSTEM, TOOL_USAGE).is_empty());
+}
+
+/// A load of a plugin starts without what the callbacks of an earlier
+/// one answered, and a callback that fails before it ever answered leaves
+/// the slots not fully observed, so a session keeps what it recorded.
+#[test_case(true; "loaded_over_the_old_one")]
+#[test_case(false; "loaded_after_an_unload")]
+fn a_new_load_keeps_no_answer_of_the_old_one(over: bool) {
+    const PLUGIN: &str = "reloaded";
+    const GIVEN: &str = "given by the first load";
+    let host = prompt_host();
+    let hint = |content: &str| {
+        format!(
+            r#"makima.api.register_prompt_hint({{ slot = "tool_usage", content = function() {content} end }})"#
+        )
+    };
+    host.load_source(PLUGIN, &hint(&format!("return {GIVEN:?}")))
+        .unwrap();
+    let answered = host.event_handle().collect_prompt_slots();
+    assert_eq!(contents(&answered, SYSTEM, TOOL_USAGE), [GIVEN]);
+    assert!(answered.fully_observed());
+    if !over {
+        host.unload(PLUGIN).unwrap();
+    }
+    host.load_source(PLUGIN, &hint("error('broken')")).unwrap();
+    let failed = host.event_handle().collect_prompt_slots();
+    assert!(contents(&failed, SYSTEM, TOOL_USAGE).is_empty());
+    assert!(!failed.fully_observed());
 }
 
 #[test]

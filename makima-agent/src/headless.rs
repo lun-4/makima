@@ -44,7 +44,7 @@ use crate::manager::{
     ReactivationError, ResidentAgent, ResidentInitialization, ResidentInitializer,
 };
 use crate::permissions::{PermissionManager, PermissionSnapshot, PluginRuleStore};
-use crate::prompt::ResolvedSlots;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::checkpoint::stored_agent_config;
 use crate::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use crate::session::options::SessionOptionError;
@@ -670,7 +670,9 @@ impl SystemPrompt {
         system
     }
 
-    /// The values [`Self::compose`] builds from. An override holds none.
+    /// The values [`Self::compose`] builds from. An override holds none,
+    /// and the date, folder and platform are only there with the text of
+    /// the environment section that names them.
     fn frame(
         &self,
         cwd: &Path,
@@ -686,10 +688,12 @@ impl SystemPrompt {
         let vars = env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name);
         let current = self.modes.current(mode);
         let mode_prompt = build_mode_system_prompt(&vars, definition.unwrap_or(&current), mode);
-        let frame = PromptFrame::default()
-            .vars(&vars)
-            .mode(mode, &mode_prompt)
-            .instructions(instructions);
+        let frame = if slots.text(TextId::Environment).is_some() {
+            PromptFrame::default().vars(&vars)
+        } else {
+            PromptFrame::default()
+        };
+        let frame = frame.mode(mode, &mode_prompt).instructions(instructions);
         match slots.default_template() {
             Some(template) => frame.template(slots, template, &vars),
             None => frame,
