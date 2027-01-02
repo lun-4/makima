@@ -5,6 +5,7 @@ mod client;
 pub mod dirs;
 mod discovery;
 mod failure;
+pub mod halt;
 
 pub use self::{
     client::{Client, ClientError},

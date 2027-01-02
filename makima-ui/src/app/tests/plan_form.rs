@@ -688,6 +688,7 @@ fn plan_picker_retirement_discards_open_draft(child: bool, closed: bool) {
     if closed {
         target.close_subtree().unwrap();
         assert!(target.validate_live().is_err());
+        app.hear_until_now();
         app.update(Msg::Agent(Box::new(Envelope {
             event: AgentEvent::SubagentClosed,
             subagent: Some(subagent_info_for_agent(target.id(), TASK_ID, SUBAGENT_NAME)),
@@ -714,7 +715,7 @@ fn plan_picker_retirement_discards_open_draft(child: bool, closed: bool) {
                 })),
         )
         .unwrap();
-        app.take_turn();
+        app.hear_until_now();
         app.sync_focused_plan_form();
     } else {
         set_root_mode(&mut app, Mode::Build);
@@ -1388,6 +1389,8 @@ fn streaming_cancel_wins_over_quit_override() {
         matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Ctrl+C is overridden"
     );
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(
@@ -1402,7 +1405,11 @@ fn streaming_cancel_wins_over_quit_override() {
 fn dead_host_override_falls_back_to_builtin() {
     let mut app = test_app();
     let _probe = install_override(&mut app, kb::HELP.code, kb::HELP.modifiers);
-    app.lua_event_handle = makima_lua::LuaPort::disconnected_for_test();
+    app.lua_event_handle = makima_lua::test_support::port_of_a_stopped_host();
+    wait_for(
+        || app.lua_event_handle.is_disconnected(),
+        "the port did not notice that its host is gone",
+    );
 
     app.update(Msg::Key(kb::HELP.to_key_event()));
 
@@ -1425,6 +1432,8 @@ fn streaming_cancel_wins_over_esc_override() {
         matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Esc is overridden"
     );
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert_eq!(app.status, Status::Idle);
     assert!(
         !actions
@@ -1942,6 +1951,8 @@ fn cancel_preserves_panel_window_and_closes_transient() {
     assert!(app.screen.floats.is_open(), "transient float is focused");
 
     app.handle_cancel();
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
 
     assert_eq!(
         app.screen.floats.panel_reqs().len(),
@@ -2174,7 +2185,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         if child && selected_busy {
                             type_and_submit(&mut app, "active");
                             received_input(&rx);
-                            app.take_turn();
+                            app.hear_until_now();
                         }
                         app.input_box.set_input("shared draft\nsecond line".into());
                         with_image(&mut app);
@@ -2216,7 +2227,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         if closed {
                             follow_agents(&mut app);
                             target.close_subtree().unwrap();
-                            app.take_turn();
+                            app.hear_until_now();
                         }
                         let rows = rendered_rows(&mut app, width, height);
                         let geometry = app.layout_geometry(Rect::new(0, 0, width, height));
@@ -2300,8 +2311,8 @@ fn viewed_agent_cancel_is_local() {
     }
 
     app.handle_cancel();
-    drop((child, other_child_ask));
-    deliver_news(&mut app);
+    give_up(&mut app, child);
+    give_up(&mut app, other_child_ask);
 
     assert_eq!(app.pending_auth.len(), 1);
     assert_eq!(app.pending_auth.front(), Some(&shown_key(&root)));

@@ -4229,6 +4229,7 @@ dependencies = [
  "jiff 0.2.35",
  "jsonrepair",
  "libc",
+ "makima-client",
  "makima-commands",
  "makima-config",
  "makima-domain",
@@ -4429,6 +4430,7 @@ dependencies = [
  "keyring",
  "luau-host",
  "makima-agent",
+ "makima-client",
  "makima-commands",
  "makima-config",
  "makima-domain",
@@ -9252,6 +9254,7 @@ dependencies = [
  "serde_json",
  "test-case",
  "thiserror 2.0.20",
+ "tracing",
  "ukai-protocol",
 ]
 

@@ -9,7 +9,6 @@ pub mod calls;
 pub mod checkpoint;
 pub mod client_sessions;
 pub mod defaults;
-pub mod halt;
 pub mod input_history;
 pub mod lock;
 pub mod log;

@@ -95,6 +95,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         let ids: Vec<_> = (0..CLIENTS).map(|_| MakimaId::generate()).collect();
+        // Clients find the store there. Openings of a new one that race hold
+        // its write lock in turn, and on a slow disk longer than the busy timeout.
+        dir.store().unwrap();
         thread::scope(|scope| {
             for id in &ids {
                 scope.spawn(|| remember(&dir, *id).unwrap());

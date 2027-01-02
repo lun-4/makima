@@ -630,6 +630,7 @@ fn a_message_right_behind_a_change_runs_with_it(changes_model: bool) {
             })
         });
         set_preparer(&event_loop.ctx, prepare);
+        event_loop.settle_calls();
         event_loop.sync_orchestration();
         let app = &event_loop.sessions[0].app;
         let shown = app.root_config();

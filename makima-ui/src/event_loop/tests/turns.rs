@@ -7,7 +7,7 @@ use makima_agent::AgentActorHandle;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
-use makima_agent::actor::{ActorCheckpoint, ActorEvent};
+use makima_agent::actor::ActorCheckpoint;
 use makima_lua::session_host::{PendingProvider, restore_warning};
 use makima_lua::tool_wake::admit_tool_wake;
 use makima_lua::{OpenParams, OpenReason, OpenSession, Passed};
@@ -389,6 +389,8 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 None
             };
             let session = manager.journal().session_id().unwrap();
+            // The worker would run the notification as soon as the root is free.
+            let held = actor.prepare_idle().unwrap();
             SessionMailbox::notify(session, OBJECTIVE.into(), true).unwrap();
             admit(&wake);
             assert_eq!(
@@ -397,6 +399,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 "a waking notification goes first"
             );
             SessionMailbox::open(session).unwrap().drain();
+            drop(held);
             admit(&wake);
             let continuation = request();
             assert!(
@@ -460,6 +463,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 let leave_when_done = |event_loop: &mut EventLoop<'_>, leave| {
                     event_loop.sessions[0].app.exit_on_done = leave;
                     event_loop.sessions[0].sync_hold();
+                    event_loop.settle_calls();
                 };
                 leave_when_done(event_loop, true);
                 ordinary.finish.send(()).unwrap();
@@ -709,6 +713,7 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
         assert_eq!(mentions(&working, GOAL_FOLLOW_UP), 1);
         let follow_up = actor.snapshot().active_turn.unwrap();
 
+        event_loop.settle_calls();
         let sent = event_loop.submit_text(0, GOAL_MESSAGE.into());
         assert_eq!(sent.unwrap(), "queued");
         let waiting = actor.pending_submissions();
@@ -723,6 +728,7 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
                 let escape = Event::Key(crate::components::key(KeyCode::Esc));
                 event_loop.handle_input(escape.clone());
                 event_loop.handle_input(escape);
+                pump_until(event_loop, stop_heard);
                 assert!(actor.pending_submissions().is_empty());
             }
         }
@@ -766,44 +772,42 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
     });
 }
 
-#[test_case(false; "queued_actor_wake")]
-#[test_case(true; "waiting_for_actor_wake")]
-fn actor_queue_settlement_arrives_as_an_event(waiting: bool) {
+#[test_case(false; "already_queued")]
+#[test_case(true; "while_the_loop_waits")]
+fn a_settled_queue_wakes_the_loop_and_ends_the_wait_for_the_drain(waiting: bool) {
     with_event_loop(|event_loop| {
         let (_input_tx, input_rx) = flume::unbounded();
         event_loop.input = InputReader::from_receiver(input_rx);
-        let (actor_tx, actor_rx) = flume::unbounded();
+        event_loop.settle_calls();
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
         let runtime = &mut event_loop.sessions[0];
-        runtime
-            .handles
-            .events
-            .replace_actor_events_for_test(actor_rx);
-        while runtime.app.hear_lines() {}
         let (_, root) = runtime.handles.manager_and_root();
-        let identity = ActorWorkIdentity::new(
-            root,
-            ActorWorkKind::Control { operation_id: 0 },
-            runtime.app.run_id,
-        );
+        let work = serde_json::json!({ "agent": root, "kind": { "type": "control", "operation": 0 },
+            "presentation": runtime.app.run_id });
+        let settled = serde_json::json!({
+            "session_id": runtime.id(),
+            "event": { "type": "queue_settled" },
+            "work": work,
+        });
+        let settled = Passed::Event(Box::new(serde_json::from_value(settled).unwrap()));
+        let events = runtime.handles.events.clone();
         runtime.notifications.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(
             Notification::error_completion(),
         ));
-        let settled = ActorEvent::Idle {
-            agent_id: root,
-            settled: Some(identity),
-        };
         let wake = if waiting {
             smol::block_on(async {
                 let sources = event_loop.wake_sources();
                 let mut wake = Box::pin(event_loop.wait_for_wake(&sources));
                 assert!(poll_once(&mut wake).await.is_none());
-                actor_tx.send(settled).unwrap();
+                events.pass_for_test(settled);
                 bounded_session_op(async { Ok(wake.await.1) }, PUMP_TIMEOUT)
                     .await
                     .unwrap()
             })
         } else {
-            actor_tx.send(settled).unwrap();
+            events.pass_for_test(settled);
             event_loop.next_wake(Duration::ZERO).unwrap()
         };
         assert!(matches!(&wake, Wake::Line(0, _)));
@@ -938,6 +942,7 @@ fn message_an_agent_did_not_get_stays_in_its_chat(woken: bool) {
         manager
             .detach_incarnation(&child.incarnation().unwrap())
             .unwrap();
+        event_loop.settle_calls();
         event_loop.hear_unshown();
         event_loop.handle_input(Event::Paste(CHILD_TEXT.into()));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -1012,6 +1017,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let app = &mut event_loop.sessions[0].app;
             app.input_box.set_input(REWIND_DRAFT.into());
             app.persist_input();
+            event_loop.settle_calls();
             event_loop.sync_orchestration();
             select_child_chat(event_loop, child.id(), CHILD_NAME);
             let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -1064,6 +1070,7 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             }
             app.input_box.set_input(EDITED_PROMPT.into());
             app.persist_input();
+            catch_up(rt);
             smol::block_on(rt.checkpoint.drain()).unwrap();
             let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
             assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
@@ -1094,6 +1101,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
                 .unwrap();
             rt.app.input_box.set_input(REWIND_DRAFT.into());
             rt.app.persist_input();
+            catch_up(rt);
             rt.app.hear_saved();
             rt.app.sync_focused_queue();
             rt.app.queue.set_focus();
@@ -1438,6 +1446,7 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
                 for _ in 0..2 {
                     event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
                 }
+                pump_until(event_loop, stop_heard);
                 let app = &event_loop.sessions[0].app;
                 assert!(!actor.input_held());
                 assert!(app.queue.is_empty());
@@ -1614,8 +1623,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let host = event_loop.ctx.host().clone();
             host.await_provider_for_test(session, waiter);
             // Only that is rendered, as the session's own events are read below.
-            let warned = poll_until(PUMP_TIMEOUT, || host.try_notice_for_test());
-            let warned = smol::block_on(warned).unwrap();
+            let warned = next_worker_notice(event_loop);
             event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(warned));
             assert_eq!(
                 event_loop.sessions[0].app.notices().last(),
@@ -1659,6 +1667,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
 
             let mut switched = None;
             let mut completed = None;
+            catch_up(&event_loop.sessions[0]);
             let app = &mut event_loop.sessions[0].app;
             loop {
                 app.hear_lines();
@@ -1684,19 +1693,13 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
     );
 }
 
-/// A runtime on a provider that answers when told, behind the port the TUI
-/// uses or behind the one of the fixtures.
-fn with_gated_provider(
-    wire: bool,
-    test: impl FnOnce(&mut EventLoop<'_>, &flume::Receiver<GoalRequest>),
-) {
+/// A runtime on a provider that answers when told, behind the port the TUI uses.
+fn with_gated_provider(test: impl FnOnce(&mut EventLoop<'_>, &flume::Receiver<GoalRequest>)) {
     let (requests_tx, requests) = flume::unbounded();
     let mut loopback = None;
     with_event_loop_runtime(
         |harness| {
-            if wire {
-                loopback = Some(harness.connect_loopback());
-            }
+            loopback = Some(harness.connect_loopback());
             let provider = PreparedProvider {
                 model: crate::components::test_model(),
                 provider: Arc::new(GoalProvider(requests_tx)),
@@ -1720,10 +1723,9 @@ fn is_told(request: &GoalRequest, text: &str) -> bool {
 const TOLD: &str = "the build failed";
 const TYPED: &str = "look at the logs";
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_notification_runs_the_root_once_it_is_free(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn a_notification_runs_the_root_once_it_is_free() {
+    with_gated_provider(|event_loop, requests| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let session = event_loop.sessions[0].id();
@@ -1748,10 +1750,9 @@ fn a_notification_runs_the_root_once_it_is_free(wire: bool) {
     });
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_typed_prompt_goes_before_a_notification(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn a_typed_prompt_goes_before_a_notification() {
+    with_gated_provider(|event_loop, requests| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let guard = actor.prepare_idle().unwrap();
@@ -1776,7 +1777,7 @@ fn a_typed_prompt_goes_before_a_notification(wire: bool) {
 
 #[test]
 fn a_prompt_after_escape_runs_over_the_loopback() {
-    with_gated_provider(true, |event_loop, requests| {
+    with_gated_provider(|event_loop, requests| {
         let submit = |event_loop: &mut EventLoop<'_>, text: &str| {
             event_loop.handle_input(Event::Paste(text.into()));
             event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
@@ -1819,10 +1820,9 @@ fn exits(event_loop: &EventLoop<'_>) -> bool {
 }
 
 /// The run that a plugin's message starts after the prompt belongs to it.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn exit_on_done_waits_for_the_run_that_the_worker_starts(wire: bool) {
-    with_gated_provider(wire, |event_loop, requests| {
+#[test]
+fn exit_on_done_waits_for_the_run_that_the_worker_starts() {
+    with_gated_provider(|event_loop, requests| {
         event_loop.sessions[0].app.exit_on_done = true;
         event_loop.handle_input(Event::Paste(TYPED.into()));
         event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
@@ -1845,10 +1845,9 @@ fn exit_on_done_waits_for_the_run_that_the_worker_starts(wire: bool) {
 }
 
 /// Asking shows on the tab whose agent waits, and only there.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_background_tab_keeps_its_question_until_it_is_focused(wire: bool) {
-    with_gated_provider(wire, |event_loop, _| {
+#[test]
+fn a_background_tab_keeps_its_question_until_it_is_focused() {
+    with_gated_provider(|event_loop, _| {
         let session = AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,

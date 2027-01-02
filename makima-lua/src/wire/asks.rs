@@ -242,6 +242,16 @@ impl Hub {
         let effects = self.broker.withdraw(|ask| ask.key == key);
         self.deliver(effects);
     }
+
+    /// What the agents gave up before their [`SessionAsks`] heard of it.
+    fn withdraw_given_up(&mut self) {
+        let given_up = self.routers.iter();
+        let given_up = given_up.filter(|(key, router)| !router.is_pending(&agent_key(**key)));
+        let given_up: Vec<AnswerKey> = given_up.map(|(key, _)| *key).collect();
+        for key in given_up {
+            self.withdraw(key);
+        }
+    }
 }
 
 impl Asks {
@@ -258,6 +268,7 @@ impl Asks {
         let mut hub = self.0.lock_unpoisoned();
         hub.broker.detach(client, session_id);
         hub.outlets.insert((client, session_id.to_owned()), outlet);
+        hub.withdraw_given_up();
         let open = hub.broker.attach(client, session_id, name.to_owned());
         hub.deliver(open);
         hub.last_outlet += 1;
@@ -468,17 +479,6 @@ impl SessionAsks {
             }
         }
         true
-    }
-
-    /// Handles what [`Self::next`] would not wait for.
-    #[cfg(debug_assertions)]
-    pub(super) fn catch_up(&self) {
-        while let Some(SessionEvent::Agent(envelope)) = self.source.events.try_next() {
-            self.open(&envelope);
-        }
-        for key in self.source.withdrawn.try_iter() {
-            self.asks.withdraw(&key);
-        }
     }
 }
 

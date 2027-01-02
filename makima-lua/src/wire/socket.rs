@@ -1,10 +1,12 @@
 //! The worker protocol on a loopback socket: one JSON message per line, after
-//! a hello with the worker's token. The worker's side is a [`WorkerServer`],
-//! the client's a [`Dialer`].
+//! a hello with the worker's token. The worker's side is a [`WorkerServer`].
+//! A client comes through a [`Passage`], which says the hello for it.
 
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io;
+#[cfg(debug_assertions)]
+use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,9 +21,10 @@ use makima_protocol::hello::{
     WorkerToken,
 };
 use makima_protocol::method::HELLO;
+#[cfg(debug_assertions)]
+use makima_protocol::rpc::{CodecError, Request};
 use makima_protocol::rpc::{
-    CodecError, INVALID_REQUEST, LINE_END, MAX_FRAME_BYTES, Message, Request, RequestId, Response,
-    RpcError,
+    INVALID_REQUEST, LINE_END, MAX_FRAME_BYTES, Message, RequestId, Response, RpcError,
 };
 use serde_json::from_value;
 use smol::lock::{Semaphore, SemaphoreGuardArc};
@@ -37,7 +40,9 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Lines read ahead. Past that they wait in the socket, so that a client that
 /// sends without end waits for the worker.
 const READ_AHEAD: usize = 64;
+#[cfg(debug_assertions)]
 const HELLO_ID: RequestId = RequestId::Number(0);
+#[cfg(debug_assertions)]
 const HUNG_UP: &str = "the worker hung up before it answered the hello";
 
 /// What one peer may cost the other end.
@@ -108,16 +113,11 @@ struct Admitted {
 
 #[derive(Debug, Error)]
 pub(super) enum DialError {
-    /// Trying again would change nothing.
-    #[error("the worker refused the connection: {0}")]
-    Refused(RpcError),
     /// Of a [`Passage`].
     #[error("{0}")]
     NoPassage(String),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    Codec(#[from] CodecError),
 }
 
 #[derive(Debug, Error)]
@@ -311,20 +311,65 @@ pub trait Passage: Send + Sync {
     fn open(&self) -> Result<(io::BufReader<StdStream>, StdStream), String>;
 }
 
-pub(super) enum Way {
-    Address {
-        address: WorkerAddress,
-        name: String,
-    },
-    Passage(Arc<dyn Passage>),
+/// Leads to the worker at an address and says the hello there, as a daemon does before it lets a
+/// client through. For tests.
+#[cfg(debug_assertions)]
+pub struct Dial {
+    address: WorkerAddress,
+    name: String,
 }
 
-/// How a client gets to its worker, and back to it.
+#[cfg(debug_assertions)]
+impl Dial {
+    /// {name} is what other clients call this one.
+    pub fn new(address: WorkerAddress, name: &str) -> Self {
+        Self {
+            address,
+            name: name.to_owned(),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Passage for Dial {
+    fn open(&self) -> Result<(io::BufReader<StdStream>, StdStream), String> {
+        let told = |error: io::Error| error.to_string();
+        let encoding = |error: CodecError| error.to_string();
+        let mut stream =
+            StdStream::connect((Ipv4Addr::LOCALHOST, self.address.port)).map_err(told)?;
+        stream.set_nodelay(true).map_err(told)?;
+        let timeout = WireLimits::default().hello_timeout;
+        stream.set_read_timeout(Some(timeout)).map_err(told)?;
+        let mut reader = io::BufReader::new(stream.try_clone().map_err(told)?);
+        let hello = HelloParams {
+            protocol_version: PROTOCOL_VERSION,
+            token: self.address.token.clone(),
+            client: self.name.clone(),
+            owner: false,
+        };
+        let request = Request::new(HELLO_ID, HELLO, &hello).map_err(|it| encoding(it.into()))?;
+        let line = Message::Request(request).encode().map_err(encoding)?;
+        stream.write_all(line.as_bytes()).map_err(told)?;
+        let mut answer = String::new();
+        reader.read_line(&mut answer).map_err(told)?;
+        let Message::Response(response) = Message::decode(&answer).map_err(encoding)? else {
+            return Err(HUNG_UP.into());
+        };
+        response
+            .into_result::<HelloResult>()
+            .map_err(|refusal| format!("the worker refused the connection: {refusal}"))?;
+        stream.set_read_timeout(None).map_err(told)?;
+        Ok((reader, stream))
+    }
+}
+
+/// How a client gets to its worker, and back to it. A passage may be closed for hours, so its client
+/// goes on trying, and meanwhile nobody waits for an answer.
 pub(super) struct Dialer {
-    pub(super) way: Way,
+    pub(super) passage: Arc<dyn Passage>,
     pub(super) limits: WireLimits,
-    /// Closes once the worker's process is over. `None` where that shows only as
-    /// refused connections.
+    /// Closes once the worker's process is over. `None` in tests, whose client then tries until it
+    /// is dropped.
     pub(super) gone: Option<flume::Receiver<Infallible>>,
 }
 
@@ -339,61 +384,14 @@ impl Dialer {
         }
     }
 
-    /// A passage may be closed for hours, so its client goes on trying, and
-    /// meanwhile nobody waits for an answer.
-    pub(super) fn is_passage(&self) -> bool {
-        matches!(self.way, Way::Passage(_))
-    }
-
     pub(super) async fn dial(&self) -> Result<Peer, DialError> {
-        match &self.way {
-            Way::Address { address, name } => self.dial_address(address, name).await,
-            Way::Passage(passage) => {
-                let passage = Arc::clone(passage);
-                let (reader, writer) = smol::unblock(move || passage.open())
-                    .await
-                    .map_err(DialError::NoPassage)?;
-                let read = Cursor::new(reader.buffer().to_vec());
-                let writer = TcpStream::try_from(writer)?;
-                let reader = BufReader::new(read.chain(writer.clone()));
-                Ok(self.peer(reader, writer))
-            }
-        }
-    }
-
-    async fn dial_address(&self, address: &WorkerAddress, name: &str) -> Result<Peer, DialError> {
-        let WireLimits { hello_timeout, .. } = self.limits;
-        let (reader, writer) = timed(hello_timeout, async {
-            let port = address.port;
-            let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
-            stream.set_nodelay(true)?;
-            Ok((BufReader::new(stream.clone()), stream))
-        })
-        .await?;
-        let (mut reader, mut writer) = (reader, writer);
-        let hello = HelloParams {
-            protocol_version: PROTOCOL_VERSION,
-            token: address.token.clone(),
-            client: name.to_owned(),
-            owner: false,
-        };
-        let request = Request::new(HELLO_ID, HELLO, &hello).map_err(CodecError::from)?;
-        let line = Message::Request(request).encode()?;
-        let answer = timed(hello_timeout, async {
-            writer.write_all(line.as_bytes()).await?;
-            writer.flush().await?;
-            read_frame(&mut reader, MAX_HELLO_BYTES, &AtomicU64::default())
-                .await
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, HUNG_UP))
-        })
-        .await?;
-        let Message::Response(response) = Message::decode(&answer)? else {
-            return Err(io::Error::other(HUNG_UP).into());
-        };
-        response
-            .into_result::<HelloResult>()
-            .map_err(DialError::Refused)?;
+        let passage = Arc::clone(&self.passage);
+        let (reader, writer) = smol::unblock(move || passage.open())
+            .await
+            .map_err(DialError::NoPassage)?;
+        let read = Cursor::new(reader.buffer().to_vec());
+        let writer = TcpStream::try_from(writer)?;
+        let reader = BufReader::new(read.chain(writer.clone()));
         Ok(self.peer(reader, writer))
     }
 

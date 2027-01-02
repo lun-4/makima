@@ -1,4 +1,4 @@
-//! Sessions as a client has them: by id, over either route.
+//! Sessions as a client has them: by id.
 
 use std::sync::Arc;
 use std::thread;
@@ -60,19 +60,14 @@ struct Connected {
 }
 
 impl Connected {
-    fn over(wire: bool) -> Self {
+    fn new() -> Self {
         let worker = Fixture::new();
-        let loopback = wire.then(|| {
-            let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
-            Loopback::spawn(end).unwrap()
-        });
-        let port = loopback.as_ref().map_or_else(
-            || LuaPort::direct_on(worker.plugins.event_handle(), worker.host.clone()),
-            Loopback::port,
-        );
+        let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
+        let loopback = Loopback::spawn(end).unwrap();
+        let port = loopback.port();
         Self {
             port,
-            loopback,
+            loopback: Some(loopback),
             worker,
         }
     }
@@ -106,10 +101,9 @@ fn is_free(storage: &StateDir, id: MakimaId) -> bool {
     session_lock::claim(storage, &id).unwrap().is_some()
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn session_opens_runs_closes_and_opens_again_by_id(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn session_opens_runs_closes_and_opens_again_by_id() {
+    let client = Connected::new();
     let id = client.saved();
 
     let opened = client.open(stored(id)).unwrap();
@@ -141,10 +135,9 @@ fn session_opens_runs_closes_and_opens_again_by_id(wire: bool) {
     assert_eq!(again.root, opened.root);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn unused_new_session_leaves_nothing_behind(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn unused_new_session_leaves_nothing_behind() {
+    let client = Connected::new();
     let opened = client.open(new_session()).unwrap();
     assert!(!opened.resumed);
 
@@ -157,12 +150,10 @@ fn unused_new_session_leaves_nothing_behind(wire: bool) {
     assert!(is_free(storage, opened.session_id));
 }
 
-#[test_case(false, true; "direct_open")]
-#[test_case(false, false; "direct_stored")]
-#[test_case(true, true; "wire_open")]
-#[test_case(true, false; "wire_stored")]
-fn session_is_deleted_by_id(wire: bool, open: bool) {
-    let client = Connected::over(wire);
+#[test_case(true; "open")]
+#[test_case(false; "stored")]
+fn session_is_deleted_by_id(open: bool) {
+    let client = Connected::new();
     let id = client.saved();
     if open {
         client.open(stored(id)).unwrap();
@@ -175,10 +166,9 @@ fn session_is_deleted_by_id(wire: bool, open: bool) {
     assert!(client.open(stored(id)).is_err());
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn stored_sessions_are_listed_and_retitled(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn stored_sessions_are_listed_and_retitled() {
+    let client = Connected::new();
     let id = client.saved();
 
     let retitled = client.port.retitle_session(id, TITLE.into());
@@ -192,20 +182,18 @@ fn stored_sessions_are_listed_and_retitled(wire: bool) {
     assert_eq!(rows, [(id, TITLE)]);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn unknown_session_has_nothing_to_follow(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn unknown_session_has_nothing_to_follow() {
+    let client = Connected::new();
     let id = MakimaId::generate();
     assert_eq!(client.subscribe(id).err().unwrap(), UNKNOWN_SESSION);
     assert!(client.open(stored(id)).is_err());
 }
 
 /// The client words an outage itself, so it has to know one from a refusal.
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn refusal_tells_an_outage_apart(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn refusal_tells_an_outage_apart() {
+    let client = Connected::new();
     let id = client.saved();
     let storage = &client.worker.storage;
     let foreign = session_lock::claim(storage, &id).unwrap().unwrap();
@@ -225,10 +213,9 @@ fn refusal_tells_an_outage_apart(wire: bool) {
 }
 
 /// A session that ends by itself says so to whoever follows it.
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn client_hears_why_a_session_stopped(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn client_hears_why_a_session_stopped() {
+    let client = Connected::new();
     let id = client.saved();
     client.open(stored(id)).unwrap();
     let session = client.subscribe(id).unwrap();
@@ -243,7 +230,7 @@ fn client_hears_why_a_session_stopped(wire: bool) {
 /// goes on.
 #[test]
 fn session_opened_in_its_own_place_goes_on_as_it_is() {
-    let client = Connected::over(true);
+    let client = Connected::new();
     let id = client.saved();
     let before = client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
@@ -266,7 +253,7 @@ fn session_opened_in_its_own_place_goes_on_as_it_is() {
 /// Nobody is left to close what opens for a client that went away.
 #[test]
 fn session_that_opens_for_a_vanished_client_is_closed_again() {
-    let mut client = Connected::over(true);
+    let mut client = Connected::new();
     let (entered, claim) = hold_next_claim(&client.worker.storage);
     let opened = client.port.open_session(new_session());
     let id = entered.recv_timeout(HANG_GUARD).unwrap();
@@ -285,7 +272,7 @@ fn session_that_opens_for_a_vanished_client_is_closed_again() {
 /// A client that goes without a word loses nothing it sent.
 #[test]
 fn sessions_of_a_vanished_client_are_saved_and_released() {
-    let mut client = Connected::over(true);
+    let mut client = Connected::new();
     let id = client.saved();
     client.open(stored(id)).unwrap();
     client.port.activate_session(id.to_string());
@@ -303,10 +290,9 @@ fn sessions_of_a_vanished_client_are_saved_and_released() {
     assert!(is_free(&client.worker.storage, id));
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn shutdown_answers_once_everything_is_saved(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn shutdown_answers_once_everything_is_saved() {
+    let client = Connected::new();
     let id = client.saved();
     client.open(stored(id)).unwrap();
     let session = client.subscribe(id).unwrap();
@@ -334,10 +320,9 @@ fn push_history(entry: &str) -> StateSetParams {
 
 /// What a client reads has all that it sent before, in that order, also when
 /// it never waited for it.
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn state_is_stored_in_order_and_read_back(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn state_is_stored_in_order_and_read_back() {
+    let client = Connected::new();
     let before = client.port.input_history(LIMIT);
     for name in PICKS {
         client.port.save_state(push_history(name), NOT_SAVED);
@@ -350,10 +335,9 @@ fn state_is_stored_in_order_and_read_back(wire: bool) {
     assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn trust_is_stored_for_the_folder_that_was_shown(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn trust_is_stored_for_the_folder_that_was_shown() {
+    let client = Connected::new();
     let project = tempfile::tempdir().unwrap();
     let folder = CanonicalFolder::resolve(project.path()).unwrap();
     let trust = |folder: &str| StateSetParams::Trust {
@@ -373,10 +357,9 @@ fn trust_is_stored_for_the_folder_that_was_shown(wire: bool) {
 }
 
 /// A store that refuses answers, so nobody waits for a save that never lands.
-#[test_case(false; "direct")]
-#[test_case(true; "wire")]
-fn refused_save_is_answered(wire: bool) {
-    let client = Connected::over(wire);
+#[test]
+fn refused_save_is_answered() {
+    let client = Connected::new();
     let storage = &client.worker.storage;
     let fault = Arc::new(FaultStore::new(storage.store().unwrap()));
     install(storage, fault.clone());

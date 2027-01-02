@@ -254,14 +254,13 @@ impl<P: Clone + PartialEq> Drafts<P> {
 
     /// Whether the session was not seen to have what is in the field.
     pub fn is_unsaved(&self, chat: Chat, text: &str, pictures: &[P]) -> bool {
-        self.kept.get(&chat).map_or_else(
-            || !(text.is_empty() && pictures.is_empty()),
-            |kept| {
+        self.kept
+            .get(&chat)
+            .map_or(!(text.is_empty() && pictures.is_empty()), |kept| {
                 (kept.own.is_some() && !kept.has_arrived)
                     || text != kept.text
                     || pictures != kept.pictures
-            },
-        )
+            })
     }
 
     /// Whether this client wrote the last draft that it knows of.

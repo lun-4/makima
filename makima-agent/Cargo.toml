@@ -52,6 +52,7 @@ signal-hook-registry = { workspace = true }
 async-signal = { workspace = true }
 
 [dev-dependencies]
+makima-client = { workspace = true, features = ["test-support"] }
 makima-storage = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 test-case = { workspace = true }

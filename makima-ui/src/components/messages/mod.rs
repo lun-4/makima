@@ -882,10 +882,10 @@ impl MessagesPanel {
         self.flush_thinking();
         self.prompt_progress = None;
         if !self.streaming_text.is_empty() {
-            self.messages.push(DisplayMessage::new(
-                DisplayRole::Assistant,
-                self.streaming_text.take_all(),
-            ));
+            self.messages.push(DisplayMessage {
+                label: Some(Arc::clone(self.streaming_text.prefix())),
+                ..DisplayMessage::new(DisplayRole::Assistant, self.streaming_text.take_all())
+            });
         }
     }
 
@@ -2081,8 +2081,10 @@ impl MessagesPanel {
         if self.streaming_thinking.is_empty() {
             return;
         }
-        let mut msg =
-            DisplayMessage::new(DisplayRole::Thinking, self.streaming_thinking.take_all());
+        let mut msg = DisplayMessage {
+            label: Some(Arc::clone(self.streaming_thinking.prefix())),
+            ..DisplayMessage::new(DisplayRole::Thinking, self.streaming_thinking.take_all())
+        };
         msg.thinking_collapsed = self.thinking_collapsed;
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.messages.push(msg);

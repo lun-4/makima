@@ -182,6 +182,7 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
         probe.try_finish_splash_frame(Some(frame)).is_some(),
         "the ticks above returned while their splash request was unanswered"
     );
+    app.main_chat().await_splash_reply(SETTLE_TIMEOUT);
     let _ = app.tick();
     assert!(splash_text(&mut app).contains(SPLASH_LOGO));
 }

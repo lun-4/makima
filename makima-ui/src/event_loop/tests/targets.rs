@@ -865,6 +865,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             if close_before_open {
                 let target = live_agent(event_loop, 0).unwrap();
                 target.close_subtree().unwrap();
+                event_loop.settle_calls();
                 event_loop.sync_orchestration();
             }
             event_loop.sessions[0].app.active_chat = 0;
@@ -880,6 +881,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             if close_before_open {
                 let target = live_agent(event_loop, 0).unwrap();
                 target.manager().actor(target.id()).unwrap().close();
+                event_loop.settle_calls();
                 event_loop.sync_orchestration();
                 assert!(event_loop.sessions[0].app.selected_activation().is_none());
             }
@@ -961,6 +963,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 }))),
         )
         .unwrap();
+        event_loop.settle_calls();
         select_child_chat(event_loop, child, CHILD_CHAT);
         let root_model = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(root_model, model_id(CHILD_MODEL));
@@ -1058,9 +1061,8 @@ fn model_picker_keeps_admitted_child_through_confirmation(
     });
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn keymap_run_command_addresses_its_pinned_target_after_focus_moves(wire: bool) {
+#[test]
+fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
     const PINNED_THINKING: &str = "high";
     const CHILD_CHAT: &str = "keymap pin child";
     const SPAWNED: &str = "keymap pin child spawned";
@@ -1079,10 +1081,8 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves(wire: bool) 
             makima_lua::ui_sink::HostUi::Frontend,
         )
         .unwrap();
-        let loopback = wire.then(|| Loopback::spawn(&host).unwrap());
-        let port = loopback
-            .as_ref()
-            .map_or_else(|| host.event_handle().into(), Loopback::port);
+        let loopback = Loopback::spawn(&host).unwrap();
+        let port = loopback.port();
         open_on(event_loop, 0, &port);
         host.load_source(
                 "keymap_pin_command",
@@ -1110,9 +1110,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves(wire: bool) 
                 ),
             )
             .unwrap();
-        let actions = loopback
-            .as_ref()
-            .map_or_else(|| host.ui_action_rx(), Loopback::actions);
+        let actions = loopback.actions();
         event_loop.sync_orchestration();
         let command_target = event_loop.sessions[0].commands.target_for_test().clone();
         smol::block_on(registry.dispatch_input(&command_target, "/spawn-keymap-child".into()));
