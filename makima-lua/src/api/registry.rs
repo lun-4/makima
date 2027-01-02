@@ -23,7 +23,7 @@ use crate::api::ui::toast::ToastStore;
 use crate::api::ui::{HintStore, PendingHintStore};
 use crate::api::usage::UsageMirror;
 use crate::api::util::command::{CommandEntry, PendingCommandMap};
-use crate::runtime::{PendingPromptHintCallbacks, PromptHintCallbacks};
+use crate::runtime::{LastHintAnswers, PendingPromptHintCallbacks, PromptHintCallbacks};
 
 /// A host-wide store of what plugins registered, keyed by owning plugin.
 /// Every store must sit in [`unload_order!`], or it does not compile.
@@ -73,6 +73,7 @@ unload_order!(
     Store,
     SlotStore,
     PromptHintCallbacks,
+    LastHintAnswers,
     PromptStore,
     FailedLoads,
     KeymapStore,
@@ -301,6 +302,7 @@ impl PluginRegistrations {
         let old = lua
             .app_data_mut::<PromptHintCallbacks>()
             .and_then(|mut live| live.insert(Arc::clone(plugin), registered));
+        clear_plugin::<LastHintAnswers>(lua, plugin);
         release_keys(
             lua,
             old.into_iter()

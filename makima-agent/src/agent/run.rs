@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -26,9 +26,7 @@ use super::prefix::{
     PrefixSlot, PromptFrame, PromptFrames, REQUEST_PREFIX_SOURCE, RequestPrefix,
     TOOLS_CHANGED_NOTICE, WithheldTools, digest,
 };
-use super::request_inputs::{
-    ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
-};
+use super::request_inputs::{ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs};
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
@@ -851,19 +849,38 @@ impl<'h> Agent<'h> {
             };
             return Ok((inputs, WithheldTools::new()));
         }
-        let fresh = self.fresh_request_inputs()?;
-        Ok(match self.held_prefix(&fresh) {
-            Some(prefix) => {
-                let withheld = prefix.withheld(&fresh, self.mode_tools());
-                (prefix.inputs(fresh), withheld)
-            }
-            None => (fresh, WithheldTools::new()),
+        let (mut fresh, outside_mode) = self.fresh_request_inputs()?;
+        let held = self.held_prefix(&fresh);
+        let withheld = held
+            .as_ref()
+            .map(|prefix| prefix.withheld(&fresh, self.mode_tools()))
+            .unwrap_or_default();
+        fresh.retain_tools(|name| !outside_mode.contains(name));
+        Ok(match held {
+            Some(prefix) => (prefix.inputs(fresh), withheld),
+            None => (fresh, withheld),
         })
     }
 
     /// The tools the current mode allows, when it names them.
     fn mode_tools(&self) -> Option<&[String]> {
         self.mode_def.as_ref()?.tools.as_deref()
+    }
+
+    /// Whether this agent is the root of its session, whose prefix alone
+    /// `/reload-context` rebuilds. An agent the journal has no record of
+    /// counts as one.
+    fn is_session_root(&self) -> bool {
+        let Some(journal) = self.history.journal() else {
+            return true;
+        };
+        journal
+            .projection()
+            .agent_revisions
+            .iter()
+            .rev()
+            .find(|(_, record)| record.id == self.agent_id)
+            .is_none_or(|(_, record)| record.parent.is_none())
     }
 
     /// The id of the history's first message, which only a compaction
@@ -884,7 +901,7 @@ impl<'h> Agent<'h> {
     /// {frame} with the model the identity line names, when the system
     /// prompt has that line.
     fn framed(&self, frame: &PromptFrame) -> PromptFrame {
-        if self.exact_system {
+        if self.exact_system || self.prompt_slots.text(TextId::ModelIdentity).is_none() {
             frame.clone()
         } else {
             frame.with_model(&self.model.id)
@@ -893,7 +910,7 @@ impl<'h> Agent<'h> {
 
     /// The note the next request brings while the prefix holds.
     fn pending_note(&self) -> Option<Message> {
-        let fresh = self.fresh_request_inputs().ok()?;
+        let (fresh, _) = self.fresh_request_inputs().ok()?;
         let prefix = self
             .held_prefix(&fresh)
             .filter(|prefix| prefix.holds_history(self.history_origin()))?;
@@ -911,14 +928,14 @@ impl<'h> Agent<'h> {
         let Some(slot) = self.prefix.clone().filter(|_| self.frozen_inputs.is_none()) else {
             return Ok(());
         };
-        let fresh = self.fresh_request_inputs()?;
+        let (fresh, _) = self.fresh_request_inputs()?;
         let origin = self.history_origin();
         let held = self
             .held_prefix(&fresh)
             .filter(|prefix| prefix.holds_history(origin));
         let prefix = match held {
             Some(prefix) => {
-                if prefix.untold_tool_change(&fresh, self.mode_tools()) {
+                if self.is_session_root() && prefix.untold_tool_change(&fresh, self.mode_tools()) {
                     self.post_notice(TOOLS_CHANGED_NOTICE);
                 }
                 prefix
@@ -984,8 +1001,8 @@ impl<'h> Agent<'h> {
     }
 
     /// The request this agent's setup builds now, as a new prefix would
-    /// record it.
-    fn fresh_request_inputs(&self) -> Result<RequestInputs, AgentError> {
+    /// record it: with the tools the mode leaves out, which come second.
+    fn fresh_request_inputs(&self) -> Result<(RequestInputs, HashSet<String>), AgentError> {
         let tools = self.model_request_tools()?;
         let mut system = self.system.clone();
         if !self.exact_system
@@ -1008,7 +1025,7 @@ impl<'h> Agent<'h> {
             self.opts,
         );
         inputs.attachment_owner = Some(self.agent_id);
-        Ok(inputs)
+        Ok((inputs, tools.outside_mode))
     }
 
     fn record_request(&self, inputs: RequestInputs, messages: Arc<Vec<Message>>) {
@@ -1197,7 +1214,9 @@ impl<'h> Agent<'h> {
 
     #[cfg(test)]
     fn request_tools(&self) -> Result<Value, AgentError> {
-        Ok(self.model_request_tools()?.definitions)
+        let (mut inputs, outside_mode) = self.fresh_request_inputs()?;
+        inputs.retain_tools(|name| !outside_mode.contains(name));
+        Ok(inputs.schemas)
     }
 
     fn model_request_tools(&self) -> Result<ModelRequestTools, AgentError> {
@@ -1232,9 +1251,6 @@ impl<'h> Agent<'h> {
             self.turn_bindings
                 .extend_mcp_tools(mcp, &ctx.tool_filter, tools.to_mut());
         }
-        if let Some(names) = &def.tools {
-            tools = Cow::Owned(filter_tools(&tools, names));
-        }
         if !attachments.is_empty() {
             ctx.advertised_attachments = Some(Arc::new(attachments));
         }
@@ -1243,9 +1259,21 @@ impl<'h> Agent<'h> {
                 definition
                     .get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| tool_dispatch::authorize_advertised(&ctx, name))
+                    .is_some_and(|name| tool_dispatch::offered_in_any_mode(&ctx, name))
             });
         }
+        let outside_mode = if def.tools.is_some() {
+            tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|definition| definition["name"].as_str())
+                .filter(|name| !tool_dispatch::mode_allows(&ctx, name))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // The answering batch may dispatch only the attachments that actually
         // survived all publication filters. A retry never rebuilds this pair.
         let attachments = ctx.advertised_attachments.and_then(|mut attachments| {
@@ -1259,6 +1287,7 @@ impl<'h> Agent<'h> {
         Ok(ModelRequestTools {
             definitions: tools.into_owned(),
             attachments,
+            outside_mode,
         })
     }
 

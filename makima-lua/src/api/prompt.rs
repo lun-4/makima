@@ -319,7 +319,7 @@ pub(super) fn register_prompt_template(
 /// plugin is loading.
 ///
 /// @param spec table Text specification:
-///   name (string) Required. One of the host's text names (`environment`, `model_identity`, `empty_response`, `output_limit`, `interrupt`, `late_reports`, `saved_output`, `compaction_continue`, `changed_values`, `retired_tool`, `outside_mode_tool`).
+///   name (string) Required. One of the host's text names (`environment`, `model_identity`, `empty_response`, `output_limit`, `interrupt`, `late_reports`, `saved_output`, `compaction_continue`, `changed_values`, `retired_tool`, `outside_mode_tool`, `away_tool`).
 ///   text (string) Required. The text, with the variables its name documents. Max 1 MiB.
 /// @return
 /// @example

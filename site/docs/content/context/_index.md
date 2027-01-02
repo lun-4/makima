@@ -86,7 +86,7 @@ The prompt and the tools are built anew at a few points, where the cache is lost
 | opening a saved session | the cache is long gone |
 | a model of another provider | that provider never saw the prompt |
 
-A tool that leaves the session stays in the list until then, and a call to it is refused with a short reason. A new tool, or a tool whose schema changed, waits for `/reload-context`, and Makima tells you so once. A tool that the current [mode](/docs/modes/) leaves out is refused too, as not available in this mode, and comes back with the mode. After a rebuild a note tells the model which tools came and went. Two kinds of tools join at once, after the recorded ones: MCP tools, whose servers connect and whose tools `tool_search` loads while you work, and tools a plugin attaches to the agent. Each subagent keeps its own prompt and tools the same way, from its first request.
+A tool that leaves the session stays in the list until then, and a call to it is refused with a short reason. When it was an MCP tool whose server went away, the reason says it is not available right now, as the server may come back. A new tool, or a tool whose schema changed, waits for `/reload-context`, and Makima tells you so once. The list holds the tools of every [mode](/docs/modes/): one that the current mode leaves out is refused, as not available in this mode, and works again with the mode. After a rebuild a note tells the model which tools came and went. Two kinds of tools join at once, after the recorded ones: MCP tools, whose servers connect and whose tools `tool_search` loads while you work, and tools a plugin attaches to the agent. Each subagent keeps its own prompt and tools the same way, from its first request.
 
 ## Four places to put knowledge
 

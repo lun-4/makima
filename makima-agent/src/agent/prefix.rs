@@ -16,7 +16,8 @@
 //! wait for a rebuild, except those that join live: the tools a plugin
 //! attaches, and those of MCP, whose servers connect and whose deferred
 //! tools `tool_search` loads while a session runs. They follow the
-//! recorded tools.
+//! recorded tools. The list is recorded before a mode leaves tools out,
+//! and a call to one of those is refused until the mode changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,7 @@ use makima_storage::session_state::{StoredForkTool, stable_digest};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::request_inputs::RequestInputs;
+use super::request_inputs::{RequestInputs, mode_lists};
 use crate::AgentMode;
 use crate::agent::Instructions;
 use crate::prompt::{ResolvedSlots, render_slot};
@@ -42,6 +43,8 @@ pub const TOOLS_CHANGED_NOTICE: &str =
 pub const GONE_VALUE: &str = "(no longer set)";
 pub const RETIRED_TOOL_REFUSAL: &str = "This tool was removed from this session after your tool list was written. It stays in the list until the context is reloaded, but it no longer runs.";
 pub const OUTSIDE_MODE_REFUSAL: &str = "This tool is not available in the current mode.";
+pub const AWAY_TOOL_REFUSAL: &str =
+    "This tool is not available right now: what provides it is not connected.";
 const TOOLS_HEADER: &str = "Your tool list changed.";
 const ADDED_TOOLS: &str = "Added";
 const REMOVED_TOOLS: &str = "Removed";
@@ -127,6 +130,8 @@ impl PromptFrame {
 pub enum Withheld {
     /// It left the session.
     Retired,
+    /// It joined live, as MCP tools do, and its server is gone for now.
+    Away,
     /// The current mode leaves it out.
     OutsideMode,
 }
@@ -152,6 +157,8 @@ pub struct RequestPrefix {
     pub(crate) schemas: Value,
     /// The digest of each recorded tool's schema, by its name.
     tools: BTreeMap<String, String>,
+    /// The recorded tools that joined live, whose source can come back.
+    live: BTreeSet<String>,
     frame: BTreeMap<String, String>,
     provider: Arc<str>,
     /// The id of the history's first message. A compaction gives every
@@ -183,10 +190,20 @@ impl RequestPrefix {
         origin: Option<MakimaId>,
     ) -> Self {
         let schemas = base_schemas(inputs);
+        let live = inputs
+            .schemas
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(&inputs.tools)
+            .filter(|(_, tool)| tool.joins_live())
+            .map(|(schema, _)| schema_name(schema).to_owned())
+            .collect();
         Self {
             id: MakimaId::generate().to_string(),
             system: inputs.system.clone(),
             tools: tool_digests(&schemas),
+            live,
             schemas,
             frame: frame.digests(),
             provider: Arc::clone(&inputs.model.id.provider),
@@ -241,8 +258,9 @@ impl RequestPrefix {
         inputs
     }
 
-    /// The tools this prefix names that {fresh} no longer offers, each
-    /// with why: those that {mode_tools} leave out are outside the mode.
+    /// The tools this prefix names that do not run, each with why: those
+    /// that {mode_tools} leave out are outside the mode, and of the others
+    /// those that {fresh}, which no mode filtered, no longer offers left.
     pub(crate) fn withheld(
         &self,
         fresh: &RequestInputs,
@@ -251,23 +269,26 @@ impl RequestPrefix {
         let offered = tool_digests(&fresh.schemas);
         self.tools
             .keys()
-            .filter(|name| !offered.contains_key(*name))
-            .map(|name| {
-                let outside_mode = mode_tools.is_some_and(|allowed| !allowed.contains(name));
-                let why = if outside_mode {
+            .filter_map(|name| {
+                let why = if mode_tools.is_some_and(|allowed| !mode_lists(allowed, name)) {
                     Withheld::OutsideMode
+                } else if offered.contains_key(name) {
+                    return None;
+                } else if self.live.contains(name) {
+                    Withheld::Away
                 } else {
                     Withheld::Retired
                 };
-                (name.clone(), why)
+                Some((name.clone(), why))
             })
             .collect()
     }
 
-    /// Whether the tools of {fresh} differ from this prefix's in a way the
-    /// user was not told of yet: tools that left, new ones that only a
-    /// rebuild brings, or recorded ones whose schema changed. Tools the
-    /// mode leaves out come back with the mode, so they are no change.
+    /// Whether the tools of {fresh}, which no mode filtered, differ from
+    /// this prefix's in a way the user was not told of yet: tools that
+    /// left, new ones that only a rebuild brings, or recorded ones whose
+    /// schema changed. Tools the mode leaves out come back with the mode,
+    /// so they are no change.
     pub(crate) fn untold_tool_change(
         &self,
         fresh: &RequestInputs,
@@ -289,7 +310,7 @@ impl RequestPrefix {
             retired: self
                 .withheld(fresh, mode_tools)
                 .into_iter()
-                .filter(|(_, why)| *why == Withheld::Retired)
+                .filter(|(_, why)| *why != Withheld::OutsideMode)
                 .map(|(name, _)| name)
                 .collect(),
             waiting,
@@ -517,6 +538,8 @@ mod tests {
     const KEPT_TOOL: &str = "read";
     const DROPPED_TOOL: &str = "write";
     const NEW_TOOL: &str = "grep";
+    const MCP_WIRE_TOOL: &str = "srv__probe";
+    const MCP_DOTTED_TOOL: &str = "srv.probe";
     const PLAN_PATH: &str = "/project/plan.md";
     const PLAN_PROMPT: &str = "plan before you build";
     const RESEARCH_TEMPLATE: &str = "research";
@@ -798,15 +821,18 @@ mod tests {
     }
 
     /// A tool the mode leaves out is refused as outside the mode, and comes
-    /// back with the mode, so the user is not told to reload.
-    #[test]
-    fn a_tool_outside_the_mode_is_no_tool_change() {
-        let prefix = prefix(&PromptFrame::default(), &[KEPT_TOOL, DROPPED_TOOL]);
-        let mode_tools = [KEPT_TOOL.to_owned()];
-        let in_mode = inputs(&[KEPT_TOOL]);
-        assert!(!prefix.untold_tool_change(&in_mode, Some(&mode_tools)));
+    /// back with the mode, so the user is not told to reload. The mode may
+    /// name an MCP tool with a dot, as the recorded list never does.
+    #[test_case(KEPT_TOOL, KEPT_TOOL ; "plain_name")]
+    #[test_case(MCP_WIRE_TOOL, MCP_WIRE_TOOL ; "mcp_tool_as_offered")]
+    #[test_case(MCP_DOTTED_TOOL, MCP_WIRE_TOOL ; "mcp_tool_with_a_dot")]
+    fn a_tool_outside_the_mode_is_no_tool_change(listed: &str, offered: &str) {
+        let prefix = prefix(&PromptFrame::default(), &[offered, DROPPED_TOOL]);
+        let mode_tools = [listed.to_owned()];
+        let every_mode = inputs(&[offered, DROPPED_TOOL]);
+        assert!(!prefix.untold_tool_change(&every_mode, Some(&mode_tools)));
         assert_eq!(
-            prefix.withheld(&in_mode, Some(&mode_tools)),
+            prefix.withheld(&every_mode, Some(&mode_tools)),
             WithheldTools::from([(DROPPED_TOOL.to_owned(), Withheld::OutsideMode)])
         );
     }

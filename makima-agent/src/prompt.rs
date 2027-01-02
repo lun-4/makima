@@ -70,6 +70,9 @@ pub enum TextId {
     /// After the refusal of a call to a tool the current mode leaves out.
     /// No variables.
     OutsideModeTool,
+    /// After the refusal of a call to a tool whose source, as an MCP
+    /// server, is not connected right now. No variables.
+    AwayTool,
 }
 
 impl TextId {
@@ -173,6 +176,9 @@ pub struct ResolvedSlots {
     failed_loads: Vec<FailedLoad>,
     /// Why the plugins could not be asked, so nothing here is what they hold.
     collection_error: Option<String>,
+    /// A hint failed before it ever answered, so what the plugins hold is
+    /// not all known, and what a session recorded stands for it.
+    unobserved: bool,
 }
 
 impl ResolvedSlots {
@@ -260,6 +266,16 @@ impl ResolvedSlots {
         self.failed_loads = live.failed_loads.clone();
         self.collection_error = live.collection_error.clone();
         self
+    }
+
+    pub fn mark_unobserved(&mut self) {
+        self.unobserved = true;
+    }
+
+    /// Whether every hint answered, so these slots say what the plugins
+    /// hold.
+    pub fn fully_observed(&self) -> bool {
+        !self.unobserved
     }
 
     pub fn set_failed_loads(&mut self, failed: Vec<FailedLoad>) {
@@ -419,9 +435,10 @@ pub(crate) mod test_support {
     pub(crate) const CHANGED_VALUES_TEXT: &str = "These values changed since your system prompt was written. Each replaces what the system prompt says about it.";
     pub(crate) const RETIRED_TOOL_TEXT: &str = "Do not call it again.";
     pub(crate) const OUTSIDE_MODE_TOOL_TEXT: &str = "Use only the tools this mode allows.";
+    pub(crate) const AWAY_TOOL_TEXT: &str = "It may come back later; until then, work without it.";
     /// The texts that the host sends at moments of its own, as the bundled
     /// plugins word them.
-    pub(crate) const HOST_TEXTS: [(TextId, &str); 9] = [
+    pub(crate) const HOST_TEXTS: [(TextId, &str); 10] = [
         (TextId::EmptyResponse, EMPTY_RESPONSE_TEXT),
         (TextId::OutputLimit, OUTPUT_LIMIT_TEXT),
         (TextId::Interrupt, INTERRUPT_TEXT),
@@ -431,6 +448,7 @@ pub(crate) mod test_support {
         (TextId::ChangedValues, CHANGED_VALUES_TEXT),
         (TextId::RetiredTool, RETIRED_TOOL_TEXT),
         (TextId::OutsideModeTool, OUTSIDE_MODE_TOOL_TEXT),
+        (TextId::AwayTool, AWAY_TOOL_TEXT),
     ];
     const TEXT: &str = "{{identity}}\n\n# Tone\n{{tone}}\n\n# Tools\n{{tool_usage}}\n\nMost efficient tools: {{efficient_tools}}.\n\n# Conventions\n{{conventions}}\n{{instructions}}\n\n{{after_instructions}}";
 

@@ -1721,9 +1721,10 @@ fn restart_child_with_blocked_saved_plan_falls_back_to_read_only_before_provider
             .restrict_write_to
             .is_none()
     );
-    let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].tools.as_array().unwrap().is_empty());
+    // The recorded tool list holds the tools of every mode; this one
+    // allows none of them, so each call is refused.
+    assert_eq!(config.mode_def.as_ref().unwrap().tools, Some(Vec::new()));
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
 }
 
 #[test_case(false; "deleted_definition")]

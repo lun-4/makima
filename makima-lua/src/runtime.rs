@@ -11,6 +11,7 @@ use mlua::RegistryKey;
 
 use serde_json::Value;
 
+use crate::api::registry::PluginRegistry;
 use crate::api::util::ctx::LuaCtx;
 use crate::error::PluginError;
 
@@ -118,8 +119,17 @@ pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistrat
 pub(crate) type HintKey = (Arc<str>, Arc<str>, Arc<str>);
 
 /// What each hint callback last answered, so one that fails keeps giving it.
+/// A plugin that unloads or registers its hints anew starts without any.
 #[derive(Default)]
 pub(crate) struct LastHintAnswers(HashMap<HintKey, Option<String>>);
+
+impl PluginRegistry for LastHintAnswers {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.0.retain(|(owner, _, _), _| **owner != *plugin);
+    }
+}
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {

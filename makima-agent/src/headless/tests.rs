@@ -1077,6 +1077,35 @@ fn a_failed_template_plugin_refuses_a_turn_with_an_empty_prompt(registered: bool
     });
 }
 
+/// The date, folder and platform are values of the system prompt only
+/// with the environment section that names them: a session whose prompts
+/// plugin is gone is told nothing of a folder its prompt never named.
+#[test_case(false; "without_the_environment_text")]
+#[test_case(true; "with_the_environment_text")]
+fn environment_values_are_framed_with_their_text(environment: bool) {
+    const ENVIRONMENT_TEXT: &str = "- Working directory: {cwd}";
+    let prompt = SystemPrompt {
+        override_text: None,
+        append_text: None,
+        modes: Arc::new(ModeRegistry::builtin()),
+    };
+    let mut slots = with_test_template();
+    if environment {
+        slots.set_text(TextId::Environment, Arc::from(ENVIRONMENT_TEXT));
+    }
+    let frame = |cwd: &str| {
+        prompt.frame(
+            Path::new(cwd),
+            ADMITTED_IDENTITY,
+            &AgentMode::Build,
+            None,
+            &Instructions::default(),
+            &slots,
+        )
+    };
+    assert_eq!(frame(ADMITTED_CWD) != frame(CHANGED_CWD), environment);
+}
+
 #[test_case(false; "owned_waits_and_shuts_mcp_down")]
 #[test_case(true; "shared_waits_and_leaves_mcp_running")]
 fn session_mcp_lifecycle(shared: bool) {
