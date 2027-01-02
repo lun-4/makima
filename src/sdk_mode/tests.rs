@@ -43,7 +43,6 @@ use makima_providers::{
 };
 use makima_providers::{Model, StopReason};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredCall,
@@ -4670,12 +4669,14 @@ fn a_set_model_request_is_remembered() {
         .find(|record| record["type"] == "control_response")
         .expect("the control request is answered");
     assert_eq!(response["response"]["subtype"], "success");
-    assert!(OrderedSaves::flush_all(HANG_GUARD));
+    drop(user_tx);
+    end_session(session, async { Ok(()) }).unwrap();
     assert_eq!(
-        makima_storage::model::read_recents(&storage).first(),
+        makima_storage::model::stored_recents(&storage)
+            .unwrap()
+            .first(),
         Some(&model_id(OTHER_MODEL))
     );
-    smol::block_on(session.current().close()).unwrap();
 }
 
 #[test]

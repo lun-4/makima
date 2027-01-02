@@ -67,6 +67,7 @@ use makima_lua::session_snapshot::HeadlessObserver;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, ModelId, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::sessions::Session;
 use serde_json::Value;
@@ -88,6 +89,9 @@ use wire::{
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
+/// How long an ending session waits for what it still has to save, such as
+/// the model the client switched to last.
+const SAVES_FLUSH_BOUND: Duration = Duration::from_secs(5);
 const OUTPUT_CLOSED: &str = "the SDK output is closed";
 const SESSION_ID_CONFLICT: &str =
     "--session-id must match the resumed session; use --fork-session to copy it to a new session";
@@ -534,7 +538,7 @@ impl SdkRuntime {
                     skip_startup_if_children_continue: false,
                 },
                 options: params.session_options.clone(),
-                model_options: catalog.listed(),
+                model_options: catalog.ranked(),
                 prepare: headless::default_preparation(Arc::clone(providers)),
                 services: &mut services,
             },
@@ -990,6 +994,9 @@ fn end_session(
     session.params.lua_handle.clear_orchestration_services();
     let drained = smol::block_on(session.drain_retired());
     let closed = smol::block_on(runtime.close());
+    if !OrderedSaves::flush_all(SAVES_FLUSH_BOUND) {
+        warn!(bound = ?SAVES_FLUSH_BOUND, "some saves were still running when the SDK session ended");
+    }
     dispatched.and(finished).and(drained).and(closed)
 }
 

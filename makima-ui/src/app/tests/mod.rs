@@ -2383,7 +2383,7 @@ fn edit_picker_options(app: &mut App, thinking: &str, fast: bool) {
 fn model_persistence(app: &App) -> serde_json::Value {
     serde_json::json!({
         "model": makima_storage::model::read_model(&app.storage()),
-        "recents": makima_storage::model::read_recents(&app.storage()),
+        "recents": makima_storage::model::stored_recents(&app.storage()).unwrap(),
         "prefs": makima_storage::sessions::read_prefs(&app.storage()),
     })
 }

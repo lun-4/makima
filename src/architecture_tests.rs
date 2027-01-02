@@ -62,7 +62,7 @@ const MODEL_LIST_SITES: &[(&str, &[(&str, &str)])] = &[
 ];
 /// What reads or writes the recent models.
 const RECENT_MODEL_ACCESS: &[&str] = &[
-    "read_recents",
+    "stored_recents",
     "push_recent",
     "recent_models",
     "push_recent_model",

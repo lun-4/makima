@@ -4,6 +4,7 @@
 //! through the UI only for a session that another worker has open.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use makima_agent::SessionMailbox;
 use makima_agent::session::writer::{StoredSession, store_new};
@@ -50,6 +51,9 @@ pub struct HeadlessSession {
 pub(crate) struct NoPreferences;
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
+/// How long an import waits for the stored recent models, whose latest it
+/// stamps on the session.
+const IMPORT_RECENTS_BOUND: Duration = Duration::from_secs(5);
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
 const MISSING_THINKING: &str = "settings must name a thinking setting";
 const NO_MESSAGES_ERR: &str = "no messages to import";
@@ -435,9 +439,16 @@ async fn import(lua: Lua, messages: Value, opts: ImportOpts) -> LuaResult<Pair<S
         return Ok(err_pair(NO_MESSAGES_ERR));
     }
     let state_dir = try_pair!(host_state_dir(&lua));
-    let model = orchestration::services(&lua)
-        .and_then(|services| services.model_catalog()?.latest_recent())
-        .unwrap_or_else(|| ModelId::new(UNKNOWN_MODEL.0, UNKNOWN_MODEL.1));
+    let catalog =
+        orchestration::services(&lua).and_then(|services| services.model_catalog().cloned());
+    let model = match catalog {
+        Some(catalog) => {
+            catalog.recents_loaded(IMPORT_RECENTS_BOUND).await;
+            catalog.latest_recent()
+        }
+        None => None,
+    }
+    .unwrap_or_else(|| ModelId::new(UNKNOWN_MODEL.0, UNKNOWN_MODEL.1));
     let imported = smol::unblock(move || save_imported(&state_dir, model, messages, opts)).await;
     match try_pair!(imported) {
         Some(id) => Ok((Some(id.to_string()), None)),

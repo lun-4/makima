@@ -102,13 +102,6 @@ pub fn stored_recents(dir: &StateDir) -> Result<Vec<ModelId>, StorageError> {
     Ok(decode_recents(dir.store()?.recent_models(MAX_RECENTS)?))
 }
 
-pub fn read_recents(dir: &StateDir) -> Vec<ModelId> {
-    stored_recents(dir).unwrap_or_else(|error| {
-        warn!(%error, "recent models unreadable, starting over");
-        Vec::new()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,10 +173,10 @@ mod tests {
 
         push_recent(&dir, &sonnet()).unwrap();
         push_recent(&dir, &nano()).unwrap();
-        assert_eq!(read_recents(&dir), [nano(), sonnet()]);
+        assert_eq!(stored_recents(&dir).unwrap(), [nano(), sonnet()]);
 
         push_recent(&dir, &sonnet()).unwrap();
-        assert_eq!(read_recents(&dir), [sonnet(), nano()]);
+        assert_eq!(stored_recents(&dir).unwrap(), [sonnet(), nano()]);
     }
 
     #[test]
@@ -194,7 +187,7 @@ mod tests {
         for i in 0..(MAX_RECENTS + 3) {
             push_recent(&dir, &ModelId::new("p", format!("model-{i}"))).unwrap();
         }
-        let recents = read_recents(&dir);
+        let recents = stored_recents(&dir).unwrap();
         assert_eq!(recents.len(), MAX_RECENTS);
         assert_eq!(
             recents[0],
@@ -213,8 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn read_recents_starts_empty() {
+    fn stored_recents_start_empty() {
         let tmp = TempDir::new().unwrap();
-        assert!(read_recents(&state_dir(&tmp)).is_empty());
+        assert!(stored_recents(&state_dir(&tmp)).unwrap().is_empty());
     }
 }
