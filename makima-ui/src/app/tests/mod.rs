@@ -76,8 +76,7 @@ use makima_storage::session_state::{
     StoredTurnStatus,
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredPost};
-use makima_storage::store::fault::FaultStore;
-use makima_storage::store::{Store, StoreError, install};
+use makima_storage::store::{Store, install};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -124,7 +123,6 @@ const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
 const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
-const RECENTS_NEVER_SAVED: &str = "the last recent model never landed";
 const COMPLETED: StoredTurnStatus = StoredTurnStatus::Completed {
     reason: StoredDoneReason::EndTurn,
 };
@@ -478,7 +476,6 @@ fn build_app_in(
             Arc::default(),
         )),
         handle,
-        Arc::new(makima_domain::ModelPolicy::default()),
         Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
         command_runtime,
     )
@@ -515,7 +512,6 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
             Arc::default(),
         )),
         handle,
-        Arc::new(ModelPolicy::default()),
         Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
         command_runtime,
     );
@@ -3153,38 +3149,14 @@ fn stored_input_state_never_blocks_the_ui_thread() {
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let local = dir.store().unwrap();
     local.push_input_history(STORED_PROMPT, 100).unwrap();
-    makima_storage::model::push_recent(&dir, &model_id(MODEL_SPEC_GLM4)).unwrap();
     install(&dir, Arc::new(GateStore::new(local, |_| Ok(()))));
     let mut app = build_app(dir, None);
     let _ui = ForbidStoreCalls::on_this_thread();
 
-    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
     let _ = app.tick();
 
-    assert_eq!(
-        app.model_picker.recents(),
-        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
-    );
     app.input_box.history_up();
     assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
-}
-
-#[test]
-fn recent_model_recorded_while_the_store_is_unreachable_keeps_the_list() {
-    let tmp = TempDir::new().unwrap();
-    let dir = StateDir::from_path(tmp.path().to_path_buf());
-    let fault = Arc::new(FaultStore::new(dir.store().unwrap()));
-    install(&dir, fault.clone());
-    let mut app = build_app(dir, None);
-    app.record_recent_model(&model_id(MODEL_SPEC_GLM4));
-    fault.fail_writes(Some(StoreError::Disconnected));
-
-    app.record_recent_model(&model_id(MODEL_SPEC_GPT9));
-
-    assert_eq!(
-        app.model_picker.recents(),
-        [model_id(MODEL_SPEC_GPT9), model_id(MODEL_SPEC_GLM4)]
-    );
 }
 
 /// `/trust` stores the grant off the UI thread, then reloads.
@@ -3220,27 +3192,4 @@ fn trust_grant_is_stored_off_the_ui_thread_before_the_reload() {
         .list()
         .unwrap();
     assert_eq!(trusted.len(), 1);
-}
-
-/// Quick recordings reach the store in the order they were made, so the
-/// stored list matches the picker once the last one lands.
-#[test]
-fn rapid_recent_models_are_saved_in_order() {
-    const RECORDED: usize = 6;
-    let tmp = TempDir::new().unwrap();
-    let dir = StateDir::from_path(tmp.path().to_path_buf());
-    let mut app = build_app(dir.clone(), None);
-    let models: Vec<_> = (0..RECORDED)
-        .map(|index| model_id(&format!("{TEST_MODEL_PROVIDER}/recent-{index}")))
-        .collect();
-    for model in &models {
-        app.record_recent_model(model);
-    }
-
-    let stored = smol::block_on(poll_until(SETTLE_TIMEOUT, || {
-        let stored = makima_storage::model::read_recents(&dir);
-        (stored.first() == models.last()).then_some(stored)
-    }))
-    .expect(RECENTS_NEVER_SAVED);
-    assert_eq!(stored, app.model_picker.recents());
 }

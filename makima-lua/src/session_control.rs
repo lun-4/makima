@@ -193,7 +193,10 @@ impl SessionControl {
             .map_or_else(|_| Arc::clone(&self.model_policy), |own| own.model_policy);
         let on_root = target.snapshot()?.parent_id.is_none();
         let defaults = (on_root && save != SaveDefaults::Nothing).then(|| self.coordinator.clone());
-        let model_picked = save == SaveDefaults::WithModel;
+        let switches = selection.model_id().is_some();
+        let model_picked = save == SaveDefaults::WithModel || switches;
+        let catalog =
+            (defaults.is_some() && switches).then(|| self.orchestration.catalog().clone());
         let prepare = Arc::clone(&self.prepare_model);
         Ok(Box::pin(async move {
             let mut choice = None;
@@ -209,9 +212,12 @@ impl SessionControl {
             if let Some(choice) = choice {
                 choice.save(
                     &commit.config,
-                    model_picked || selection.model_id().is_some(),
+                    model_picked,
                     selection.settings.thinking.is_some(),
                 );
+            }
+            if let Some(catalog) = catalog {
+                catalog.record(&commit.config.model.id);
             }
             Ok(Configured::default())
         }))

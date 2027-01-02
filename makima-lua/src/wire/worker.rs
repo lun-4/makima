@@ -986,7 +986,6 @@ impl Worker {
         self.disk.push(Box::pin(async move {
             let listed = match read.await {
                 Ok(StateValue::InputHistory { entries }) => Ok(stored_prompts(entries)),
-                Ok(StateValue::RecentModels { .. }) => Err(OTHER_STATE.into()),
                 Err(refusal) => Err(refusal.message),
             };
             DiskNews::Listed(listed, reply)

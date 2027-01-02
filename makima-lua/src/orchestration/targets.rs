@@ -181,6 +181,10 @@ impl AgentOrchestration {
         };
     }
 
+    pub(crate) fn catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
     pub(crate) fn complete_models(&self, agent: Option<PinnedCommandTarget>) -> ModelArgSource {
         ModelArgSource::new(self.catalog.clone()).for_agent(agent)
     }

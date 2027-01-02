@@ -2,7 +2,7 @@
 
 use makima_config::project;
 use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
-use makima_storage::{StateDir, input_history, model};
+use makima_storage::{StateDir, input_history};
 
 use super::{Refusal, SessionHost};
 use crate::wire::wire_prompts;
@@ -81,9 +81,6 @@ fn read(state: &StateDir, params: StateGetParams) -> Result<StateValue, String> 
                     .map_err(|error| error.to_string())?,
             ),
         },
-        StateGetParams::RecentModels => StateValue::RecentModels {
-            models: model::read_recents(state),
-        },
     })
 }
 
@@ -94,9 +91,6 @@ fn write(state: &StateDir, params: StateSetParams) -> Result<StateStored, String
         }
         StateSetParams::RemoveInputHistory { id } => {
             input_history::remove(state, id).map(|found| StateStored::Removed { found })
-        }
-        StateSetParams::PushRecentModel { model } => {
-            model::push_recent(state, &model).map(|()| StateStored::Done)
         }
         StateSetParams::Trust { folder, files } => {
             project::grant_named(state, &folder, &files)?;

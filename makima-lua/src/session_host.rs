@@ -297,7 +297,8 @@ impl SessionHost {
         };
         let active = model.id.provider.to_string();
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
-        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy))
+            .remembering(storage.clone());
         let (mcp_handle, mcp_config_errors) =
             smol::block_on(mcp::prepare(&cwd, project_config.clone(), commands.clone()));
         let orchestration = Arc::new(AgentOrchestration::default().with_catalog(catalog.clone()));

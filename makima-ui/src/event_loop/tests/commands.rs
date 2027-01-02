@@ -86,10 +86,14 @@ fn a_model_command_makes_one_change(arguments: String, expected: ModelSelectionP
             assert_eq!(after.config.fast, fast);
         }
         show_command_news(event_loop, 0);
-        let app = &event_loop.sessions[0].app;
-        assert!(!app.model_picker.is_open());
+        assert!(!event_loop.sessions[0].app.model_picker.is_open());
         if let Some(model) = model {
-            assert_eq!(app.model_picker.recents().first(), Some(&model));
+            let earlier = before.config.model.id.clone();
+            let ranked = event_loop
+                .ctx
+                .catalog
+                .rank(vec![earlier.clone(), model.clone()]);
+            assert_eq!(ranked, [model, earlier]);
         }
     });
 }

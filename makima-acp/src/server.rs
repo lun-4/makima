@@ -29,7 +29,7 @@ use makima_agent::headless::{
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::defaults as session_defaults;
-use makima_agent::session::options::{SessionOptionError, SessionOptionsSnapshot};
+use makima_agent::session::options::{MODEL_OPTION_ID, SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
@@ -49,7 +49,7 @@ use makima_lua::orchestration::{
     PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::provider::{BoxFuture, failing};
-use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
+use makima_providers::{Message, ModelId, PreparedProvider, ProviderRegistry, TokenUsage};
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::{StateDir, client_sessions};
@@ -356,7 +356,8 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         catalog: ModelCatalog::new(
             Arc::clone(&params.providers),
             Arc::clone(&params.model_policy),
-        ),
+        )
+        .remembering(params.storage.clone()),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -952,7 +953,7 @@ async fn open_acp_session(
                 skip_startup_if_children_continue: true,
             },
             options: srv.lua_event_handle.session_option_catalog(),
-            model_options: srv.catalog.listed(),
+            model_options: srv.catalog.ranked(),
             prepare: preparation,
             services: &mut services,
         },
@@ -995,7 +996,7 @@ async fn open_acp_session(
     // attached, and then no round publishes it here.
     if let Err(error) = handle
         .coordinator
-        .update_model_values(|| srv.catalog.listed())
+        .update_model_values(|| srv.catalog.ranked())
         .await
     {
         warn!(session = %id, %error, "failed to publish the listed models");
@@ -1626,12 +1627,25 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
         })?;
     let projection = session.option_projection.as_ref().ok_or_else(no_session)?;
     projection.apply(&snapshot);
+    if config_id == MODEL_OPTION_ID
+        && let Some(model) = current_model(&snapshot)
+    {
+        srv.catalog.record(&model);
+    }
     Ok(AgentResponse::SetSessionConfigOptionResponse(
         SetSessionConfigOptionResponse::new(methods::session_config_options(
             &snapshot,
             srv.supports_boolean,
         )),
     ))
+}
+
+fn current_model(snapshot: &SessionOptionsSnapshot) -> Option<ModelId> {
+    let option = snapshot
+        .options
+        .iter()
+        .find(|option| option.definition.id.as_ref() == MODEL_OPTION_ID)?;
+    option.current_value.parse().ok()
 }
 
 fn effective_session_cwd(

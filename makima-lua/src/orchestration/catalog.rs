@@ -1,8 +1,8 @@
 use std::future::Future;
-use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use std::{iter, mem};
 
 use event_listener::Event;
 use flume::Receiver;
@@ -13,6 +13,9 @@ use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_c
 use makima_domain::{LockExt, ModelPolicy};
 use makima_providers::provider::ModelBatch;
 use makima_providers::{Model, ModelId, ModelTier, ProviderRegistry};
+use makima_storage::StateDir;
+use makima_storage::model::{MAX_RECENTS, push_recent, read_recents};
+use makima_storage::ordered_saves::OrderedSaves;
 use smol::{Task, Timer};
 use tracing::warn;
 
@@ -37,7 +40,9 @@ const TIERS: [ModelTier; 4] = [
 
 /// Keeps every attached orchestration's agents and sessions current with
 /// what the provider registry knows. It holds no list of its own:
-/// [`Self::listed`] reads the registry.
+/// [`Self::listed`] reads the registry. It alone keeps the models the user
+/// switched to lately, and [`Self::ranked`] puts them first, so every
+/// surface lists the models alike.
 #[derive(Clone, Default)]
 pub struct ModelCatalog {
     publisher: Publisher,
@@ -53,6 +58,21 @@ struct Publisher {
     attached: Arc<Mutex<Vec<Weak<AgentOrchestration>>>>,
     capabilities: Arc<ModelCapabilityCache>,
     news: Arc<CatalogNews>,
+    recents: Arc<Recents>,
+}
+
+/// The models the user switched a session to, newest first.
+#[derive(Default)]
+struct Recents {
+    models: Mutex<Vec<ModelId>>,
+    /// Without it they last as long as the process.
+    saved: Option<SavedRecents>,
+}
+
+struct SavedRecents {
+    state: StateDir,
+    /// Keeps the store off the caller's thread, which may be an executor.
+    work: OrderedSaves,
 }
 
 #[derive(Default)]
@@ -74,6 +94,8 @@ pub struct ListedModel {
     pub tier: Option<ModelTier>,
     pub free: bool,
     pub vision: bool,
+    /// One of those that come first, as the user switched to them lately.
+    pub recent: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,14 +173,64 @@ impl ModelCatalog {
                 policy,
                 attached: Arc::default(),
                 news: Arc::default(),
+                recents: Arc::default(),
             },
             checks: Arc::default(),
         }
     }
 
-    /// The models a user can pick now; see `ProviderRegistry::listed_models`.
+    /// Remembers in {state} the models the user switches to, and first
+    /// reads those of earlier runs off the caller's thread.
+    pub fn remembering(mut self, state: StateDir) -> Self {
+        let work = OrderedSaves::default();
+        self.publisher.recents = Arc::new(Recents {
+            models: Mutex::default(),
+            saved: Some(SavedRecents {
+                state: state.clone(),
+                work: work.clone(),
+            }),
+        });
+        let publisher = self.publisher.clone();
+        work.queue(move || {
+            publisher.recents.adopt(read_recents(&state));
+            publisher.tell();
+        });
+        self
+    }
+
+    /// The models a user can pick now, in the registry's order; see
+    /// `ProviderRegistry::listed_models`. Names and tiers resolve in it.
     pub fn listed(&self) -> Vec<ModelId> {
         self.publisher.listed()
+    }
+
+    /// [`Self::listed`], the recent models first, the latest on top.
+    pub fn ranked(&self) -> Vec<ModelId> {
+        self.publisher.ranked()
+    }
+
+    /// {models} with the recent ones first, the latest on top; the others
+    /// keep their order.
+    pub fn rank(&self, models: Vec<ModelId>) -> Vec<ModelId> {
+        self.publisher.recents.rank(models).0
+    }
+
+    /// The user switched a session to {model}. It goes on top of the recent
+    /// models, and is saved off the caller's thread.
+    pub fn record(&self, model: &ModelId) {
+        let recents = &self.publisher.recents;
+        if recents.push(model) {
+            self.publisher.tell();
+        }
+        let Some(saved) = &recents.saved else {
+            return;
+        };
+        let (state, model) = (saved.state.clone(), model.clone());
+        saved.work.queue(move || {
+            if let Err(error) = push_recent(&state, &model) {
+                warn!(%error, %model, "recent model not saved");
+            }
+        });
     }
 
     #[cfg(test)]
@@ -230,10 +302,11 @@ impl ModelCatalog {
     /// What is known of the models. {limits} come from [`Self::limits`].
     pub(crate) fn describe(&self, limits: Vec<(AgentId, Vec<ModelId>)>) -> ModelListing {
         let providers = &self.publisher.providers;
-        let models = self
-            .listed()
+        let (ranked, recent) = self.publisher.recents.rank(self.listed());
+        let models = ranked
             .into_iter()
-            .filter_map(|id| {
+            .enumerate()
+            .filter_map(|(at, id)| {
                 let provider_name = providers.display_name(&id.provider)?;
                 let model = providers.model(&id).ok();
                 let model = model.as_ref();
@@ -242,6 +315,7 @@ impl ModelCatalog {
                     tier: model.map(|model| model.tier),
                     free: model.is_some_and(|model| model.free),
                     vision: model.is_some_and(Model::supports_vision),
+                    recent: at < recent,
                     id,
                 })
             })
@@ -349,9 +423,51 @@ impl ModelCatalog {
     }
 }
 
+impl Recents {
+    /// Puts {model} on top; false when it was there already.
+    fn push(&self, model: &ModelId) -> bool {
+        let mut models = self.models.lock_unpoisoned();
+        if models.first() == Some(model) {
+            return false;
+        }
+        models.retain(|recent| recent != model);
+        models.insert(0, model.clone());
+        models.truncate(MAX_RECENTS);
+        true
+    }
+
+    /// The {stored} ones go behind those recorded while they loaded.
+    fn adopt(&self, stored: Vec<ModelId>) {
+        let mut models = self.models.lock_unpoisoned();
+        for model in mem::take(&mut *models).into_iter().chain(stored) {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models.truncate(MAX_RECENTS);
+    }
+
+    /// {models} with the recent ones first, and how many those are.
+    fn rank(&self, mut models: Vec<ModelId>) -> (Vec<ModelId>, usize) {
+        let mut ranked = Vec::with_capacity(models.len());
+        for recent in self.models.lock_unpoisoned().iter() {
+            if let Some(at) = models.iter().position(|model| model == recent) {
+                ranked.push(models.remove(at));
+            }
+        }
+        let recent = ranked.len();
+        ranked.append(&mut models);
+        (ranked, recent)
+    }
+}
+
 impl Publisher {
     fn listed(&self) -> Vec<ModelId> {
         self.providers.listed_models(&self.policy)
+    }
+
+    fn ranked(&self) -> Vec<ModelId> {
+        self.recents.rank(self.listed()).0
     }
 
     fn forget_capabilities(&self) {
@@ -462,7 +578,7 @@ impl Publisher {
                 else {
                     continue;
                 };
-                if let Err(error) = coordinator.update_model_values(|| self.listed()).await {
+                if let Err(error) = coordinator.update_model_values(|| self.ranked()).await {
                     warn!(session = %coordinator.session_id(), %error, "failed to publish the listed models");
                 }
             }
@@ -472,4 +588,169 @@ impl Publisher {
 
 fn same_target(left: &EffectiveAgentConfig, right: &EffectiveAgentConfig) -> bool {
     Arc::ptr_eq(&left.provider, &right.provider) && left.model.id == right.model.id
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
+    use makima_providers::test_util::offline_models;
+    use makima_storage::store::fault::FaultStore;
+    use makima_storage::store::{StoreError, install};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+
+    const FIRST: &str = "openai/gpt-5";
+    const SECOND: &str = "zai/glm-5";
+    const THIRD: &str = "zai/glm-5-air";
+    const RAPID_RECORDINGS: usize = 20;
+    const NEVER_SAVED: &str = "the last recent model never landed";
+    const NEVER_LOADED: &str = "the recent models of the earlier run never loaded";
+
+    fn model(spec: &str) -> ModelId {
+        spec.parse().unwrap()
+    }
+
+    fn catalog() -> ModelCatalog {
+        ModelCatalog::new(
+            Arc::new(offline_models(&[FIRST, SECOND, THIRD])),
+            Arc::default(),
+        )
+    }
+
+    fn state(tmp: &TempDir) -> StateDir {
+        StateDir::from_path(tmp.path().to_path_buf())
+    }
+
+    fn listed_as(catalog: &ModelCatalog) -> Vec<(ModelId, bool)> {
+        let listing = catalog.describe(Vec::new());
+        let models = listing.models.into_iter();
+        models.map(|listed| (listed.id, listed.recent)).collect()
+    }
+
+    #[test_case(&[], &[FIRST, SECOND, THIRD] ; "none_recent")]
+    #[test_case(&[THIRD], &[THIRD, FIRST, SECOND] ; "one_recent")]
+    #[test_case(&[SECOND, THIRD, SECOND], &[SECOND, THIRD, FIRST] ; "latest_on_top")]
+    #[test_case(&["openai/gone", THIRD], &[THIRD, FIRST, SECOND] ; "unlisted_left_out")]
+    fn recent_models_come_first_and_the_rest_keep_their_order(
+        recorded: &[&str],
+        expected: &[&str],
+    ) {
+        let catalog = catalog();
+        for spec in recorded {
+            catalog.record(&model(spec));
+        }
+
+        let expected: Vec<ModelId> = expected.iter().map(|spec| model(spec)).collect();
+        assert_eq!(catalog.ranked(), expected);
+        let recent = |id: &ModelId| recorded.iter().any(|spec| model(spec) == *id);
+        let marked: Vec<_> = expected.iter().map(|id| (id.clone(), recent(id))).collect();
+        assert_eq!(listed_as(&catalog), marked);
+        assert_eq!(catalog.listed(), [FIRST, SECOND, THIRD].map(model));
+    }
+
+    #[test]
+    fn a_recording_is_news_to_the_sessions() {
+        let catalog = catalog();
+        let mark = catalog.mark();
+
+        catalog.record(&model(SECOND));
+
+        assert!(!catalog.is_at(&mark));
+    }
+
+    /// Those loaded from the store go behind the ones recorded meanwhile.
+    #[test]
+    fn stored_models_go_behind_those_recorded_while_they_loaded() {
+        let recents = Recents::default();
+        recents.push(&model(SECOND));
+
+        recents.adopt([THIRD, SECOND, FIRST].map(model).into());
+
+        assert_eq!(
+            *recents.models.lock_unpoisoned(),
+            [SECOND, THIRD, FIRST].map(model)
+        );
+    }
+
+    #[test]
+    fn recorded_models_are_there_for_the_next_run() {
+        let tmp = TempDir::new().unwrap();
+        let first_run = catalog().remembering(state(&tmp));
+        first_run.record(&model(THIRD));
+        first_run.record(&model(SECOND));
+        poll_until_saved(&tmp, SECOND);
+
+        let next_run = catalog().remembering(state(&tmp));
+
+        let ranked = smol::block_on(poll_until(HANG_GUARD, || {
+            let ranked = next_run.ranked();
+            (ranked.first() == Some(&model(SECOND))).then_some(ranked)
+        }))
+        .expect(NEVER_LOADED);
+        assert_eq!(ranked, [SECOND, THIRD, FIRST].map(model));
+    }
+
+    /// The catalog is recorded to from executors and the UI thread.
+    #[test]
+    fn the_store_is_never_called_on_the_callers_thread() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        install(
+            &dir,
+            Arc::new(GateStore::new(dir.store().unwrap(), |_| Ok(()))),
+        );
+        let caller = ForbidStoreCalls::on_this_thread();
+
+        let catalog = catalog().remembering(dir);
+        catalog.record(&model(THIRD));
+
+        assert_eq!(catalog.ranked().first(), Some(&model(THIRD)));
+        drop(caller);
+        poll_until_saved(&tmp, THIRD);
+    }
+
+    #[test]
+    fn a_model_recorded_while_the_store_is_away_still_ranks_first() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let fault = Arc::new(FaultStore::new(dir.store().unwrap()));
+        install(&dir, fault.clone());
+        let catalog = catalog().remembering(dir);
+        fault.fail_writes(Some(StoreError::Disconnected));
+
+        catalog.record(&model(SECOND));
+
+        assert_eq!(catalog.ranked().first(), Some(&model(SECOND)));
+    }
+
+    #[test]
+    fn rapid_recordings_are_saved_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let catalog = catalog().remembering(state(&tmp));
+        let specs: Vec<String> = (0..RAPID_RECORDINGS)
+            .map(|index| format!("openai/recent-{index}"))
+            .collect();
+        for spec in &specs {
+            catalog.record(&model(spec));
+        }
+
+        let last = specs.last().unwrap();
+        let stored = poll_until_saved(&tmp, last);
+        let newest_first: Vec<ModelId> = specs.iter().rev().map(|spec| model(spec)).collect();
+        assert_eq!(stored, newest_first);
+    }
+
+    /// What the store holds once {spec} is its newest.
+    fn poll_until_saved(tmp: &TempDir, spec: &str) -> Vec<ModelId> {
+        let dir = state(tmp);
+        smol::block_on(poll_until(HANG_GUARD, || {
+            let stored = read_recents(&dir);
+            (stored.first() == Some(&model(spec))).then_some(stored)
+        }))
+        .expect(NEVER_SAVED)
+    }
 }

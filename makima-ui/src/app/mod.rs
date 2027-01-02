@@ -26,7 +26,6 @@ mod views;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
-use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -98,10 +97,10 @@ use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
+use makima_domain::LockExt;
 use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_domain::id::MakimaId;
-use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
@@ -130,7 +129,6 @@ use ratatui::layout::{Position, Rect};
 const YOLO_ENABLED: &str = "YOLO mode enabled";
 const YOLO_DISABLED: &str = "YOLO mode disabled";
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
-const RECENT_NOT_SAVED: &str = "recent model not saved";
 const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
@@ -391,15 +389,12 @@ pub struct App {
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
-    /// The stored recent models while they load off the UI thread.
-    stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture: tests::Fixture,
     pub(crate) phase: Phase,
     pub(crate) ui_config: UiConfig,
-    pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: LuaPort,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
@@ -448,7 +443,6 @@ impl App {
         ui_config: UiConfig,
         input_history_size: usize,
         lua_event_handle: LuaPort,
-        model_policy: Arc<ModelPolicy>,
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
     ) -> color_eyre::Result<Self> {
@@ -461,20 +455,13 @@ impl App {
             ui_config.max_input_lines,
         );
         let (history_tx, stored_history) = flume::bounded(1);
-        let (recents_tx, stored_recents) = flume::bounded(1);
         let history = lua_event_handle.input_history(input_history_size);
-        let recents = lua_event_handle.recent_models();
         smol::spawn(async move {
             let entries = history.await.unwrap_or_else(|refusal| {
                 tracing::warn!(error = refusal.message, "input history starts empty");
                 Vec::new()
             });
             let _ = history_tx.send(InputHistory::new(entries, input_history_size));
-            let recents = recents.await.unwrap_or_else(|refusal| {
-                tracing::warn!(error = refusal.message, "recent models start over");
-                Vec::new()
-            });
-            let _ = recents_tx.send(recents);
         })
         .detach();
         input_box.connect(lua_event_handle.clone(), stored_history);
@@ -548,13 +535,11 @@ impl App {
             changed_at: None,
             drafts: Drafts::default(),
             image_paste_rx: vec![],
-            stored_recents: Some(stored_recents),
             trust_grant: None,
             #[cfg(test)]
             fixture: tests::Fixture::new(command_runtime),
             phase: Phase::default(),
             ui_config,
-            model_policy: Arc::clone(&model_policy),
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             bar: Watch::seeded(bar_reader.load_full()),
@@ -908,57 +893,6 @@ impl App {
     pub(super) fn plan_picker_edits(&self, key: Option<AgentId>) -> bool {
         self.model_picker_purpose == ModelPickerPurpose::PlanImplementation
             && self.loaded_chat == key
-    }
-
-    /// Puts `model` first in the picker now and has the worker store it.
-    pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
-        let recents = iter::once(model.clone())
-            .chain(self.model_picker.recents().iter().cloned())
-            .collect();
-        self.set_recents(recents);
-        let model = model.clone();
-        self.lua_event_handle
-            .save_state(StateSetParams::PushRecentModel { model }, RECENT_NOT_SAVED);
-    }
-
-    /// Shows `recents`, newest first, without repeats or models the policy
-    /// forbids.
-    fn set_recents(&mut self, recents: Vec<ModelId>) {
-        let mut seen = HashSet::new();
-        let recents = recents
-            .into_iter()
-            .filter(|model| self.model_policy.allows(model) && seen.insert(model.clone()))
-            .take(makima_storage::model::MAX_RECENTS)
-            .collect();
-        self.model_picker.set_recents(recents);
-        self.command_palette.refresh_model_arguments();
-    }
-
-    /// Applies the input history and recent models once they load off the
-    /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker or `/model` popup
-    /// repaints itself.
-    fn poll_stored_state(&mut self) {
-        self.input_box.poll_history();
-        if let Some(stored) = self
-            .stored_recents
-            .as_ref()
-            .and_then(|stored| stored.try_recv().ok())
-        {
-            self.adopt_recents(stored);
-        }
-    }
-
-    fn adopt_recents(&mut self, stored: Vec<ModelId>) {
-        self.stored_recents = None;
-        let recents = self
-            .model_picker
-            .recents()
-            .iter()
-            .cloned()
-            .chain(stored)
-            .collect();
-        self.set_recents(recents);
     }
 
     /// Hands {notice} about this session to `makima.notify`. Some failures
@@ -3479,7 +3413,6 @@ impl App {
         match news {
             CommandNews::Ran { outcome } => self.show_command_outcome(Ok(outcome)),
             CommandNews::Replied { command: _, text } => self.notify(Notice::info(text)),
-            CommandNews::ModelSelected { model } => self.record_recent_model(&model),
             CommandNews::Yolo { enabled } => self.announce_yolo(enabled),
             CommandNews::ContextReloaded => self.notify(Notice::info(CONTEXT_RELOADED)),
             CommandNews::Moved { cwd } => self.apply_directory_change(cwd.into()),
@@ -3648,7 +3581,7 @@ impl App {
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
-        self.poll_stored_state();
+        self.input_box.poll_history();
         let is_news = self.hear_some_lines(Instant::now());
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = Dirty::from(is_news)
@@ -3666,7 +3599,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick(self.model_picker.recents());
+            | self.command_palette.tick();
         dirty |= self.tick_chats();
         dirty |= Dirty::from(self.follow_saved());
         while let Some(shown) = self.chats[0].take_splash_event() {

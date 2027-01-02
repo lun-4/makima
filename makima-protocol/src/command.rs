@@ -2,7 +2,6 @@
 
 use std::ops::Range;
 
-use makima_domain::ModelId;
 use makima_domain::id::AgentId;
 use serde::{Deserialize, Serialize};
 
@@ -142,10 +141,6 @@ pub enum CommandNews {
         /// As the user ran it.
         command: String,
         text: String,
-    },
-    /// The root was switched to this model.
-    ModelSelected {
-        model: ModelId,
     },
     Yolo {
         enabled: bool,

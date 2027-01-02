@@ -60,6 +60,20 @@ const MODEL_LIST_SITES: &[(&str, &[(&str, &str)])] = &[
     // The list of the model picker comes from the worker.
     ("ArcSwapOption<Vec<ModelId>>", &[]),
 ];
+/// What reads or writes the recent models.
+const RECENT_MODEL_ACCESS: &[&str] = &[
+    "read_recents",
+    "push_recent",
+    "recent_models",
+    "push_recent_model",
+];
+/// The only places that may: the catalog ranks every model list by them, and
+/// the storage layer keeps them.
+const RECENT_MODEL_OWNERS: &[&str] = &[
+    "makima-lua/src/orchestration/catalog.rs",
+    "makima-storage/src/",
+    "makima-store-remote/src/",
+];
 const FORBIDDEN_FRONTEND_CALLS: &[&str] = &["create_producer", "register_commands"];
 const FORBIDDEN_FRONTEND_IDENTIFIERS: &[&str] = &[
     "BUILTIN_COMMANDS",
@@ -955,6 +969,36 @@ fn model_lists_come_from_the_registry() {
         allowed.sort_unstable();
         assert_eq!(used, allowed, "`{name}` belongs in the listed files only");
     }
+}
+
+/// Only `ModelCatalog` keeps the recent models, so every surface lists the
+/// models in the order it gives.
+#[test]
+fn only_the_catalog_keeps_the_recent_models() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut found: Vec<String> = production_sources(&roots)
+        .expect(SOURCE_SCAN_ERROR)
+        .into_iter()
+        .filter(|source| {
+            let path = source.path.to_string_lossy();
+            let path = path.trim_start_matches("./");
+            !RECENT_MODEL_OWNERS
+                .iter()
+                .any(|owner| path.starts_with(owner))
+        })
+        .filter(|source| {
+            (source.identifiers.iter())
+                .chain(&source.members)
+                .any(|name| RECENT_MODEL_ACCESS.contains(&name.as_str()))
+        })
+        .map(|source| source.path.display().to_string())
+        .collect();
+    found.sort_unstable();
+    assert!(
+        found.is_empty(),
+        "the recent models belong to `ModelCatalog`: {found:?}"
+    );
 }
 
 /// Every host a bundled provider module names, less the shared ones.

@@ -1,15 +1,13 @@
-//! What the worker remembers for its clients: input history, recent models
-//! and trusted folders. Requests are performed in the order
+//! What the worker remembers for its clients: input history and trusted
+//! folders. Requests are performed in the order
 //! they were sent, so a client reads what it wrote.
 
-use makima_domain::ModelId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateGetParams {
     InputHistory { limit: usize },
-    RecentModels,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +15,6 @@ pub enum StateGetParams {
 pub enum StateValue {
     /// Oldest first.
     InputHistory { entries: Vec<HistoryEntry> },
-    /// Newest first.
-    RecentModels { models: Vec<ModelId> },
 }
 
 /// A prompt that the user sent.
@@ -41,9 +37,6 @@ pub enum StateSetParams {
     },
     RemoveInputHistory {
         id: u64,
-    },
-    PushRecentModel {
-        model: ModelId,
     },
     /// The user trusts `folder` with the kinds of gated `files` it was asked
     /// about.

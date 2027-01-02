@@ -95,7 +95,6 @@ pub(super) fn start(
         .context("register standard commands")?;
     let timeouts = stack.timeouts();
     let config = stack.config;
-    let model_policy = config.provider.model_policy;
     let sessions = SessionHost::start(HostParams {
         events: stack.plugin_host.event_handle(),
         cwd: cwd.to_owned(),
@@ -114,7 +113,7 @@ pub(super) fn start(
         )),
         timeouts,
         commands,
-        model_policy: Arc::new(model_policy.clone()),
+        model_policy: Arc::new(config.provider.model_policy),
         providers: stack.providers,
         session_defaults: config.session_defaults,
         project_config: trust.project_config.clone(),
@@ -130,7 +129,6 @@ pub(super) fn start(
             ui_config: config.ui,
             input_history_size: config.storage.input_history_size,
             env: ClientEnv::of_process(),
-            model_policy,
             trust_question: trust.state.question().cloned(),
             needs_login: stack.needs_login,
             notice,

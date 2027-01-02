@@ -304,12 +304,16 @@ async fn select_model(
         })
         .await
         .map_err(producer_error)?;
+    let switched = selection.model_id().is_some();
     if let Some(choice) = choice {
         choice.save(
             &commit.config,
-            selection.model_id().is_some(),
+            switched,
             selection.settings.thinking.is_some(),
         );
+    }
+    if switched && defaults.is_some() {
+        services.catalog().record(&commit.config.model.id);
     }
     Ok(HostResponse::Completed)
 }

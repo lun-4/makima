@@ -3,8 +3,11 @@ use crate::components::{Action, TEST_MODEL_PROVIDER, key};
 use crate::model_id;
 use makima_providers::test_util::offline_registry;
 use makima_providers::{ModelInfo, PreparedProvider};
-use makima_storage::model::push_recent;
 use test_case::test_case;
+
+const LAST_RUN: &str = "gpt-5.4";
+const SWITCHED: &str = "gpt-5.5";
+const CLOSEST: &str = "gpt-5";
 
 #[test]
 fn login_refresh_reprepares_the_originating_session() {
@@ -244,11 +247,19 @@ fn popup_begins_with(event_loop: &EventLoop<'_>, model: &ModelId) -> bool {
         .is_some_and(|row| *row.insertion == *model.to_string())
 }
 
-/// Runs {test} with the `/model ` popup open. {test} gets the model an earlier
-/// run stored as recent, which is the first row, and one that was never used.
-fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
-    let models = ["last-run", "switched", "unused"].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
-    let [last_run, switched, _] = &models;
+/// The rows of the open popup.
+fn popup_rows(event_loop: &EventLoop<'_>) -> Vec<String> {
+    let palette = &event_loop.sessions[0].app.command_palette;
+    let rows = palette.argument_match_items();
+    rows.iter().map(|row| row.insertion.to_string()).collect()
+}
+
+/// Runs {test} with the `/model ` popup open. {test} gets the model used last,
+/// which is the first row, one to switch to, and one that a filter matches
+/// closer than both.
+fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId, &ModelId)) {
+    let models = [LAST_RUN, SWITCHED, CLOSEST].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
+    let [last_run, switched, closest] = &models;
     let infos = models
         .iter()
         .map(|model| ModelInfo::id_only(model.id.to_string()))
@@ -257,7 +268,7 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
-            push_recent(&harness.ctx().storage, last_run).unwrap();
+            harness.ctx().catalog.record(last_run);
             harness.runtime(harness.session())
         },
         |event_loop| {
@@ -267,31 +278,41 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
             pump_until(event_loop, |event_loop| {
                 popup_begins_with(event_loop, last_run)
             });
-            test(event_loop, last_run, switched);
+            test(event_loop, last_run, switched, closest);
         },
     );
 }
 
-/// The popup reads the recents the model picker does, so its order survives a
-/// restart and follows a switch that lands while it is open.
+/// After a switch, `/model` and `@model:` list the model first, also while the
+/// popup is open, and a closer match still comes first once a filter is typed.
 #[test]
-fn model_popup_begins_with_the_last_used_model() {
-    with_model_popup(|event_loop, _, switched| {
+fn a_switched_model_comes_first_until_a_closer_match_is_typed() {
+    with_model_popup(|event_loop, last_run, switched, closest| {
         event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
         pump_until(event_loop, |event_loop| {
             popup_begins_with(event_loop, switched)
         });
+        assert_eq!(
+            event_loop.sessions[0].app.models.ids().first(),
+            Some(switched)
+        );
+
+        for character in CLOSEST.chars() {
+            event_loop.handle_input(Event::Key(key(KeyCode::Char(character))));
+        }
+
+        let filtered = [closest, switched, last_run].map(ModelId::to_string);
+        pump_until(event_loop, |event_loop| popup_rows(event_loop) == filtered);
     });
 }
 
 #[test_case(|event_loop, _| event_loop.sessions[0].app.command_palette.refresh_model_arguments() ; "model_discovery")]
-#[test_case(|event_loop, model| event_loop.sessions[0].app.record_recent_model(model) ; "recent_models")]
+#[test_case(|event_loop, model| event_loop.ctx.catalog.record(model) ; "recent_models")]
 fn refresh_between_keys_keeps_the_chosen_model(refresh: fn(&mut EventLoop<'_>, &ModelId)) {
-    let unused = ModelId::new(TEST_MODEL_PROVIDER, "unused");
-    with_model_popup(|event_loop, _, switched| {
+    with_model_popup(|event_loop, _, switched, unused| {
         for code in [KeyCode::Down, KeyCode::Enter] {
             event_loop.handle_input(Event::Key(key(code)));
-            refresh(event_loop, &unused);
+            refresh(event_loop, unused);
             pump_until(event_loop, |event_loop| {
                 let palette = &event_loop.sessions[0].app.command_palette;
                 !palette.is_active() || palette.has_argument_selectable()

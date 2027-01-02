@@ -595,16 +595,11 @@ impl Commands {
             BuiltinOperation::SetModel { model } => model.into(),
             _ => return Box::pin(async { Err(CommandError::StaleTarget) }),
         };
-        let model = selection.model_id().filter(|_| on_root);
         let change = ConfigureChange::Model {
             selection,
             save: SaveDefaults::Named,
         };
-        self.configure(pinned, change, move |commands, _| {
-            if let Some(model) = model {
-                commands.tell(seat, CommandNews::ModelSelected { model });
-            }
-        })
+        self.configure(pinned, change, |_, _| {})
     }
 
     fn context(

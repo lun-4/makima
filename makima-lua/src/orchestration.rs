@@ -641,17 +641,23 @@ impl FrontendServices for HeadlessServices<'_> {
                 .await
                 .map_err(|error| error.to_string())?;
             let coordinator = session.coordinator.clone();
+            let catalog = self.catalog.clone();
             let orchestration = if session.is_persistent() {
                 Arc::new_cyclic(|services| {
                     let (config, completion) = child_persistence(self.label, services.clone());
-                    frontend_root(root.clone(), config, coordinator).with_completion(completion)
+                    frontend_root(root.clone(), config, coordinator)
+                        .with_completion(completion)
+                        .with_catalog(catalog)
                 })
             } else {
-                Arc::new(frontend_root(
-                    root.clone(),
-                    Arc::new(|_, publication| Ok(nonpersistent_config_mutation(publication))),
-                    coordinator,
-                ))
+                Arc::new(
+                    frontend_root(
+                        root.clone(),
+                        Arc::new(|_, publication| Ok(nonpersistent_config_mutation(publication))),
+                        coordinator,
+                    )
+                    .with_catalog(catalog),
+                )
             };
             self.catalog.attach(&orchestration);
             let observer = HeadlessObserver::new(self.events.clone(), session.session_id.id());
