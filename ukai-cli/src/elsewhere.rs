@@ -12,8 +12,8 @@ use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_lua::{Passage, SessionElsewhere, SessionsElsewhere, Taken, TakesSessions};
 use makima_storage::StateDir;
-use makima_storage::halt::halt_at;
 use makima_storage::session_lock;
+use ukai_client::halt::halt_at;
 use ukai_client::{Client, ClientError, NoDaemon};
 use ukai_protocol::{FirstRun, GivenThread};
 

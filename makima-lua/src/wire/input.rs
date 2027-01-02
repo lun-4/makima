@@ -34,23 +34,23 @@ use makima_protocol::command::{
 use makima_protocol::config::{ConfigState, ConfigureParams};
 use makima_protocol::input::{
     self, AdmissionOutcome, Admitted, AgentLifecycle, BackgroundParams, BackgroundResult,
-    CancelOutcome, Cancelled, CompactParams, DraftParams, Incarnation, InputState, ShellCancel,
-    ShellNews, ShellNewsParams, ShellParams, TitleParams, TurnStatus, WakeParams,
+    CancelOutcome, Cancelled, DraftParams, Incarnation, InputState, ShellCancel, ShellNews,
+    ShellNewsParams, ShellParams, TitleParams, TurnStatus, WakeParams,
 };
 use makima_protocol::login::{LoginAnswer, LoginNews, LoginNewsParams, LoginParams};
 use makima_protocol::method::{
     COMMANDS_COMPLETE, COMMANDS_COMPLETE_EVENT, COMMANDS_COMPLETE_UPDATE, COMMANDS_NEWS,
     COMMANDS_RUN, LOGIN, LOGIN_ANSWER, LOGIN_CANCEL, LOGIN_NEWS, MODELS_ASSIGN,
-    MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_LIST,
-    QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod, SESSION_ADMITTED,
-    SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG, SESSION_CONFIGURE,
-    SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED, SESSION_PLAN,
-    SESSION_SAVE, SESSION_STATE, SESSION_STOP, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
-    SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
+    MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL, PLAN_READ, QUEUE_REMOVE,
+    REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod, SESSION_ADMITTED, SESSION_BACKGROUND,
+    SESSION_CANCELLED, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_DRAFT, SESSION_FLUSH,
+    SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED, SESSION_PLAN, SESSION_SAVE, SESSION_STATE,
+    SESSION_STOP, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, TOOL_HEADERS,
+    notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
-use makima_protocol::queue::{QueueEntryId, QueueList, QueueListParams, QueueRemoveParams};
+use makima_protocol::queue::{QueueEntryId, QueueRemoveParams};
 use makima_protocol::rewind::{
     RewindCancel, RewindCommit, RewindOffer, RewindParams, RewindResult, RewindTarget,
 };
@@ -740,10 +740,6 @@ impl SessionInput {
         } = request;
         match method.as_str() {
             SESSION_PROMPT => self.prompt(id, read::<SESSION_PROMPT>(params)?, ready),
-            SESSION_COMPACT => {
-                let compacted = self.compact(read::<SESSION_COMPACT>(params)?);
-                self.answer::<SESSION_COMPACT>(id, compacted, ready)
-            }
             SESSION_BACKGROUND => {
                 let BackgroundParams {
                     session_id: _,
@@ -770,15 +766,6 @@ impl SessionInput {
                     )
                 });
                 Ok(())
-            }
-            QUEUE_LIST => {
-                let QueueListParams {
-                    session_id: _,
-                    agent,
-                } = read::<QUEUE_LIST>(params)?;
-                let state = self.root.manager().input_state(agent);
-                let entries = wire_input(&self.session_id, agent, state).queue;
-                self.answer::<QUEUE_LIST>(id, Ok(QueueList { entries }), ready)
             }
             QUEUE_REMOVE => {
                 let QueueRemoveParams {
@@ -1139,24 +1126,6 @@ impl SessionInput {
         }
         .map_err(|error| error.to_string())?;
         Ok(target)
-    }
-
-    fn compact(&self, params: CompactParams) -> Result<(), String> {
-        let CompactParams {
-            session_id: _,
-            agent,
-            incarnation,
-            instructions,
-        } = params;
-        let actor = self
-            .target(agent, incarnation)?
-            .actor()
-            .map_err(|error| error.to_string())?;
-        let run_id = actor.reserve_presentation(actor.presentation_id());
-        actor
-            .push_compact(run_id, instructions)
-            .map(drop)
-            .map_err(|error| error.to_string())
     }
 
     /// `None` when the entry already ran.

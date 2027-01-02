@@ -1,4 +1,4 @@
-//! Commands, their arguments and models over the loopback and the direct link.
+//! Commands, their arguments and models over the loopback.
 
 use std::fs;
 use std::path::Path;
@@ -102,7 +102,7 @@ struct Fixture {
     pick: Producer,
     _standard: StandardCommands,
     _stream: flume::Sender<Envelope>,
-    _loopback: Option<(Loopback, flume::Sender<UiAction>)>,
+    _loopback: (Loopback, flume::Sender<UiAction>),
 }
 
 fn root_in(cwd: &Path) -> AgentRef {
@@ -126,17 +126,13 @@ fn root_in(cwd: &Path) -> AgentRef {
 }
 
 impl Fixture {
-    fn new(wire: bool) -> Self {
+    fn new() -> Self {
         let (tx, _) = flume::unbounded();
         let events = hostless_handle(tx.clone(), tx);
-        let (port, loopback) = if wire {
-            let (host, actions) = flume::unbounded();
-            let end = HostEnd::new(actions, &Surfaces::empty(), events);
-            let loopback = Loopback::spawn(end).unwrap();
-            (loopback.port(), Some((loopback, host)))
-        } else {
-            (LuaPort::direct(events), None)
-        };
+        let (host, actions) = flume::unbounded();
+        let end = HostEnd::new(actions, &Surfaces::empty(), events);
+        let loopback = Loopback::spawn(end).unwrap();
+        let port = loopback.port();
         let registry = CommandRegistry::new();
         let standard = StandardCommands::register(&registry, &[]).unwrap();
         let (asked_tx, asked) = flume::unbounded();
@@ -209,7 +205,7 @@ impl Fixture {
             pick,
             _standard: standard,
             _stream: stream,
-            _loopback: loopback,
+            _loopback: (loopback, host),
         }
     }
 
@@ -273,10 +269,9 @@ impl Fixture {
     }
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_path_completes_where_its_agent_works(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_path_completes_where_its_agent_works() {
+    let fixture = Fixture::new();
     fs::create_dir(fixture.cwd.path().join(FIRST)).unwrap();
     fs::write(fixture.cwd.path().join(SECOND), "").unwrap();
     fixture.ask("/cd", 1, "");
@@ -291,10 +286,9 @@ fn a_path_completes_where_its_agent_works(wire: bool) {
     assert_eq!(items, [expected]);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_question_is_answered_although_another_one_came_before(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_question_is_answered_although_another_one_came_before() {
+    let fixture = Fixture::new();
     fixture.ask(PICK, 1, "f");
     assert_eq!(fixture.asked.recv_timeout(HANG_GUARD).unwrap(), "f");
     fixture.ask(PICK, 2, "fi");
@@ -305,10 +299,9 @@ fn a_question_is_answered_although_another_one_came_before(wire: bool) {
     assert_eq!(fixture.answer(2).len(), 2);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_command_hears_what_its_client_does_with_a_candidate(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_command_hears_what_its_client_does_with_a_candidate() {
+    let fixture = Fixture::new();
     fixture.ask(PICK, 1, "");
     fixture.release.send(()).unwrap();
     let [first, second] = fixture.answer(1).try_into().unwrap();
@@ -333,10 +326,9 @@ fn a_command_hears_what_its_client_does_with_a_candidate(wire: bool) {
     assert_eq!(fixture.heard(), CompletionLifecycleEvent::Cancel);
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_completion_ends_with_its_client_and_with_its_command(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_completion_ends_with_its_client_and_with_its_command() {
+    let fixture = Fixture::new();
     fixture.ask(PICK, 1, "");
     fixture.asked.recv_timeout(HANG_GUARD).unwrap();
     fixture.pick.replace(Vec::new()).unwrap();
@@ -344,7 +336,7 @@ fn a_completion_ends_with_its_client_and_with_its_command(wire: bool) {
     fixture.release.send(()).unwrap();
     assert_eq!(fixture.answer(1), Vec::new());
 
-    let fixture = Fixture::new(wire);
+    let fixture = Fixture::new();
     fixture.ask(PICK, 1, "");
     fixture.asked.recv_timeout(HANG_GUARD).unwrap();
     let heard = fixture.heard.clone();
@@ -359,7 +351,7 @@ fn a_completion_ends_with_its_client_and_with_its_command(wire: bool) {
 #[test_case(PICK, 1..2; "inside_a_character")]
 #[test_case(PICK, 0..9; "past_the_end")]
 fn what_cannot_be_completed_has_no_candidates(name: &str, range: std::ops::Range<usize>) {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     fixture.complete(CompleteParams {
         session_id: String::new(),
         completion: COMPLETION,
@@ -375,10 +367,9 @@ fn what_cannot_be_completed_has_no_candidates(name: &str, range: std::ops::Range
     assert_eq!(fixture.answer(1), Vec::new());
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn the_model_list_follows_the_catalog_and_the_tiers() {
+    let fixture = Fixture::new();
     fixture.listing(|listing| listing.models.is_empty());
     fixture.log_in();
     let listing = fixture.listing(|listing| !listing.models.is_empty());
@@ -406,10 +397,9 @@ fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
     fixture.listing(|listing| listing.assigned.is_empty());
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn an_agent_that_may_not_use_every_model_is_told_apart() {
+    let fixture = Fixture::new();
     let [first, second] = [FIRST, SECOND].map(|name| ModelId::new(PROVIDER, name));
     fixture.log_in();
     let listing = fixture.listing(|listing| listing.models.len() == 2);
@@ -433,10 +423,9 @@ fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
 }
 
 /// The client forgets its answers with every list.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_login_brings_a_new_list(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_login_brings_a_new_list() {
+    let fixture = Fixture::new();
     let before = fixture.listing(|_| true);
     let calls = fixture.client.calls();
     let asked = calls.capabilities(ModelId::new("unknown", FIRST));

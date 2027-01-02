@@ -565,26 +565,18 @@ mod tests {
         assert_eq!(paths, ["/", "dangling", "link/", "real/"]);
     }
 
-    /// Runs {test} with a client's port, over the wire or not.
-    fn with_port(wire: bool, test: impl FnOnce(&LuaPort)) {
+    /// Runs {test} with a client's port.
+    fn with_port(test: impl FnOnce(&LuaPort)) {
         let worker = Fixture::new();
-        if wire {
-            let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
-            let loopback = Loopback::spawn(end).unwrap();
-            test(&loopback.port());
-        } else {
-            test(&LuaPort::direct_on(
-                worker.plugins.event_handle(),
-                worker.host.clone(),
-            ));
-        }
+        let end = HostEnd::from(&worker.plugins).with_sessions(worker.host.clone());
+        let loopback = Loopback::spawn(end).unwrap();
+        test(&loopback.port());
     }
 
-    #[test_case(false; "direct")]
-    #[test_case(true; "wire")]
-    fn client_is_fed_every_path(wire: bool) {
+    #[test]
+    fn client_is_fed_every_path() {
         let project = project();
-        with_port(wire, |port| {
+        with_port(|port| {
             let fed = Arc::new(Mutex::new(Vec::new()));
             let taken = Arc::clone(&fed);
             let dir = project.path().to_str().unwrap().to_owned();
@@ -601,12 +593,11 @@ mod tests {
         });
     }
 
-    #[test_case(false; "direct")]
-    #[test_case(true; "wire")]
-    fn explicit_path_is_completed_on_the_worker(wire: bool) {
+    #[test]
+    fn explicit_path_is_completed_on_the_worker() {
         let project = project();
         let dir = project.path().to_str().unwrap();
-        with_port(wire, |port| {
+        with_port(|port| {
             assert_eq!(
                 port.complete_path(dir, "./src/ma"),
                 Ok(vec![PathCandidate {
@@ -625,9 +616,8 @@ mod tests {
         });
     }
 
-    #[test_case(false; "direct")]
-    #[test_case(true; "wire")]
-    fn references_are_looked_up_on_the_worker(wire: bool) {
+    #[test]
+    fn references_are_looked_up_on_the_worker() {
         let project = project();
         let dir = project.path().to_str().unwrap();
         let absolute = project.path().join(FILES[1]);
@@ -639,7 +629,7 @@ mod tests {
             ("~/.", true),
             ("~/no-such-dir-xyz", false),
         ];
-        with_port(wire, |port| {
+        with_port(|port| {
             let paths = known.iter().map(|(path, _)| (*path).to_owned()).collect();
             let expected: Vec<bool> = known.iter().map(|(_, exists)| *exists).collect();
             assert_eq!(port.files_exist(dir, paths), Ok(expected));

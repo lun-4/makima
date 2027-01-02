@@ -63,8 +63,6 @@ pub(super) enum SessionNews {
     Agent(Box<Envelope>),
     Ask(AskNews),
     Command(CommandEvent),
-    /// What the root agent did besides.
-    Root,
     /// The connection was lost and is back, and events in between were missed.
     Resumed(Box<RunningCalls>),
 }
@@ -152,7 +150,6 @@ impl Typed {
                     client.tell(resync);
                 }
             }
-            Passed::Root => self.news.push_back(SessionNews::Root),
             Passed::Command(event) => self.news.push_back(SessionNews::Command(*event)),
             Passed::Journal(message) => {
                 self.has_changed |= matches!(&*message, JournalMessage::Live(record) if record["t"] != DRAFT_RECORD);
@@ -395,6 +392,16 @@ impl TypedClient {
         }
     }
 
+    /// The request that asked {ask}, while this client has not answered it.
+    pub(super) fn request_of(&self, ask: AnswerKey) -> Option<RequestId> {
+        self.typed().asks.get(&ask).cloned()
+    }
+
+    /// Answers {request} whether or not the ask is over.
+    pub(super) fn answer_request(&self, request: RequestId, answer: AskAnswer) {
+        self.client.respond(encode_answer(request, answer));
+    }
+
     pub(super) fn ask<T: 'static>(&self, asking: Asking<T>) -> Result<T, String> {
         smol::block_on(self.carry(asking))
     }
@@ -431,7 +438,6 @@ impl TypedClient {
             displayed,
             reply,
         ));
-        self.settle(&answer);
         // A notification has no response that could fail, so wait for one
         // that comes after the outcome.
         let fence = move || {
@@ -496,13 +502,7 @@ impl TypedClient {
     ) -> Result<T, Unanswered<T>> {
         let (reply, answer) = flume::bounded(1);
         self.call(call(reply));
-        self.settle(&answer);
         let gone = || Err(WORKER_GONE.into());
         wait(answer, PATIENCE, move |answer| read(answer?), gone)
-    }
-
-    fn settle<T>(&self, answer: &flume::Receiver<T>) {
-        let is_settled = || !answer.is_empty() || answer.is_disconnected();
-        self.settle_link(&is_settled);
     }
 }

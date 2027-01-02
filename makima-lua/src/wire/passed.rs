@@ -55,9 +55,6 @@ pub enum Passed {
     /// What a running call draws now. The same reader takes it.
     Buffer(Box<ToolBufUpdate>),
     Command(Box<CommandEvent>),
-    /// What the root agent did besides. Nobody follows that but tests of the worker.
-    #[cfg(test)]
-    Root,
     /// What the next line says of the journal, or the answer to who asked for it. Nobody reads it typed but
     /// tests of the worker.
     #[cfg(test)]

@@ -3,6 +3,7 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,12 +38,13 @@ use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanS
 use makima_storage::session_lock;
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
 use makima_storage::sessions::StoredMode;
+use smol::future::poll_once;
 use test_case::test_case;
 
 use super::super::EventLoop;
 use super::super::lock::LOCK_LOST_MSG;
 use super::super::tests::{
-    connect, open_client, preparer, pump_until, set_preparer, show_client, shutdown_manager,
+    catch_up, connect, preparer, pump_until, set_preparer, show_client, shutdown_manager,
     sync_preparer, with_event_loop,
 };
 use crate::AppSession;
@@ -783,6 +785,7 @@ fn managed_child_approval(
                 mode_def: Some(host.event_handle().mode_registry().current(&mode)),
             }))
             .unwrap();
+            event_loop.settle_calls();
             event_loop.sessions[index].follow_config();
             event_loop.sync_orchestration();
             stage_with_picker(event_loop, index);
@@ -1010,6 +1013,7 @@ fn managed_child_approval(
                 lose_lease(event_loop, index);
             } else if escape {
                 event_loop.sessions[index].end_plan_approval();
+                event_loop.settle_calls();
             } else {
                 expire.send(()).unwrap();
             }
@@ -1253,6 +1257,7 @@ fn press(event_loop: &mut EventLoop<'_>, key_event: KeyEvent) {
 
 /// Reopening the form resets its selection to the first row.
 fn choose_form_row(event_loop: &mut EventLoop<'_>, index: usize, row: usize, parallel: bool) {
+    event_loop.settle_calls();
     event_loop.set_focused(index);
     event_loop.sync_orchestration();
     if event_loop.sessions[index].app.plan_form.is_visible() {
@@ -1594,8 +1599,10 @@ fn disable_fast() -> ConfigPatch {
 fn checkpoint(event_loop: &mut EventLoop<'_>, index: usize) {
     let runtime = &mut event_loop.sessions[index];
     runtime.app.persist_input();
+    catch_up(runtime);
     let journal = runtime.handles.manager_and_root().0.journal();
     smol::block_on(journal.flush()).unwrap();
+    catch_up(runtime);
     runtime.app.hear_saved();
 }
 
@@ -2185,6 +2192,7 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         let relative = PathBuf::from(RELATIVE_PLAN_FILE);
         let absolute = cwd.join(&relative);
         fs::rename(original_path, &absolute).unwrap();
+        catch_up(&event_loop.sessions[index]);
         let app = &mut event_loop.sessions[index].app;
         app.hear_saved();
         assert_eq!(app.saved().cwd(), cwd.to_string_lossy());
@@ -2461,6 +2469,7 @@ fn cancel_before_ready_preserves_plan(fresh: bool) {
         preparation.entered();
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         event_loop.dispatch(index, vec![Action::CancelPlanApproval]);
+        event_loop.settle_calls();
         preparation.release();
         settle(event_loop, index);
         let _ = event_loop.tick();
@@ -2671,13 +2680,19 @@ fn an_implementation_starts_without_the_client_that_approved_it() {
     with_event_loop(|event_loop| {
         let (index, _, requests, _host) = setup(event_loop);
         let port = event_loop.ctx.lua_event_handle.clone();
-        let other = open_client(event_loop, index, &port, |_| {});
         let (checkpoint, gate) = Held::new();
         hook_root_checkpoint(event_loop, index, RootCheckpoint::HoldSaved(gate));
         approve(event_loop, index, false);
         checkpoint.entered();
-        show_client(&mut event_loop.sessions[index], other);
+        // A port follows a session once, so the worker lets go of the client that approved as soon as
+        // it hears of this one. The new one has the journal only once the save is through.
+        let session_id = event_loop.sessions[index].id().to_string();
+        let mut subscribing = pin!(port.subscribe(session_id));
+        assert!(smol::block_on(poll_once(&mut subscribing)).is_none());
+        port.sync().unwrap().recv_timeout(WAIT).unwrap();
         checkpoint.release();
+        let other = smol::block_on(subscribing).unwrap();
+        show_client(&mut event_loop.sessions[index], other);
         let (model, _, _, _) = requests.recv_timeout(WAIT).unwrap();
         assert_eq!(model, model_id(TARGET_MODEL));
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();

@@ -95,8 +95,8 @@ impl Branches {
         }
     }
 
-    /// Waits for every read that runs, for a port without a loop.
-    #[cfg(debug_assertions)]
+    /// Waits for every read that runs.
+    #[cfg(test)]
     pub(super) async fn settle(&mut self) {
         while self.0.values().any(|followed| followed.reading.is_some()) {
             self.next().await;

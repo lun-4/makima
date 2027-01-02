@@ -111,8 +111,6 @@ pub use splash::{
     VersionInfo,
 };
 pub use tool_calls::{SessionEnding, SessionServices, SessionSource, ToolBodyRequest};
-#[cfg(debug_assertions)]
-pub use wire::Loopback;
 pub use wire::as_json;
 pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
@@ -123,6 +121,8 @@ pub use wire::{
     Unanswered, WORKER_GONE, WorkerAddress, activation, asked, read_config, read_models,
     remove_unchanged_copies, unsaved_edits,
 };
+#[cfg(debug_assertions)]
+pub use wire::{Dial, Loopback};
 
 pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,

@@ -71,6 +71,7 @@ fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.hear_until_now();
     app.submit_prompt(queued_msg(QUEUED_PROMPT));
     let compact = |event| {
         Msg::Agent(Box::new(Envelope {
@@ -384,7 +385,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     let actor = selected_agent(&app).actor().unwrap();
     actor.push_compact(app.run_id, Some(FIRST.into())).unwrap();
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
-    app.take_turn();
+    app.hear_until_now();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
     app.remove_focused_queued(Removal::Delete);
@@ -406,7 +407,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .push_compact(1, Some(COMPACT_GUIDANCE.into()))
         .unwrap();
     type_and_submit(&mut app, "after compact");
-    app.take_turn();
+    app.hear_until_now();
     app.sync_focused_queue();
     assert_eq!(app.queue.len(), 3);
     assert_eq!(app.queue.panel_entries()[1].text, COMPACT_WITH_GUIDANCE);
@@ -417,7 +418,7 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .find(|entry| entry.text == "first queued")
         .unwrap();
     actor.remove_submission(first.id).unwrap();
-    app.take_turn();
+    app.hear_until_now();
     assert_eq!(app.queue.focus(), None);
     app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 2);
@@ -455,6 +456,7 @@ fn queue_says_so_when_the_focused_message_went_in(code: KeyCode) {
     let actor = selected_agent(&app).actor().unwrap();
     let entry = actor.pending_submissions().remove(0);
     actor.remove_submission(entry.id).unwrap();
+    app.hear_until_now();
     app.input_box.set_input("a draft".into());
     app.update(Msg::Key(key(code)));
     assert_eq!(app.last_notice().unwrap(), RAN_ALREADY);
@@ -549,6 +551,7 @@ fn a_queued_message_with_its_own_turn_is_deleted(compacting: bool, focused: bool
         RUNNING_PROMPT
     };
     assert_eq!(wait_for_receiver(&entered, "the first work"), running);
+    app.hear_until_now();
     if !compacting {
         set_root_mode(&mut app, Mode::Plan);
     }
@@ -603,7 +606,7 @@ fn a_refused_compact_deletion_is_reported(focused: bool) {
     wait_for_receiver(&entered, "the first turn");
     let actor = root_actor(&app);
     actor.push_compact(app.run_id, None).unwrap();
-    app.take_turn();
+    app.hear_until_now();
     let journal = selected_agent(&app).manager().journal();
     let reservation = journal.incarnation(actor.agent_id()).reservation;
     journal.set_incarnation(actor.agent_id(), reservation.wrapping_add(1));

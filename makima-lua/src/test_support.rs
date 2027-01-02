@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use flume::RecvTimeoutError;
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
@@ -43,10 +44,11 @@ use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
     CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request, RequestLanes,
 };
+use crate::session_host::SessionHost;
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    Bundle, CommandArgumentItem, EventHandle, KeymapReader, LuaPort, NoticeLevel, PickerEvent,
-    PluginError, PluginHost, SplashFrame,
+    Bundle, CommandArgumentItem, EventHandle, HostEnd, KeymapReader, Loopback, LuaPort,
+    NoticeLevel, PickerEvent, PluginError, PluginHost, SplashFrame, UiAction,
 };
 
 pub use crate::api::fs::{
@@ -329,15 +331,31 @@ pub fn bar_writer_pair() -> (BarWriterHandle, BarReader) {
 
 /// Observes which requests an [`EventHandle`] sends, without a
 /// running plugin host.
-pub struct RequestProbe(flume::Receiver<Request>);
+pub struct RequestProbe {
+    requests: flume::Receiver<Request>,
+    /// Behind which the handle is. What was called on it so far reaches the handle before anything
+    /// is looked at.
+    port: Option<LuaPort>,
+}
 
 impl RequestProbe {
+    fn requests(&self) -> &flume::Receiver<Request> {
+        if let Some(synced) = self.port.as_ref().and_then(LuaPort::sync) {
+            let answer = synced.recv_timeout(HANG_GUARD);
+            assert!(
+                answer != Err(RecvTimeoutError::Timeout),
+                "the worker never took the calls"
+            );
+        }
+        &self.requests
+    }
+
     /// Next request as `(kind, clicks)`: `"click"` carries no clicks,
     /// `"click_fallback"` and `"restore"` carry their restore item's. Skips
     /// the news of a session that a fixture opened.
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
         let request = self
-            .0
+            .requests()
             .try_iter()
             .find(|request| !matches!(request, Request::ObserveAgents { .. }))?;
         Some(match request {
@@ -356,10 +374,12 @@ impl RequestProbe {
     /// The handle and span of the next bar item click already sent, skipping
     /// other requests.
     pub fn try_recv_bar_click(&self) -> Option<(u32, Option<String>)> {
-        self.0.try_iter().find_map(|request| match request {
-            Request::ClickRegion { id, span, .. } => Some((id, span)),
-            _ => None,
-        })
+        self.requests()
+            .try_iter()
+            .find_map(|request| match request {
+                Request::ClickRegion { id, span, .. } => Some((id, span)),
+                _ => None,
+            })
     }
 
     /// Next Lua command the registry executed, as `(command, args, depth)`,
@@ -375,7 +395,7 @@ impl RequestProbe {
                 invocation,
                 completion,
                 ..
-            } = self.0.recv_timeout(remaining).ok()?
+            } = self.requests().recv_timeout(remaining).ok()?
             {
                 let _ = completion.send(Ok(None));
                 return Some((
@@ -389,7 +409,7 @@ impl RequestProbe {
 
     /// Next fired autocmd as `(event, data)`, skipping other requests.
     pub fn try_recv_autocmd(&self) -> Option<(String, serde_json::Value)> {
-        while let Ok(req) = self.0.try_recv() {
+        while let Ok(req) = self.requests().try_recv() {
             if let Request::FireAutocmd { event, data, .. } = req {
                 return Some((event, data));
             }
@@ -400,23 +420,27 @@ impl RequestProbe {
     /// The session and the agents of the next closed-session report,
     /// skipping other requests.
     pub fn try_recv_session_closed(&self) -> Option<(String, Vec<AgentId>)> {
-        self.0.try_iter().find_map(|request| match request {
-            Request::SessionClosed { session_id, agents } => Some((session_id, agents)),
-            _ => None,
-        })
+        self.requests()
+            .try_iter()
+            .find_map(|request| match request {
+                Request::SessionClosed { session_id, agents } => Some((session_id, agents)),
+                _ => None,
+            })
     }
 
     /// The agent of the next closed-chat report, skipping other requests.
     pub fn try_recv_chat_closed(&self) -> Option<AgentId> {
-        self.0.try_iter().find_map(|request| match request {
-            Request::ChatClosed { agent } => Some(agent),
-            _ => None,
-        })
+        self.requests()
+            .try_iter()
+            .find_map(|request| match request {
+                Request::ChatClosed { agent } => Some(agent),
+                _ => None,
+            })
     }
 
     /// Next toast event as `(id, event)`, skipping other requests.
     pub fn try_recv_toast_event(&self) -> Option<(u32, ToastEvent)> {
-        while let Ok(req) = self.0.try_recv() {
+        while let Ok(req) = self.requests().try_recv() {
             if let Request::ToastEvent { id, event } = req {
                 return Some((id, event));
             }
@@ -426,7 +450,7 @@ impl RequestProbe {
 
     /// Next picker dialog event as `(id, event)`, skipping other requests.
     pub fn try_recv_picker_event(&self) -> Option<(u64, PickerEvent)> {
-        while let Ok(req) = self.0.try_recv() {
+        while let Ok(req) = self.requests().try_recv() {
             if let Request::PickerEvent { id, ev } = req {
                 return Some((id, ev));
             }
@@ -438,7 +462,7 @@ impl RequestProbe {
         &self,
         items: Vec<CommandArgumentItem>,
     ) -> Option<(u64, u64)> {
-        while let Ok(req) = self.0.try_recv() {
+        while let Ok(req) = self.requests().try_recv() {
             if let Request::CollectCommandArgumentItems(work) = req {
                 let stamp = (
                     work.value().context.session,
@@ -460,7 +484,7 @@ impl RequestProbe {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.checked_duration_since(Instant::now())?;
-            let req = self.0.recv_timeout(remaining).ok()?;
+            let req = self.requests().recv_timeout(remaining).ok()?;
             if let Request::CommandArgumentLifecycle(work) = req {
                 let latest = !work.is_superseded();
                 let event = match work.value().event {
@@ -480,7 +504,7 @@ impl RequestProbe {
     }
 
     pub fn try_finish_splash_frame(&self, frame: Option<SplashFrame>) -> Option<(u16, u16)> {
-        while let Ok(req) = self.0.try_recv() {
+        while let Ok(req) = self.requests().try_recv() {
             if let Request::SplashFrame(work) = req {
                 let size = (work.value().width, work.value().height);
                 work.finish(|request| {
@@ -495,22 +519,56 @@ impl RequestProbe {
 
 pub fn probed_event_handle() -> (EventHandle, RequestProbe) {
     let (tx, rx) = flume::unbounded();
-    (hostless_handle(tx.clone(), tx), RequestProbe(rx))
+    let probe = RequestProbe {
+        requests: rx,
+        port: None,
+    };
+    (hostless_handle(tx.clone(), tx), probe)
 }
 
-/// Performs every call on the calling thread, so a test can look at the host
-/// right after the frontend acted. The TUI's own port crosses to the host on
-/// the loopback's thread.
+/// A port that reaches {host} as the TUI does, with the sessions of {sessions}. It keeps the worker
+/// for as long as a clone of it lives.
+pub fn port_on(host: EventHandle, sessions: SessionHost) -> LuaPort {
+    worker_on(host, sessions).0
+}
+
+/// [`port_on`], with what its worker tells the frontend: notices of the sessions, how the store is.
+pub fn worker_on(host: EventHandle, sessions: SessionHost) -> (LuaPort, flume::Receiver<UiAction>) {
+    let (actions, taken) = flume::unbounded();
+    let end = HostEnd::of_plugins(taken, host);
+    let loopback = Loopback::spawn(end.with_sessions(sessions)).expect("a loopback starts");
+    let told = loopback.actions();
+    (loopback.port().keeping((loopback, actions)), told)
+}
+
+/// A port whose plugin host has stopped. Its worker leaves, and the port finds out soon after.
+pub fn port_of_a_stopped_host() -> LuaPort {
+    let (_, taken) = flume::unbounded();
+    let end = HostEnd::of_plugins(taken, EventHandle::disconnected_for_test());
+    let loopback = Loopback::spawn(end).expect("a loopback starts");
+    loopback.port().keeping(loopback)
+}
+
 impl From<EventHandle> for LuaPort {
     fn from(host: EventHandle) -> Self {
-        Self::direct(host)
+        port_on(host, SessionHost::default())
     }
 }
 
 /// [`probed_event_handle`] behind a frontend's port.
 pub fn probed_port() -> (LuaPort, RequestProbe) {
+    probed_port_on(SessionHost::default())
+}
+
+/// [`probed_port`] with the sessions of {sessions}.
+pub fn probed_port_on(sessions: SessionHost) -> (LuaPort, RequestProbe) {
     let (handle, probe) = probed_event_handle();
-    (handle.into(), probe)
+    let port = port_on(handle, sessions);
+    let probe = RequestProbe {
+        port: Some(port.clone()),
+        ..probe
+    };
+    (port, probe)
 }
 
 /// [`event_handle_with_completion`] behind a frontend's port.

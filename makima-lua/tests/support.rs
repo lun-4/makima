@@ -317,8 +317,9 @@ pub fn idle_root() -> MockBackend {
         .with_turn(|_, _, _, _| Box::pin(std::future::pending()))
 }
 
-/// Runs one root turn on the root's history, which ends with its input.
-pub type RootTurn = Arc<dyn Fn(Vec<Message>) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Runs one root turn on the root's history, which ends with its input, and gives what the root
+/// answers, if it does.
+pub type RootTurn = Arc<dyn Fn(Vec<Message>) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
 /// A root that takes each turn's input into its history, as the agent does
 /// before it asks the provider, then runs `turn` until it ends or the turn
@@ -341,13 +342,23 @@ fn scripted_root(turn: RootTurn) -> MockBackend {
                     .race(turn(history.snapshot().messages.to_vec()))
                     .await
                 {
-                    Ok(()) => TurnOutcome::completed(
-                        agent,
-                        turn_id,
-                        TokenUsage::default(),
-                        0,
-                        DoneReason::EndTurn,
-                    ),
+                    Ok(answer) => {
+                        if let Some(text) = answer {
+                            let answer = Message {
+                                role: Role::Assistant,
+                                content: vec![ContentBlock::Text { text }],
+                                ..Default::default()
+                            };
+                            history.push(answer).await.unwrap();
+                        }
+                        TurnOutcome::completed(
+                            agent,
+                            turn_id,
+                            TokenUsage::default(),
+                            0,
+                            DoneReason::EndTurn,
+                        )
+                    }
                     Err(_) => TurnOutcome::cancelled(
                         agent,
                         turn_id,

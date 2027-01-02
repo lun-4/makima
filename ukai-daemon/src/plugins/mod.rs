@@ -21,7 +21,7 @@ use serde_json::Value as Json;
 use smol::Timer;
 use ukai_plugins::contracts::{
     self, Decision, Defaults, Happening, Hook, Policy, Question, Receiving, Request, Sending,
-    Thread, Where,
+    Thread, Where, json, parsed,
 };
 use ukai_protocol::{CommandInfo, PluginsInfo};
 
@@ -375,12 +375,4 @@ impl Plugins {
         let (reply, _) = flume::bounded(1);
         let _ = self.commands.send(Command::Stop(reply));
     }
-}
-
-fn json(value: &impl Serialize) -> Result<Json, String> {
-    serde_json::to_value(value).map_err(|error| error.to_string())
-}
-
-fn parsed<T: DeserializeOwned>(value: Json, what: &str) -> Result<T, String> {
-    serde_json::from_value(value).map_err(|error| format!("{what} is not as declared: {error}"))
 }
