@@ -312,7 +312,7 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
             std::fs::remove_dir(&plans).unwrap();
             std::fs::write(&plans, RESET_STATE_VALUE).unwrap();
         }
-        let (user_tx, dispatcher) = session.spawn_dispatcher();
+        let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
         let send = |prompt: &str| {
             let message = serde_json::json!({ "type": "user", "message": { "content": prompt } });
             assert!(
@@ -1747,12 +1747,27 @@ fn a_stop_request_cancels_the_turn_in_flight_and_reports_it() {
     smol::block_on(session.coordinator.close()).unwrap();
 }
 
-#[test]
-fn a_stop_request_ends_the_wait_for_a_line() {
-    let (_input, lines) = flume::bounded(STDIN_READ_AHEAD);
+#[test_case(false ; "waiting_for_a_line")]
+#[test_case(true ; "with_a_line_waiting")]
+fn a_stop_request_ends_the_input(line_waits: bool) {
+    let (input, lines) = flume::unbounded();
+    if line_waits {
+        input.send(Ok(SDK_ROOT_PROMPT.to_owned())).unwrap();
+    }
     let stop = StopRequest::default();
     stop.request_for_test();
     assert!(next_line(&lines, &stop).is_none());
+}
+
+#[test]
+fn a_queued_prompt_does_not_start_after_a_stop() {
+    let (queue, queued) = flume::unbounded();
+    queue
+        .send((SDK_ROOT_PROMPT.to_owned(), Vec::new()))
+        .unwrap();
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    assert!(smol::block_on(next_prompt(&queued, &stop)).is_none());
 }
 
 #[test]
@@ -2187,7 +2202,7 @@ fn protocol_reports_auth_failure_without_an_answer() {
 
     let (out_tx, out_rx) = flume::unbounded();
     let session = SdkSession::new(params, storage, out_tx).unwrap();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     let prompt = serde_json::json!({"type": "user", "message": {"content": SDK_ROOT_PROMPT}});
     assert!(
         handle_sdk_message(&session, &user_tx, serde_json::from_value(prompt).unwrap()).unwrap()
@@ -2246,7 +2261,7 @@ fn sdk_continuation_off_holds_queued_root_prompts() {
     let session = session.unwrap();
     let runtime = session.current();
     let id = runtime.handle.session_id.id().to_string();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
     requests.recv_timeout(HANG_GUARD).unwrap();
     let actor = runtime.root.target.actor().unwrap();
@@ -2340,7 +2355,7 @@ fn sdk_permission_mode_with_pending_root(
         save_default.then_some(false)
     );
     let id = runtime.handle.session_id.id();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
     requests.recv_timeout(HANG_GUARD).unwrap();
     let turn = runtime
@@ -2543,7 +2558,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     ));
     let session = SdkSession::new(params, storage, out_tx).unwrap();
     let runtime = session.current();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
     let send = |message| {
         assert!(
             handle_sdk_message(&session, &user_tx, serde_json::from_value(message).unwrap())
@@ -2700,7 +2715,7 @@ impl BtwSession {
         params.model = params.providers.model(&params.model.id).unwrap();
         let session = SdkSession::new(params, state.clone(), out_tx).unwrap();
         host.wait_for_worker_barrier_for_test();
-        let (user_tx, dispatcher) = session.spawn_dispatcher();
+        let (user_tx, dispatcher) = session.spawn_dispatcher(&StopRequest::default());
         send_user(&session, &user_tx, serde_json::json!(SDK_ROOT_PROMPT));
         let turn = requests.recv_timeout(HANG_GUARD).unwrap();
         Self {

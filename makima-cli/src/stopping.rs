@@ -33,14 +33,16 @@ pub fn flush_defaults() {
 /// Runs {run}, which a signal, a closed terminal or a lost client ends as the
 /// user does. While {run} leaves a share in the [`Deferral`], it gets the time
 /// for that. Without one the process ends at once. After a request the
-/// process exits with 128 plus the signal, except a [`Front::Server`] that
-/// stopped in order.
+/// process exits with 128 plus the signal, unless {run} ended well: a
+/// [`Front::Server`] that stopped in order, or a run whose client left after
+/// it got all it asked for.
 pub fn run_until_stopped(
     front: Front,
     run: impl FnOnce(&StopRequest, &mut Option<Deferral>) -> Result<()>,
 ) -> Result<()> {
     let watching = match front {
         Front::Terminal => Watching {
+            terminal: true,
             before_forced_exit: release_on_forced_exit(),
             ..Watching::default()
         },
@@ -58,7 +60,7 @@ pub fn run_until_stopped(
     let Some(code) = stop.exit_code() else {
         return result;
     };
-    if front == Front::Server && result.is_ok() {
+    if result.is_ok() && (front == Front::Server || stop.is_client_gone()) {
         return result;
     }
     // A request is under way, so a failure is no news: the terminal may be gone.

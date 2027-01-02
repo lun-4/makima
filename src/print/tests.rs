@@ -941,18 +941,6 @@ fn a_stop_request_ends_the_wait_for_background_calls() {
     assert!(run.reply.stop_reason.is_none());
 }
 
-#[test]
-fn output_to_a_client_that_stopped_reading_is_dropped() {
-    write_out(FailingOutput, PRINT_RESPONSE);
-}
-
-#[test]
-fn output_reaches_a_client_that_reads() {
-    let mut out = Vec::new();
-    write_out(&mut out, PRINT_RESPONSE);
-    assert_eq!(out, PRINT_RESPONSE.as_bytes());
-}
-
 /// The run's own provider is discovered before the session is handed
 /// over, so the root starts on the discovered metadata and the catalog
 /// plugins read already has the provider's models.

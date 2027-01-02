@@ -1,11 +1,14 @@
 //! Every mode of makima, ended by a signal while its agent runs a bash command
 //! and an MCP server that ignores the end of its input runs beside it. Each
 //! must end both, give up the lease of its session and exit with 128 plus the
-//! signal.
+//! signal. The headless modes do so also when their client stopped reading
+//! with their stdout full.
 //!
 //! Every wait is for an event (a line in a pipe, the end of a pipe, an answer
-//! of makima, the end of a process), so [`HANG_GUARD`] only ends a test that
-//! would hang.
+//! of makima, the end of a process), and all waits of a test share one
+//! deadline, [`TEST_LIMIT`], which only ends a test that would hang. It is
+//! well below the limit of nextest, so a hang says what it waited for and
+//! ends what it started.
 //!
 //! Unix only: Windows has none of the signals.
 #![cfg(unix)]
@@ -16,18 +19,21 @@ mod programs;
 #[path = "support/signals.rs"]
 mod signals;
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::{self, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use makima_storage::paths::APP_NAME;
 use makima_storage::store::{CwdKey, SqliteStore, Store};
 use serde_json::{Value, json};
-use signals::{HANG_GUARD, Pipe, PseudoTerminal, Running, Signalled, check, provider};
+use signals::{Pipe, PseudoTerminal, Running, Signalled, check, left, open_nonblocking, provider};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -40,15 +46,20 @@ const DEAD_PROXY: &str = "http://127.0.0.1:1";
 const LOOPBACK: &str = "127.0.0.1,localhost";
 const WORK: &str = "work";
 const TERM: &str = "xterm-256color";
-/// Longer than [`HANG_GUARD`]; `sleep infinity` is not portable.
+/// Below the 300 s after which nextest ends a test.
+const TEST_LIMIT: Duration = Duration::from_secs(180);
+/// Longer than [`TEST_LIMIT`]; `sleep infinity` is not portable.
 const LONG_SECS: u32 = 600;
 const COMMAND_PIPE: &str = "command";
 const SERVER_PIPE: &str = "server";
+const OUTPUT_PIPE: &str = "stdout";
 const ACP_INITIALIZE_ID: u64 = 1;
 const ACP_NEW_SESSION_ID: u64 = 2;
 const ACP_PROMPT_ID: u64 = 3;
 const NO_EXIT: &str = "makima did not exit";
 const NO_ANSWER: &str = "makima never answered";
+const NO_STALL: &str = "the reader of makima's stdout never stopped";
+const NO_SERVER: &str = "the MCP server never started";
 const LEASE_HELD: &str = "the lease was not released";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,24 +70,39 @@ enum Mode {
     Acp,
 }
 
-#[test_case(Mode::Tui, libc::SIGTERM ; "tui_sigterm")]
-#[test_case(Mode::Tui, libc::SIGINT ; "tui_sigint")]
-#[test_case(Mode::Tui, libc::SIGHUP ; "tui_sighup")]
-#[test_case(Mode::Print, libc::SIGTERM ; "print_sigterm")]
-#[test_case(Mode::Print, libc::SIGINT ; "print_sigint")]
-#[test_case(Mode::Print, libc::SIGHUP ; "print_sighup")]
-#[test_case(Mode::Sdk, libc::SIGTERM ; "sdk_sigterm")]
-#[test_case(Mode::Sdk, libc::SIGINT ; "sdk_sigint")]
-#[test_case(Mode::Sdk, libc::SIGHUP ; "sdk_sighup")]
-#[test_case(Mode::Acp, libc::SIGTERM ; "acp_sigterm")]
-#[test_case(Mode::Acp, libc::SIGINT ; "acp_sigint")]
-#[test_case(Mode::Acp, libc::SIGHUP ; "acp_sighup")]
-fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, signal: i32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Client {
+    Reading,
+    /// Keeps stdout open, reads no more of it, and fills it.
+    Stalled,
+}
+
+#[test_case(Mode::Tui, Client::Reading, libc::SIGTERM ; "tui_sigterm")]
+#[test_case(Mode::Tui, Client::Reading, libc::SIGINT ; "tui_sigint")]
+#[test_case(Mode::Tui, Client::Reading, libc::SIGHUP ; "tui_sighup")]
+#[test_case(Mode::Print, Client::Reading, libc::SIGTERM ; "print_sigterm")]
+#[test_case(Mode::Print, Client::Reading, libc::SIGINT ; "print_sigint")]
+#[test_case(Mode::Print, Client::Reading, libc::SIGHUP ; "print_sighup")]
+#[test_case(Mode::Print, Client::Stalled, libc::SIGTERM ; "print_sigterm_with_a_stalled_client")]
+#[test_case(Mode::Sdk, Client::Reading, libc::SIGTERM ; "sdk_sigterm")]
+#[test_case(Mode::Sdk, Client::Reading, libc::SIGINT ; "sdk_sigint")]
+#[test_case(Mode::Sdk, Client::Reading, libc::SIGHUP ; "sdk_sighup")]
+#[test_case(Mode::Sdk, Client::Stalled, libc::SIGTERM ; "sdk_sigterm_with_a_stalled_client")]
+#[test_case(Mode::Acp, Client::Reading, libc::SIGTERM ; "acp_sigterm")]
+#[test_case(Mode::Acp, Client::Reading, libc::SIGINT ; "acp_sigint")]
+#[test_case(Mode::Acp, Client::Reading, libc::SIGHUP ; "acp_sighup")]
+#[test_case(Mode::Acp, Client::Stalled, libc::SIGTERM ; "acp_sigterm_with_a_stalled_client")]
+fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, client: Client, signal: i32) {
     let world = World::new();
     let server = world.watch(SERVER_PIPE);
     let makima = world.start(mode);
-    let command = world.pipe(COMMAND_PIPE).wait_for_start(Signalled::Group);
-    let server = server.join().expect("the MCP server never started");
+    let command = world
+        .pipe(COMMAND_PIPE)
+        .wait_for_start_until(Signalled::Group, world.deadline);
+    let server = server.join().expect(NO_SERVER);
+    if client == Client::Stalled {
+        makima.stall();
+    }
 
     makima.signal(signal);
 
@@ -87,8 +113,8 @@ fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, signal: i32) {
         "{status:?}\n{}",
         world.log()
     );
-    command.wait_for_end();
-    server.wait_for_end();
+    command.wait_for_end_until(world.deadline);
+    server.wait_for_end_until(world.deadline);
     // Print mode keeps no session, so it has no lease either.
     if mode != Mode::Print {
         world.assert_session_saved_and_free();
@@ -100,12 +126,14 @@ fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, signal: i32) {
 /// that never ends, and whose MCP server never ends either.
 struct World {
     home: TempDir,
+    deadline: Instant,
 }
 
 impl World {
     fn new() -> Self {
         let world = Self {
             home: TempDir::new().unwrap(),
+            deadline: Instant::now() + TEST_LIMIT,
         };
         let work = world.home.path().join(WORK);
         for dir in [&world.config(), &world.state(), &work] {
@@ -150,7 +178,8 @@ impl World {
     /// its own, since it may wait for makima, which waits for the other one.
     fn watch(&self, name: &str) -> thread::JoinHandle<Running> {
         let pipe = self.pipe(name);
-        thread::spawn(move || pipe.wait_for_start(Signalled::Group))
+        let deadline = self.deadline;
+        thread::spawn(move || pipe.wait_for_start_until(Signalled::Group, deadline))
     }
 
     fn log(&self) -> String {
@@ -189,7 +218,7 @@ impl World {
             .env("no_proxy", LOOPBACK)
             .env("OLLAMA_HOST", DEAD_PROXY)
             .env(API_KEY_ENV, "test");
-        Makima::spawn(command, mode, &self.work())
+        Makima::spawn(command, mode, self)
     }
 
     fn session(&self) -> (SqliteStore, String) {
@@ -247,14 +276,17 @@ sleep {LONG_SECS}
 struct Makima {
     pid: libc::pid_t,
     exited: Receiver<ExitStatus>,
-    /// Keeps makima's input open, since its end is not a request to stop.
+    deadline: Instant,
+    /// Keep makima's input open, since its end is not a request to stop.
     _terminal: Option<PseudoTerminal>,
-    _stdin: Option<ChildStdin>,
+    stdin: Option<ChildStdin>,
+    output: Option<Output>,
 }
 
 impl Makima {
-    fn spawn(mut command: Command, mode: Mode, work: &Path) -> Self {
+    fn spawn(mut command: Command, mode: Mode, world: &World) -> Self {
         let terminal = (mode == Mode::Tui).then(PseudoTerminal::open);
+        let mut output = None;
         if let Some((_, slave)) = &terminal {
             let tty = || Stdio::from(slave.try_clone().unwrap());
             command.stdin(tty()).stdout(tty()).stderr(tty());
@@ -263,7 +295,9 @@ impl Makima {
                 Mode::Print => Stdio::null(),
                 _ => Stdio::piped(),
             };
-            command.stdin(stdin).stdout(Stdio::piped());
+            let (opened, stdout) = Output::open(world.home.path().join(OUTPUT_PIPE));
+            output = Some(opened);
+            command.stdin(stdin).stdout(stdout);
         }
         let on_terminal = terminal.is_some();
         // SAFETY: only async-signal-safe calls between fork and exec.
@@ -280,27 +314,31 @@ impl Makima {
             });
         }
         let mut child = command.spawn().unwrap();
-        let mut stdin = child.stdin.take();
-        if let Some(stdout) = child.stdout.take() {
-            let output = json_lines(stdout);
-            match (mode, &mut stdin) {
-                (Mode::Sdk, Some(stdin)) => send(
-                    stdin,
-                    json!({"type": "user", "message": {"role": "user", "content": PROMPT}}),
-                ),
-                (Mode::Acp, Some(stdin)) => acp_prompt(stdin, &output, work),
-                _ => {}
-            }
-        }
+        // Only makima may hold the writing end, or its end would not show.
+        drop(command);
+        let stdin = child.stdin.take();
         let pid = child.id() as libc::pid_t;
         let (exited_tx, exited) = mpsc::channel();
         thread::spawn(move || exited_tx.send(child.wait().unwrap()));
-        Self {
+        let mut makima = Self {
             pid,
             exited,
+            deadline: world.deadline,
             _terminal: terminal.map(|(terminal, _)| terminal),
-            _stdin: stdin,
+            stdin,
+            output,
+        };
+        match (mode, &mut makima.stdin, &makima.output) {
+            (Mode::Sdk, Some(stdin), _) => send(
+                stdin,
+                json!({"type": "user", "message": {"role": "user", "content": PROMPT}}),
+            ),
+            (Mode::Acp, Some(stdin), Some(output)) => {
+                acp_prompt(stdin, &output.lines, &world.work(), world.deadline)
+            }
+            _ => {}
         }
+        makima
     }
 
     fn signal(&self, signal: i32) {
@@ -308,8 +346,25 @@ impl Makima {
         assert_eq!(unsafe { libc::kill(self.pid, signal) }, 0);
     }
 
+    /// Reads no more of what makima writes, and lets nothing more of it fit.
+    fn stall(&self) {
+        let output = self.output.as_ref().expect("a terminal is always read");
+        output.stop.send(()).unwrap();
+        let filler = open_nonblocking(&output.fifo, false);
+        fill_with_lines(&filler);
+        output
+            .stopped
+            .recv_timeout(left(self.deadline))
+            .expect(NO_STALL);
+        // The reader may have taken a part of the first filling.
+        fill_with_lines(&filler);
+    }
+
     fn exit_status(&self) -> ExitStatus {
-        let status = self.exited.recv_timeout(HANG_GUARD).expect(NO_EXIT);
+        let status = self
+            .exited
+            .recv_timeout(left(self.deadline))
+            .expect(NO_EXIT);
         assert!(status.signal().is_none(), "makima was ended by {status:?}");
         status
     }
@@ -323,8 +378,59 @@ impl Drop for Makima {
     }
 }
 
+/// Makima's stdout, a named pipe, so that the test can fill it while it
+/// keeps it open. A thread reads it until [`Makima::stall`].
+struct Output {
+    fifo: PathBuf,
+    lines: Receiver<Value>,
+    /// Dropped at the end of the test, which lets the reader close the pipe.
+    stop: Sender<()>,
+    stopped: Receiver<()>,
+}
+
+impl Output {
+    /// Also returns the end for makima.
+    fn open(fifo: PathBuf) -> (Self, File) {
+        Pipe::new(fifo.clone());
+        // Without a writer only a reader that does not wait can open it.
+        let reading = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let writing = OpenOptions::new().write(true).open(&fifo).unwrap();
+        // SAFETY: the descriptor is open for as long as `reading` lives.
+        check(unsafe { libc::fcntl(reading.as_raw_fd(), libc::F_SETFL, 0) }).unwrap();
+        let (lines_tx, lines) = mpsc::channel();
+        let (stop, stop_rx) = mpsc::channel();
+        let (stopped_tx, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(reading);
+            let mut line = String::new();
+            while stop_rx.try_recv().is_err() {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = lines_tx.send(message);
+                }
+            }
+            let _ = stopped_tx.send(());
+            let _ = stop_rx.recv();
+        });
+        let output = Self {
+            fifo,
+            lines,
+            stop,
+            stopped,
+        };
+        (output, writing)
+    }
+}
+
 /// `initialize`, `session/new` in {work}, then `session/prompt` with {PROMPT}.
-fn acp_prompt(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path) {
+fn acp_prompt(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path, deadline: Instant) {
     send(
         stdin,
         json!({"jsonrpc": "2.0", "id": ACP_INITIALIZE_ID, "method": "initialize",
@@ -336,7 +442,7 @@ fn acp_prompt(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path) {
                "params": {"cwd": work, "mcpServers": []}}),
     );
     let opened = loop {
-        let message = output.recv_timeout(HANG_GUARD).expect(NO_ANSWER);
+        let message = output.recv_timeout(left(deadline)).expect(NO_ANSWER);
         if message["id"] == ACP_NEW_SESSION_ID {
             break message;
         }
@@ -349,20 +455,13 @@ fn acp_prompt(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path) {
     );
 }
 
+/// Writes empty lines until nobody else can without waiting. Lines, so that a
+/// reader in the middle of one gets to its end.
+fn fill_with_lines(mut file: &File) {
+    while file.write(b"\n").is_ok() {}
+}
+
 fn send(stdin: &mut ChildStdin, message: Value) {
     writeln!(stdin, "{message}").unwrap();
     stdin.flush().unwrap();
-}
-
-/// Reads stdout to its end, so makima never finds it closed. Takes only JSON.
-fn json_lines(stdout: ChildStdout) -> Receiver<Value> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(message) = serde_json::from_str(&line) {
-                let _ = tx.send(message);
-            }
-        }
-    });
-    rx
 }

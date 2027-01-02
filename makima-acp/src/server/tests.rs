@@ -8247,8 +8247,58 @@ impl Write for ClosedOutput {
 fn the_writer_ends_once_the_client_stops_reading() {
     let (out_tx, out_rx) = flume::unbounded();
     out_tx.send(Value::Null).unwrap();
-    smol::block_on(within(
-        write_messages(out_rx, ClosedOutput),
-        WRITER_OUTLIVED_OUTPUT,
-    ));
+    let output_closed = spawn_writer(out_rx, ClosedOutput).unwrap();
+    smol::block_on(within(output_ended(&output_closed), WRITER_OUTLIVED_OUTPUT));
+}
+
+/// Blocks every write until the test lets it fail, as a full pipe does while
+/// the client reads nothing.
+struct BlockedOutput(Receiver<()>);
+
+impl Write for BlockedOutput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A client that stopped reading holds a write forever, and a stop still
+/// closes the session and gives up on the output after its limit.
+#[test]
+fn a_stop_closes_the_session_while_a_write_blocks() {
+    const RUNNING_PROMPT: &str = "running prompt";
+    const PROMPT_ID: i64 = 45;
+    const STILL_SERVING: &str = "the session did not close while a write blocked";
+    const STILL_FLUSHING: &str = "the stop waited for a blocked write";
+    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+    let (_unblock, blocked) = flume::bounded::<()>(0);
+    let output_closed = spawn_writer(out_rx, BlockedOutput(blocked)).unwrap();
+    smol::block_on(async {
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        handle_prompt(
+            &mut srv,
+            &prompt_request(&session_id, RUNNING_PROMPT, false),
+            &RequestId::Number(PROMPT_ID),
+        )
+        .await
+        .unwrap();
+        assert_eq!(turns.next_text().await, RUNNING_PROMPT);
+        let params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            PathBuf::from("/project"),
+        );
+        let (_lines_tx, lines) = flume::unbounded::<String>();
+        params.stop.request_for_test();
+        within(
+            serve_input(&mut srv, &lines, &params, output_ended(&output_closed)),
+            STILL_SERVING,
+        )
+        .await;
+        assert!(srv.session.is_none());
+        within(output_flushed(&output_closed, &params.stop), STILL_FLUSHING).await;
+    });
 }

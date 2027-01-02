@@ -47,6 +47,10 @@ impl Pipe {
     }
 
     pub fn wait_for_start(&self, signalled: Signalled) -> Running {
+        self.wait_for_start_until(signalled, Instant::now() + HANG_GUARD)
+    }
+
+    pub fn wait_for_start_until(&self, signalled: Signalled, deadline: Instant) -> Running {
         let path = self.0.clone();
         let (line_tx, line_rx) = mpsc::channel();
         let (ended_tx, ended) = mpsc::channel();
@@ -59,7 +63,7 @@ impl Pipe {
             let _ = ended_tx.send(());
         });
         let line = line_rx
-            .recv_timeout(HANG_GUARD)
+            .recv_timeout(left(deadline))
             .expect("the process never started");
         let line = line.strip_suffix('\n').expect("the process ended early");
         let mut words = line.splitn(4, ' ');
@@ -98,9 +102,13 @@ pub struct Running {
 }
 
 impl Running {
-    pub fn wait_for_end(mut self) {
+    pub fn wait_for_end(self) {
+        self.wait_for_end_until(Instant::now() + HANG_GUARD);
+    }
+
+    pub fn wait_for_end_until(mut self, deadline: Instant) {
         self.ended
-            .recv_timeout(HANG_GUARD)
+            .recv_timeout(left(deadline))
             .expect("the process went on after makima");
         self.gone = true;
     }
@@ -198,11 +206,13 @@ impl PseudoTerminal {
             if let Some(start) = find(&self.seen, text.as_bytes()) {
                 break start;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let chunk = self.output.recv_timeout(left).unwrap_or_else(|_| {
-                let seen = String::from_utf8_lossy(&self.seen);
-                panic!("{text:?} never showed: {seen}")
-            });
+            let chunk = self
+                .output
+                .recv_timeout(left(deadline))
+                .unwrap_or_else(|_| {
+                    let seen = String::from_utf8_lossy(&self.seen);
+                    panic!("{text:?} never showed: {seen}")
+                });
             self.seen.extend(chunk);
         };
         self.seen.drain(..start + text.len());
@@ -257,6 +267,11 @@ impl PseudoTerminal {
         self.assert_cooked();
         self.wait_for(LEAVE_ALTERNATE_SCREEN);
     }
+}
+
+/// What is left until {deadline}, for a bounded wait.
+pub fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn find(bytes: &[u8], wanted: &[u8]) -> Option<usize> {

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
+use flume::Sender;
 use makima_agent::cancel::CancelToken;
 use makima_agent::command::{StandardCommands, session_capabilities};
 use makima_agent::headless::{
@@ -54,7 +55,7 @@ use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
-use crate::headless::{HeadlessParams, start_mcp};
+use crate::headless::{ClientOutput, HeadlessParams, start_mcp};
 
 const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
 const RUN_STOPPED: &str = "the run was stopped before it ended";
@@ -70,12 +71,11 @@ fn unless_stopped<T>(stop: &StopRequest, wait: impl Future<Output = T>) -> Optio
     ))
 }
 
-/// Writes {text} for the client. One that stopped reading ends the output and
-/// not the run, as a stop request follows.
-fn write_out(mut out: impl Write, text: &str) {
-    if let Err(error) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        tracing::debug!(%error, "print output dropped");
-    }
+/// {value} as a line of JSON for the client.
+fn json_line(value: &impl Serialize) -> Result<String> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    Ok(line)
 }
 
 /// What the events already queued charged: the spend a command settled
@@ -206,7 +206,8 @@ struct RetryEvent<'a> {
 }
 
 enum VerboseOutput {
-    StreamJson,
+    /// Each event goes to the client as it comes.
+    StreamJson(Sender<String>),
     Json(Vec<Value>),
 }
 
@@ -268,9 +269,8 @@ fn dispatch_print(
 impl VerboseOutput {
     fn emit(&mut self, value: &impl Serialize) -> Result<()> {
         match self {
-            Self::StreamJson => {
-                write_out(io::stdout().lock(), &(serde_json::to_string(value)? + "\n"))
-            }
+            // A client that is gone makes a stop request, which ends the run.
+            Self::StreamJson(client) => drop(client.send(json_line(value)?)),
             Self::Json(events) => events.push(serde_json::to_value(value)?),
         }
         Ok(())
@@ -729,6 +729,7 @@ pub fn run(
     // A server that ignores the end of its input outlives the session else.
     let mcp = mcp_handle.clone();
 
+    let (client, output) = ClientOutput::spawn(io::stdout());
     let terminal_result_emitted = std::cell::Cell::new(false);
     let state_dir = makima_storage::paths::state_dir().ok();
     let outcome = (|| {
@@ -797,7 +798,9 @@ pub fn run(
                     let cwd = &*config.context.cwd().to_string_lossy();
                     (|| -> Result<_> {
                         let mut verbose_out = match format {
-                            OutputFormat::StreamJson => Some(VerboseOutput::StreamJson),
+                            OutputFormat::StreamJson => {
+                                Some(VerboseOutput::StreamJson(client.clone()))
+                            }
                             _ if verbose => Some(VerboseOutput::Json(Vec::new())),
                             _ => None,
                         };
@@ -863,21 +866,16 @@ pub fn run(
             };
             result.duration_ms = start.elapsed().as_millis();
             match format {
-                OutputFormat::Text => write_out(io::stdout().lock(), &result.result),
+                OutputFormat::Text => drop(client.send(mem::take(&mut result.result))),
                 OutputFormat::Json | OutputFormat::StreamJson => {
-                    match verbose_out {
+                    let line = match verbose_out {
                         Some(VerboseOutput::Json(mut events)) => {
                             events.push(serde_json::to_value(&result)?);
-                            write_out(
-                                io::stdout().lock(),
-                                &(serde_json::to_string(&events)? + "\n"),
-                            );
+                            json_line(&events)?
                         }
-                        _ => write_out(
-                            io::stdout().lock(),
-                            &(serde_json::to_string(&result)? + "\n"),
-                        ),
-                    }
+                        _ => json_line(&result)?,
+                    };
+                    drop(client.send(line));
                     terminal_result_emitted.set(true);
                 }
             }
@@ -910,11 +908,10 @@ pub fn run(
             total_cost_usd: 0.0,
             usage: TokenUsage::default(),
         };
-        write_out(
-            io::stdout().lock(),
-            &(serde_json::to_string(&result)? + "\n"),
-        );
+        drop(client.send(json_line(&result)?));
     }
+    drop(client);
+    output.finish(stop);
     outcome
 }
 

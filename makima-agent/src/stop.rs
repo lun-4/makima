@@ -2,7 +2,7 @@
 //! client that no longer reads. Every mode of makima stops through this.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_lock::OnceCell;
@@ -30,6 +30,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// What a process watches, besides the signals and its terminal.
 #[derive(Default)]
 pub struct Watching {
+    /// The process draws on its terminal, as a TUI does. Once the terminal is
+    /// gone, that counts as SIGHUP, also where SIGHUP is ignored.
+    pub terminal: bool,
     /// Standard output goes to a program that is the only client, as in print
     /// mode, SDK mode and ACP. Once it reads no more, that counts as SIGHUP.
     /// Only Linux tells it before the next write.
@@ -53,6 +56,8 @@ struct Shared {
     /// Set after `signal`, for those who wait for it.
     requested: OnceCell<()>,
     deferrals: AtomicUsize,
+    /// Whether the request came from a client that is gone.
+    client_gone: AtomicBool,
     #[cfg(unix)]
     watched: Option<unix::Watched>,
 }
@@ -66,6 +71,12 @@ impl StopRequest {
 
     pub fn is_requested(&self) -> bool {
         self.exit_code().is_some()
+    }
+
+    /// Whether the request came from a client that reads no more, and no
+    /// signal came before.
+    pub fn is_client_gone(&self) -> bool {
+        self.0.client_gone.load(Ordering::Acquire)
     }
 
     pub async fn requested(&self) {
@@ -268,7 +279,7 @@ mod unix {
         pub fn watch(watching: Watching) -> io::Result<Self> {
             let terminal: Vec<_> = STANDARD_FDS
                 .into_iter()
-                .filter(|&fd| is_terminal(fd))
+                .filter(|&fd| watching.terminal && is_terminal(fd))
                 .collect();
             let client = (watching.client_on_stdout && is_pipe(libc::STDOUT_FILENO))
                 .then_some(libc::STDOUT_FILENO);
@@ -451,6 +462,9 @@ mod unix {
             } else {
                 terminal.as_slice()
             };
+            if why == news::CLIENT_GONE && self.0.signal.load(Ordering::Acquire) == NO_SIGNAL {
+                self.0.client_gone.store(true, Ordering::Release);
+            }
             for &fd in lost {
                 let to = if fd == libc::STDIN_FILENO {
                     nowhere.input.as_raw_fd()
@@ -556,14 +570,14 @@ mod unix {
 
     /// Waits until `input` is ready or one of `peers` hangs up, or reads no
     /// more, and answers for each of them whether it did. What a peer has to
-    /// read does not wake it.
+    /// read does not wake it. macOS reports a hangup only when it is asked for.
     fn wait(input: RawFd, peers: [Option<RawFd>; 2], limit: Duration) -> [bool; 3] {
         let watch = |fd, events| libc::pollfd {
             fd,
             events,
             revents: 0,
         };
-        let [first, second] = peers.map(|peer| watch(peer.unwrap_or(NO_FD), 0));
+        let [first, second] = peers.map(|peer| watch(peer.unwrap_or(NO_FD), libc::POLLHUP));
         let mut fds = [watch(input, libc::POLLIN), first, second];
         let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: the pointer and the length describe `fds`.

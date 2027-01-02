@@ -6,14 +6,13 @@
 use makima_domain::LockExt;
 use std::any::Any;
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::future::Future;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use event_listener::Event;
@@ -76,7 +75,7 @@ use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
-use crate::headless::{HeadlessParams, start_mcp};
+use crate::headless::{ClientOutput, HeadlessParams, start_mcp};
 
 mod wire;
 use wire::{
@@ -100,8 +99,7 @@ const RESET_COMMAND: &str = "/reset";
 const STDIN_READ_AHEAD: usize = 0;
 /// How long the work that a stop request cancelled has to report its result.
 const STOP_REPORT_LIMIT: Duration = Duration::from_secs(3);
-/// How long the client has to read what was sent, once a stop request came.
-const WRITER_LIMIT: Duration = Duration::from_secs(3);
+
 const CHILD_SESSION_RESET: &str = "resetting the session is unsupported for child agents";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -188,8 +186,10 @@ impl SdkWriter {
             session_id: self.session_id.clone(),
             uuid: wire_uuid(),
         };
+        let mut line = serde_json::to_string(&msg)?;
+        line.push('\n');
         self.out_tx
-            .send(serde_json::to_string(&msg)?)
+            .send(line)
             .map_err(|_| eyre!("stdout writer closed"))
     }
 
@@ -846,11 +846,15 @@ impl SdkSession {
         }
     }
 
-    fn spawn_dispatcher(self: &Arc<Self>) -> (Sender<UserInput>, smol::Task<Result<()>>) {
+    fn spawn_dispatcher(
+        self: &Arc<Self>,
+        stop: &StopRequest,
+    ) -> (Sender<UserInput>, smol::Task<Result<()>>) {
         let (sender, receiver) = flume::unbounded::<UserInput>();
         let session = Arc::clone(self);
+        let stop = stop.clone();
         let task = smol::spawn(async move {
-            while let Ok((prompt, images)) = receiver.recv_async().await {
+            while let Some((prompt, images)) = next_prompt(&receiver, &stop).await {
                 let runtime = session.current();
                 let dispatched = runtime.dispatch().dispatch(&prompt, &images).await;
                 end_dispatch(&runtime.shared, DispatchResult::Elsewhere).await;
@@ -928,20 +932,10 @@ pub fn run(
 ) -> Result<()> {
     params.cli.warn_ignored_flags();
     let storage = StateDir::resolve().context("resolve state dir")?;
-    let (out_tx, out_rx) = flume::unbounded::<String>();
-    let (written, writer_done) = flume::bounded::<Infallible>(0);
-    let writer_thread = thread::spawn(move || {
-        let _written = written;
-        let mut stdout = io::stdout().lock();
-        while let Ok(line) = out_rx.recv() {
-            if writeln!(stdout, "{line}").and(stdout.flush()).is_err() {
-                break;
-            }
-        }
-    });
+    let (out_tx, output) = ClientOutput::spawn(io::stdout());
     *deferral = Some(stop.defer());
     let session = SdkSession::new(params, storage, out_tx)?;
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let (user_tx, dispatcher) = session.spawn_dispatcher(stop);
     let lines = read_lines(io::stdin());
     let input_result = (|| -> Result<()> {
         while let Some(line) = next_line(&lines, stop) {
@@ -967,7 +961,7 @@ pub fn run(
 
     drop(user_tx);
     let ended = end_session(session, dispatcher, stop);
-    join_writer(writer_thread, &writer_done, stop);
+    output.finish(stop);
     input_result.and(ended)
 }
 
@@ -986,39 +980,25 @@ fn read_lines(input: impl Read + Send + 'static) -> Receiver<io::Result<String>>
 }
 
 /// The next line of {lines}, or `None` at the end of the input or once a stop
-/// request came first.
+/// request came, even with lines waiting.
 fn next_line(
     lines: &Receiver<io::Result<String>>,
     stop: &StopRequest,
 ) -> Option<io::Result<String>> {
     smol::block_on(smol::future::or(
-        async { lines.recv_async().await.ok() },
         async {
             stop.requested().await;
             None
         },
+        async { lines.recv_async().await.ok() },
     ))
 }
 
-/// Joins {writer} once it wrote everything. After a stop request a client that
-/// stopped reading gets {WRITER_LIMIT}, and then nothing more.
-fn join_writer(writer: JoinHandle<()>, done: &Receiver<Infallible>, stop: &StopRequest) {
-    let ended = smol::block_on(smol::future::or(
-        async {
-            let _ = done.recv_async().await;
-            true
-        },
-        async {
-            stop.requested().await;
-            smol::Timer::after(WRITER_LIMIT).await;
-            false
-        },
-    ));
-    if !ended {
-        warn!(limit = ?WRITER_LIMIT, "the SDK client stopped reading, leaving its output behind");
-    } else if writer.join().is_err() {
-        warn!("SDK stdout writer panicked");
-    }
+/// The next prompt of {queue}, or `None` once it is closed or a stop request
+/// came: what is still queued then never starts.
+async fn next_prompt(queue: &Receiver<UserInput>, stop: &StopRequest) -> Option<UserInput> {
+    let prompt = queue.recv_async().await.ok()?;
+    (!stop.is_requested()).then_some(prompt)
 }
 
 /// Waits for the work in flight, then closes every runtime. A failure skips
