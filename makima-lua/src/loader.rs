@@ -15,6 +15,7 @@ use makima_config::{
 };
 use makima_domain::Timeouts;
 use makima_protocol::hello::ClientId;
+use makima_protocol::reference::InputSurface;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
@@ -813,7 +814,7 @@ impl EventHandle {
     /// its registered expander. Text without a reference does not wait for the
     /// Lua thread. A disconnected handle (no host) passes the text through
     /// unchanged so plain prompts still submit.
-    pub fn expand_references(&self, text: &str) -> Result<String, String> {
+    pub fn expand_references(&self, text: &str, surface: InputSurface) -> Result<String, String> {
         if parse_at_tokens(text).is_empty() {
             return Ok(text.to_string());
         }
@@ -823,6 +824,7 @@ impl EventHandle {
             .tx
             .send(Request::ExpandReferences {
                 text: text.to_string(),
+                surface,
                 reply: reply_to(tx),
             })
             .is_err()

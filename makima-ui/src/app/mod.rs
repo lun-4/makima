@@ -106,7 +106,7 @@ use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
     BarSnapshot, Bound, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
-    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
+    FrontendRequest, HintReader, HintSnapshot, InputState, InputSurface, ItemSpec, KeymapReader, LuaPort,
     NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
     ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
 };
@@ -2457,6 +2457,7 @@ impl App {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
             models: self.models.ids(),
+            surface: InputSurface::Prompt,
         }
     }
 

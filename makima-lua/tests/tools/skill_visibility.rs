@@ -16,7 +16,7 @@ use makima_config::AgentConfig;
 use makima_lua::test_support::{
     HANG_GUARD, InMemoryFs, PluginHostGuard, spawn_host_with_fs_for_tests,
 };
-use makima_lua::{CompletionCtx, EventHandle, UiAction};
+use makima_lua::{CompletionCtx, EventHandle, InputSurface, UiAction};
 use makima_providers::{Model, ModelId};
 
 const SKILL_PLUGIN: &str = "skill";
@@ -191,7 +191,7 @@ fn completion_and_expansion_keep_disabled_skill() {
     );
 
     let expanded = handle
-        .expand_references(&format!("use @skill:{HIDDEN}"))
+        .expand_references(&format!("use @skill:{HIDDEN}"), InputSurface::Prompt)
         .expect("hidden skill must expand");
     assert_eq!(expanded, format!("use <skill:{HIDDEN}>"));
 }

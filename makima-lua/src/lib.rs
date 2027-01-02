@@ -129,6 +129,7 @@ pub use api::completion::{
     is_trailing_at_token_punctuation, parse_at_tokens,
 };
 pub use api::net::set_allowed_private_hosts;
+pub use makima_protocol::reference::InputSurface;
 
 #[cfg(debug_assertions)]
 pub mod test_support;

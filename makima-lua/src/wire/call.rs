@@ -21,7 +21,7 @@ use makima_protocol::method::{
     TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS, read,
 };
 use makima_protocol::plan::PlanEditParams;
-use makima_protocol::reference::{EXPANSION_REFUSED_CODE, Expansion, ReferenceList};
+use makima_protocol::reference::{EXPANSION_REFUSED_CODE, ExpandParams, Expansion, ReferenceList};
 use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, INVALID_PARAMS, Notification, RpcError};
 use makima_protocol::session::SessionNotify;
 use makima_protocol::status::{BarClick, ToastEventParams};
@@ -496,8 +496,10 @@ pub(super) fn answer_request(
             });
         }
         REFERENCES_EXPAND => {
+            let ExpandParams { text, surface } = read::<REFERENCES_EXPAND>(params)?;
             host.post(Request::ExpandReferences {
-                text: read::<REFERENCES_EXPAND>(params)?.text,
+                text,
+                surface,
                 reply: Box::new(|expanded| {
                     answer(match expanded {
                         Ok(text) => value::<REFERENCES_EXPAND>(Expansion { text }),

@@ -38,7 +38,7 @@ pub(in crate::wire) fn clock_format(format: frontend::ClockFormat) -> ClockForma
 
 mirror_struct!(MessageLabelAgent, frontend::LabelAgent { id, name, parent; into; maybe});
 mirror_struct!(ItemSpec, reference::ReferenceItem { label, kind, insertion, description; into; maybe});
-mirror_struct!(CompletionCtx, reference::ReferenceListParams { mode, models; into; maybe});
+mirror_struct!(CompletionCtx, reference::ReferenceListParams { mode, models, surface; into; maybe});
 
 impl From<PickerEvent> for ui::PickerEvent {
     fn from(event: PickerEvent) -> Self {

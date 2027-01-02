@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
+use makima_protocol::reference::InputSurface;
 use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
@@ -702,7 +703,8 @@ pub fn keymap_reader_with(entries: Vec<KeymapEntry>) -> KeymapReader {
 /// in place of the Lua-side stores.
 #[derive(Default)]
 pub struct TestCompletionBackend {
-    sources: Mutex<HashMap<String, Vec<ItemSpec>>>,
+    /// The items of each prefix, and the only surface where they are offered, if there is one.
+    sources: Mutex<HashMap<String, (Vec<ItemSpec>, Option<InputSurface>)>>,
     expanders: Mutex<HashMap<String, ExpanderFn>>,
 }
 
@@ -712,7 +714,14 @@ impl TestCompletionBackend {
     pub fn register_source(&self, prefix: &str, items: Vec<ItemSpec>) {
         self.sources
             .lock_unpoisoned()
-            .insert(prefix.to_string(), items);
+            .insert(prefix.to_string(), (items, None));
+    }
+
+    /// As [`Self::register_source`], offered only in {surface}.
+    pub fn register_source_in(&self, prefix: &str, items: Vec<ItemSpec>, surface: InputSurface) {
+        self.sources
+            .lock_unpoisoned()
+            .insert(prefix.to_string(), (items, Some(surface)));
     }
 
     pub fn register_expander<F>(&self, prefix: &str, f: F)
@@ -724,13 +733,12 @@ impl TestCompletionBackend {
             .insert(prefix.to_string(), Box::new(f));
     }
 
-    fn collect(&self, _ctx: &CompletionCtx) -> Vec<ItemSpec> {
-        self.sources
-            .lock_unpoisoned()
+    fn collect(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
+        let sources = self.sources.lock_unpoisoned();
+        let served = sources
             .values()
-            .flatten()
-            .cloned()
-            .collect()
+            .filter(|(_, only)| only.is_none_or(|surface| surface == ctx.surface));
+        served.flat_map(|(items, _)| items).cloned().collect()
     }
 
     fn expand(&self, text: &str) -> Result<String, String> {
@@ -764,7 +772,7 @@ pub fn event_handle_with_completion() -> (EventHandle, Arc<TestCompletionBackend
                 Request::CollectCompletionItems { ctx, reply } => {
                     reply(served.collect(&ctx));
                 }
-                Request::ExpandReferences { text, reply } => {
+                Request::ExpandReferences { text, reply, .. } => {
                     reply(served.expand(&text));
                 }
                 Request::RestoreComplete { on_idle } => on_idle(),
