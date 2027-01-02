@@ -87,6 +87,8 @@ pub enum SessionAction {
     Answer {
         ask: String,
         answers: Option<Vec<Vec<String>>>,
+        /// What the user wrote on the form as a whole, for the agent beside the answers.
+        feedback: Option<String>,
     },
     /// The user did what an ask of another kind says.
     Done {
@@ -98,6 +100,9 @@ pub enum SessionAction {
     /// Let the user choose an earlier prompt to go back to, in a
     /// [`Dialog`](crate::view::Dialog).
     Rewind,
+    /// Let the user choose an earlier prompt of the machine of the worker for the field, or delete
+    /// one, in a [`Dialog`](crate::view::Dialog). For a screen that shows no windows of plugins.
+    History,
     /// Show the plan of the agent and what to do with it, or hide it again.
     Plan,
     /// Edit the plan, on a screen that is [rich](crate::Screen::is_rich).
@@ -141,6 +146,10 @@ pub enum DialogAction {
     Write {
         text: String,
     },
+    /// Delete one of the options, where [`Dialog::removes`](crate::view::Dialog::removes) says so.
+    Remove {
+        option: u32,
+    },
     Close,
 }
 
@@ -177,6 +186,8 @@ pub enum ComposeAction {
     Recall {
         is_older: bool,
     },
+    /// Back to what was written, from any earlier message.
+    Unrecall,
     /// The shell begins to read a picture. `id` is its own, and none twice.
     Attach {
         id: u32,

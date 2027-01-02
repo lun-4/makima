@@ -88,7 +88,7 @@ pub(super) fn start(
         &tools,
     ));
     super::check_disallowed_tools(cli, &tools)?;
-    super::check_disallowed_servers(&stack.config.agent, &tools, cwd, &trust.project_config)?;
+    super::check_disallowed_servers(&stack.config, &tools, cwd, &trust.project_config)?;
 
     let commands = stack.plugin_host.command_registry();
     let standard_commands = StandardCommands::register(&commands, &stack.commands)
@@ -118,6 +118,7 @@ pub(super) fn start(
         providers: stack.providers,
         session_defaults: config.session_defaults,
         project_config: trust.project_config.clone(),
+        inherit_mcp: config.plugins.inherits_mcp(),
         system_prompt: SystemPromptOverride {
             override_text: cli.system_prompt.clone(),
             append_text: cli.append_system_prompt.clone(),

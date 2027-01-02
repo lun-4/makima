@@ -494,10 +494,29 @@ pub fn index(
     Ok(())
 }
 
-pub fn mcp_auth(cwd: &Path, server: &str, storage: &StateDir, trust_mode: TrustMode) -> Result<()> {
+/// Reads `init.lua` for `plugins.inherit.mcp`, so it knows the servers a
+/// session would.
+pub fn mcp_auth(
+    cwd: &Path,
+    server: &str,
+    storage: &StateDir,
+    trust_mode: TrustMode,
+    no_plugins: bool,
+    no_jit: bool,
+) -> Result<()> {
+    let trust = project::resolve(storage, cwd, trust_mode);
+    let host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
+    let settings =
+        load_effective_config(&host, no_plugins, &trust.project_config, &mut Vec::new())?;
     smol::block_on(async {
-        let trust = project::resolve(storage, cwd, trust_mode);
-        let (config, _) = mcp_config::load_config(cwd, trust.project_config);
+        let (config, _) =
+            mcp_config::load_config(cwd, trust.project_config, settings.plugins.inherits_mcp());
         let raw = config
             .mcp
             .get(server)

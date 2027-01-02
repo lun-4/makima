@@ -82,6 +82,42 @@ case("parse_bool_spellings", function()
   eq(parse_bool(nil), false, "expected nil to be false")
 end)
 
+-- ── skill_fields ──
+
+local FOLDER = "from-folder"
+
+case("skill_fields_name_comes_from_the_folder_when_left_out", function()
+  local fm = parse_frontmatter("---\ndescription: Does it\n---\nBody")
+  local fields = helpers.skill_fields(fm, FOLDER)
+  eq(fields.name, FOLDER)
+  eq(fields.description, "Does it")
+end)
+
+for label, frontmatter in pairs({
+  empty_description = { "name: x\ndescription: \n", "description" },
+  blank_description = { "name: x\ndescription: '  '\n", "description" },
+  list_description = { "name: x\ndescription: [a, b]\n", "description" },
+  number_description = { "name: x\ndescription: 3\n", "description" },
+  missing_description = { "name: x\n", "description" },
+  empty_name = { "name: \ndescription: d\n", "name" },
+  list_name = { "name: [a]\ndescription: d\n", "name" },
+  number_name = { "name: 3\ndescription: d\n", "name" },
+}) do
+  case("skill_fields_rejects_" .. label, function()
+    local fm = parse_frontmatter("---\n" .. frontmatter[1] .. "---\nBody")
+    local fields, fault = helpers.skill_fields(fm, FOLDER)
+    eq(fields, nil)
+    eq(fault, frontmatter[2])
+  end)
+end
+
+case("skill_fields_rejects_a_file_without_frontmatter", function()
+  local fm = parse_frontmatter("Just content")
+  local fields, fault = helpers.skill_fields(fm, FOLDER)
+  eq(fields, nil)
+  eq(fault, "description")
+end)
+
 -- ── build_skill_list ──
 
 case("build_skill_list_empty", function()

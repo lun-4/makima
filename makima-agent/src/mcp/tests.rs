@@ -265,6 +265,7 @@ fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
         config: None,
         transport_kind: "fake",
         origin: PathBuf::new(),
+        inherited: false,
         status: McpServerStatus::Running,
         transport: Some(transport),
         tools: vec![McpToolDef {
@@ -1079,6 +1080,7 @@ fn unknown_server_after_the_merge_carries_the_config_error() {
     let started = smol::block_on(start_with_extra_and_commands(
         dir.path(),
         project,
+        false,
         Vec::new(),
         CommandRegistry::new(),
         &[BLOCKED_TOOL.to_owned()],
