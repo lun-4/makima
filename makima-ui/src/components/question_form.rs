@@ -33,6 +33,8 @@ const NO_ANSWER: &str = "(no answer)";
 const ANSWER_SEPARATOR: &str = ", ";
 const DEFER_DESC: &str = "defer";
 
+/// What a question was answered with when it was dismissed the last time, to begin with.
+const DRAFT: &str = "draft";
 const NOT_AN_ARRAY: &str = "questions must be an array";
 const NO_QUESTIONS: &str = "at least one question is required";
 
@@ -109,19 +111,8 @@ pub enum QuestionAction {
     /// `{"answers": [["label"], ...]}`, one array per question, with the
     /// `"feedback"` on the form as a whole when the user typed any.
     Answered(Value),
+    /// [`QuestionForm::dismissal`] says what was entered by then.
     Dismissed,
-}
-
-impl QuestionAction {
-    /// The JSON the `question` tool reads back, `None` while the form stays
-    /// open.
-    pub fn into_answer(self) -> Option<Value> {
-        match self {
-            Self::Answered(answer) => Some(answer),
-            Self::Dismissed => Some(json!({ "dismissed": true })),
-            Self::Consumed | Self::Ignored => None,
-        }
-    }
 }
 
 struct Choice {
@@ -348,12 +339,14 @@ pub struct QuestionForm {
 impl QuestionForm {
     /// {asker} is the subagent that asks, `None` for the main agent.
     pub fn new(questions: &Value, asker: Option<&str>) -> Result<Self, String> {
-        let questions: Vec<Question> = questions
-            .as_array()
-            .ok_or(NOT_AN_ARRAY)?
-            .iter()
-            .map(Question::parse)
-            .collect();
+        let questions = questions.as_array().ok_or(NOT_AN_ARRAY)?;
+        let answers = questions.iter().map(|question| {
+            let draft = question.get(DRAFT).and_then(Value::as_array);
+            let draft = draft.into_iter().flatten().filter_map(Value::as_str);
+            draft.map(str::to_owned).collect()
+        });
+        let answers = answers.collect();
+        let questions: Vec<Question> = questions.iter().map(Question::parse).collect();
         if questions.is_empty() {
             return Err(NO_QUESTIONS.to_owned());
         }
@@ -362,7 +355,7 @@ impl QuestionForm {
                 Some(asker) => format!(" {TITLE} from {asker} "),
                 None => format!(" {TITLE} "),
             },
-            answers: vec![Vec::new(); questions.len()],
+            answers,
             questions,
             mode: Mode::Selecting,
             tab: 0,
@@ -637,6 +630,31 @@ impl QuestionForm {
             answer["feedback"] = feedback.into();
         }
         QuestionAction::Answered(answer)
+    }
+
+    /// What a dismissal hands back: `{"dismissed": true}`, with the answers and the feedback that
+    /// the user entered by then, the own answer that is being typed among them. So none of it is lost.
+    pub fn dismissal(&self) -> Value {
+        let mut answers = self.answers.clone();
+        let typed = self.editor.value();
+        let typed = typed.trim_matches(is_space);
+        if self.mode == Mode::Editing && !typed.is_empty() {
+            let question = &self.questions[self.tab];
+            let own = &mut answers[self.tab];
+            match question.custom_index(own) {
+                Some(index) => own[index] = typed.to_owned(),
+                None if question.multiple => own.push(typed.to_owned()),
+                None => *own = vec![typed.to_owned()],
+            }
+        }
+        let mut answer = json!({ "dismissed": true });
+        if answers.iter().any(|answer| !answer.is_empty()) {
+            answer["answers"] = answers.into();
+        }
+        if let Some(feedback) = self.feedback_text() {
+            answer["feedback"] = feedback.into();
+        }
+        answer
     }
 
     fn feedback_text(&self) -> Option<String> {

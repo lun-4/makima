@@ -37,6 +37,11 @@ M.INTERRUPTED_RESULTS =
 local SWEEP_SECS = 10
 local NULL = makima.state.null
 local RETRY_NONE = "none"
+-- Claude Code may show what Claude writes between tool calls only as a summary
+-- (see NARRATION_LIMIT_SECS in claude_agent_convert), which can leave out code.
+M.FINAL_REPLY_NOTE = "Text you write between tool calls may reach the user only as a short summary. "
+  .. "Put everything the user needs to read, such as answers to messages they send while you work, "
+  .. "in your final reply, with no tool call after it."
 -- What a model takes that Claude Code says nothing about.
 local EFFORTS = { "low", "medium", "high", "xhigh", "max" }
 local NEXT = "next"
@@ -106,6 +111,11 @@ function M.thinking(request)
     return { kind = "adaptive" }
   end
   return thinking
+end
+
+local function system_prompt(request)
+  local system = request.system or ""
+  return system == "" and M.FINAL_REPLY_NOTE or system .. "\n\n" .. M.FINAL_REPLY_NOTE
 end
 
 -- What a running process cannot change: the system prompt, the tools and the
@@ -544,7 +554,7 @@ function Conversations:open(conversation, request, key)
       pending = {},
       answers = {},
     }
-    local init, init_err = session:close_on_error(session.initialize, request.system, function(message)
+    local init, init_err = session:close_on_error(session.initialize, system_prompt(request), function(message)
       handle_request(live, message)
     end)
     if not init then

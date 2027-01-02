@@ -66,6 +66,8 @@ pub enum InputAction {
     Submit(Submission),
     ContinueLine,
     PaletteSync(String),
+    /// A prompt of the history took the place of the text.
+    Recalled(String),
     CursorMoved,
     Passthrough(KeyEvent),
     None,
@@ -246,18 +248,18 @@ impl InputBox {
             } else {
                 self.history_down();
             }
-            return InputAction::PaletteSync(self.buffer.value());
+            return InputAction::Recalled(self.buffer.value());
         }
         self.preferred_column = None;
 
         match key.code {
             KeyCode::Up if self.is_at_first_line() => {
                 self.history_up();
-                return InputAction::PaletteSync(self.buffer.value());
+                return InputAction::Recalled(self.buffer.value());
             }
             KeyCode::Down if self.is_at_last_line() => {
                 self.history_down();
-                return InputAction::PaletteSync(self.buffer.value());
+                return InputAction::Recalled(self.buffer.value());
             }
             KeyCode::Esc if self.buffer.deselect() => return InputAction::None,
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Esc => {
@@ -1641,15 +1643,13 @@ abcdef"
         input.buffer.set_cursor(0, 8);
         let up = KeyEvent::new(KeyCode::Up, modifiers);
         let down = KeyEvent::new(KeyCode::Down, modifiers);
+        assert!(matches!(input.handle_key(up), InputAction::Recalled(value) if value == "history"));
         assert!(
-            matches!(input.handle_key(up), InputAction::PaletteSync(value) if value == "history")
-        );
-        assert!(
-            matches!(input.handle_key(down), InputAction::PaletteSync(value) if value == "abcdefghij\nsecond")
+            matches!(input.handle_key(down), InputAction::Recalled(value) if value == "abcdefghij\nsecond")
         );
         input.buffer.set_cursor(1, 0);
         assert!(
-            matches!(input.handle_key(down), InputAction::PaletteSync(value) if value == "abcdefghij\nsecond")
+            matches!(input.handle_key(down), InputAction::Recalled(value) if value == "abcdefghij\nsecond")
         );
     }
 
@@ -1985,7 +1985,7 @@ abcdef"
         for code in [KeyCode::Up, KeyCode::Down] {
             assert!(matches!(
                 input.handle_key(key(code)),
-                InputAction::PaletteSync(_)
+                InputAction::Recalled(_)
             ));
             assert_eq!(input.buffer.value(), "");
         }
@@ -2012,7 +2012,7 @@ abcdef"
             (KeyCode::Down, "draft"),
         ] {
             assert!(
-                matches!(input.handle_key(key(code)), InputAction::PaletteSync(value) if value == expected)
+                matches!(input.handle_key(key(code)), InputAction::Recalled(value) if value == expected)
             );
             assert_eq!(input.buffer.value(), expected);
         }
@@ -2030,15 +2030,15 @@ abcdef"
         assert!(matches!(input.handle_key(up), InputAction::CursorMoved));
         assert_eq!(input.buffer.value(), "draft one\ndraft two");
         assert!(
-            matches!(input.handle_key(up), InputAction::PaletteSync(value) if value == "previous")
+            matches!(input.handle_key(up), InputAction::Recalled(value) if value == "previous")
         );
         assert!(
-            matches!(input.handle_key(down), InputAction::PaletteSync(value) if value == "draft one\ndraft two")
+            matches!(input.handle_key(down), InputAction::Recalled(value) if value == "draft one\ndraft two")
         );
         assert!(matches!(input.handle_key(down), InputAction::CursorMoved));
         assert_eq!(input.buffer.value(), "draft one\ndraft two");
         assert!(
-            matches!(input.handle_key(down), InputAction::PaletteSync(value) if value == "draft one\ndraft two")
+            matches!(input.handle_key(down), InputAction::Recalled(value) if value == "draft one\ndraft two")
         );
     }
 

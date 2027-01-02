@@ -231,9 +231,34 @@ fn missing_fields_get_defaults(question: Value, multiple: bool, choices: usize) 
 #[test_case(reviewing(), ctrl('c') ; "reviewing_ctrl_c")]
 #[test_case(typing_feedback(), ctrl('c') ; "feedback_ctrl_c")]
 fn dismiss_keys_per_mode(mut form: QuestionForm, event: KeyEvent) {
-    let action = form.handle_key(event);
-    assert_eq!(action, QuestionAction::Dismissed);
-    assert_eq!(action.into_answer(), Some(json!({ "dismissed": true })));
+    assert_eq!(form.handle_key(event), QuestionAction::Dismissed);
+}
+
+#[test]
+fn a_dismissal_keeps_what_was_entered() {
+    const OWN: &str = "my own";
+    let mut form = two_questions();
+    assert_eq!(form.dismissal(), json!({ "dismissed": true }));
+    press(
+        &mut form,
+        &[KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Enter],
+    );
+    type_text(&mut form, OWN);
+    assert_eq!(form.handle_key(ctrl('c')), QuestionAction::Dismissed);
+    let entered = json!({ "dismissed": true, "answers": [["a1"], [OWN]] });
+    assert_eq!(form.dismissal(), entered);
+}
+
+#[test]
+fn a_draft_is_what_the_form_begins_with() {
+    let form = form(json!([
+        { "question": "A?", "options": [{ "label": "a1" }, { "label": "a2" }], "draft": ["a2"] },
+        { "question": "B?", "options": [{ "label": "b1" }] },
+    ]));
+    assert_eq!(
+        form.dismissal(),
+        json!({ "dismissed": true, "answers": [["a2"], []] })
+    );
 }
 
 #[test]

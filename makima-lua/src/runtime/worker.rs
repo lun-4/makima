@@ -912,11 +912,11 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             };
                             let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
                             let lua = rt.lua.clone();
-                            let g = Rc::clone(&gate);
+                            // Without a slot: restores of a whole session may hold every one,
+                            // and a message would show nobody's name until they are done.
                             ex.spawn(async move {
-                                let slot = Some(g.acquire().await);
                                 let call = covered(
-                                    slot,
+                                    None,
                                     ScopedFuture::new(
                                         lua.clone(),
                                         handle,

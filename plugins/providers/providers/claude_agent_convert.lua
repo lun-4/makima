@@ -29,6 +29,17 @@ local REJECTED = "rejected"
 local RETRY_NONE = "none"
 local PLAN_WINDOWS = { "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet" }
 local NULL = makima.state.null
+-- Claude Code sends narration, the text Claude writes between tool calls, as a
+-- thinking block, and names it only in the `assistant` frame after the block.
+-- Until then a block is held back. One that is still written this long after
+-- it began is reasoning, and streams (claude-agent-acp measured both kinds).
+M.NARRATION_LIMIT_SECS = 0.25
+
+-- Seconds of wall time, which tests replace.
+function M.clock()
+  local now = makima.time.now()
+  return now.secs + now.nanosecs / 1e9
+end
 
 local function encode(value)
   return assert(makima.json.encode(value))
@@ -254,7 +265,10 @@ function M.translator(tools)
     tools = tools,
     usage = new_usage(),
     streamed = {},
+    -- The thinking blocks that stream now, by index, and all of them in order
+    -- until their frame says what they are.
     thinking_blocks = {},
+    thoughts = {},
     content = {},
     response_id = "",
     tool_calls = {},
@@ -265,22 +279,54 @@ local function top_level(message)
   return message.parent_tool_use_id == nil or message.parent_tool_use_id == NULL
 end
 
+-- Lets {thought} stream as thinking, with what was held of it.
+local function release(thought, events)
+  if not thought.held then
+    return
+  end
+  local text = table.concat(thought.held)
+  thought.held = nil
+  if text ~= "" then
+    events[#events + 1] = { type = "thinking_delta", text = text }
+  end
+  if thought.stopped then
+    events[#events + 1] = { type = "thinking_block_end" }
+  end
+end
+
+-- Whatever comes next goes behind the held thoughts, so they stream first.
+function Translator:release_all(events)
+  for _, thought in ipairs(self.thoughts) do
+    release(thought, events)
+  end
+  return events
+end
+
 function Translator:stream_event(event)
   local kind = event.type
   if kind == "message_start" then
+    self.thoughts = {}
     self.response_id = event.message.id
     self.streamed[self.response_id] = true
     self.usage:update(self.response_id, event.message.usage)
   elseif kind == "message_delta" then
     self.usage:update(self.response_id, event.usage)
+  elseif kind == "message_stop" then
+    return self:release_all({})
   elseif kind == "content_block_start" then
+    local events = self:release_all({})
     local block = event.content_block
     if block.type == "thinking" then
-      self.thinking_blocks[event.index] = true
+      local thought = { started = M.clock(), held = {} }
+      self.thinking_blocks[event.index] = thought
+      self.thoughts[#self.thoughts + 1] = thought
     elseif block.type == "tool_use" then
       local name = claude_code.original_name(block.name, self.tools)
-      return name and { { type = "tool_use_start", id = block.id, name = name } } or {}
+      if name then
+        events[#events + 1] = { type = "tool_use_start", id = block.id, name = name }
+      end
     end
+    return events
   elseif kind == "content_block_delta" then
     local delta = event.delta
     if type(delta) ~= "table" then
@@ -289,13 +335,35 @@ function Translator:stream_event(event)
     if delta.type == "text_delta" and type(delta.text) == "string" and delta.text ~= "" then
       return { { type = "text_delta", text = delta.text } }
     elseif delta.type == "thinking_delta" and type(delta.thinking) == "string" and delta.thinking ~= "" then
-      return { { type = "thinking_delta", text = delta.thinking } }
+      local thought = self.thinking_blocks[event.index]
+      if not (thought and thought.held) then
+        return { { type = "thinking_delta", text = delta.thinking } }
+      end
+      thought.held[#thought.held + 1] = delta.thinking
+      local events = {}
+      if M.clock() - thought.started >= M.NARRATION_LIMIT_SECS then
+        release(thought, events)
+      end
+      return events
     end
   elseif kind == "content_block_stop" and self.thinking_blocks[event.index] then
+    local thought = self.thinking_blocks[event.index]
     self.thinking_blocks[event.index] = nil
-    return { { type = "thinking_block_end" } }
+    thought.stopped = true
+    return thought.held and {} or { { type = "thinking_block_end" } }
   end
   return {}
+end
+
+-- The indexes into a frame's content that Claude Code calls narration.
+local function narration_of(message)
+  local listed = {}
+  if type(message.narration_block_indexes) == "table" then
+    for _, index in ipairs(message.narration_block_indexes) do
+      listed[index] = true
+    end
+  end
+  return listed
 end
 
 function Translator:assistant(message)
@@ -308,18 +376,33 @@ function Translator:assistant(message)
   self.usage:update(reply.id, reply.usage)
   -- Without stream events for this response, its full message is all there is.
   local unstreamed = not self.streamed[reply.id]
+  local narration = narration_of(message)
   local events = {}
-  for _, block in ipairs(reply.content) do
+  for position, block in ipairs(reply.content) do
     if block.type == "text" then
       self.content[#self.content + 1] = { type = "text", text = block.text }
       if unstreamed and block.text ~= "" then
         events[#events + 1] = { type = "text_delta", text = block.text }
       end
     elseif block.type == "thinking" then
-      self.content[#self.content + 1] = { type = "thinking", thinking = block.thinking, signature = block.signature }
-      if unstreamed and block.thinking ~= "" then
-        events[#events + 1] = { type = "thinking_delta", text = block.thinking }
-        events[#events + 1] = { type = "thinking_block_end" }
+      local thought = not unstreamed and table.remove(self.thoughts, 1) or nil
+      if narration[position - 1] then
+        -- Also when it streamed as thinking already: this is what the user reads.
+        if thought then
+          thought.held = nil
+        end
+        self.content[#self.content + 1] = { type = "text", text = block.thinking }
+        if block.thinking ~= "" then
+          events[#events + 1] = { type = "text_delta", text = block.thinking }
+        end
+      else
+        self.content[#self.content + 1] = { type = "thinking", thinking = block.thinking, signature = block.signature }
+        if thought then
+          release(thought, events)
+        elseif unstreamed and block.thinking ~= "" then
+          events[#events + 1] = { type = "thinking_delta", text = block.thinking }
+          events[#events + 1] = { type = "thinking_block_end" }
+        end
       end
     elseif block.type == "redacted_thinking" then
       self.content[#self.content + 1] = { type = "redacted_thinking", data = block.data }

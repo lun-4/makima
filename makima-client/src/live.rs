@@ -73,8 +73,15 @@ pub(crate) struct Told {
     thinking: usize,
     coming: Vec<String>,
     retry: Option<String>,
-    writer: Option<String>,
+    writer: LiveNames,
     status: Status,
+}
+
+/// What plugins call whoever writes now, for its answer and for its thoughts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LiveNames {
+    pub(crate) answer: Option<String>,
+    pub(crate) thought: Option<String>,
 }
 
 const NOT_SAVED: &str = "This {it} is not saved";
@@ -104,7 +111,7 @@ pub(crate) struct Lives {
     was_ready: bool,
     /// Agents beside which a command of the user runs. It can be stopped like a turn.
     shells: BTreeSet<String>,
-    writer: Option<String>,
+    writer: LiveNames,
     has_plan: bool,
     told: Told,
 }
@@ -415,7 +422,7 @@ impl Lives {
     }
 
     /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.
-    pub(crate) fn written_by(&mut self, writer: Option<String>) {
+    pub(crate) fn written_by(&mut self, writer: LiveNames) {
         self.writer = writer;
     }
 
@@ -431,7 +438,7 @@ impl Lives {
     pub(crate) fn tell(
         &mut self,
         agent: &str,
-        writer: Option<String>,
+        writer: LiveNames,
         told: &mut Told,
         parts: &mut Vec<SessionPart>,
     ) {
@@ -452,14 +459,19 @@ impl Lives {
         let coming: Vec<String> = coming.collect();
         let is_longer = writing.text.len() > told.text || writing.thinking.len() > told.thinking;
         let is_written = !writing.text.is_empty() || !writing.thinking.is_empty();
-        let writer = writer.filter(|_| is_written);
+        let writer = if is_written {
+            writer
+        } else {
+            LiveNames::default()
+        };
         let is_other = coming != told.coming || writing.retry != told.retry;
         if is_anew || is_longer || is_other || writer != told.writer {
             parts.push(SessionPart::Live(Live {
                 is_anew,
                 text: writing.text[told.text..].to_owned(),
                 thinking: writing.thinking[told.thinking..].to_owned(),
-                writer: writer.clone(),
+                writer: writer.answer.clone(),
+                thinker: writer.thought.clone(),
                 coming: coming.clone(),
                 retry: writing.retry.clone(),
             }));
@@ -1189,12 +1201,17 @@ mod tests {
 
     #[test]
     fn a_name_that_comes_later_is_told() {
+        const SLOW: &str = "slow";
+        const SLOW_THOUGHTS: &str = "slow[thinking]";
         let mut lives = lives(&[text("Hello")]);
         show(&mut lives, ROOT);
-        lives.written_by(Some("slow".to_owned()));
-        let writer = Some("slow".to_owned());
+        lives.written_by(LiveNames {
+            answer: Some(SLOW.to_owned()),
+            thought: Some(SLOW_THOUGHTS.to_owned()),
+        });
         let named = Live {
-            writer,
+            writer: Some(SLOW.to_owned()),
+            thinker: Some(SLOW_THOUGHTS.to_owned()),
             ..live(false, "")
         };
         assert_eq!(show(&mut lives, ROOT).0, Some(named));

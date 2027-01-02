@@ -103,6 +103,12 @@ fn idle_tick(app: &mut App) {
 )]
 #[test_case(true, &[KeyCode::Tab, KeyCode::Enter], json!({ "answers": [[]] }); "skipped")]
 #[test_case(false, &[KeyCode::Esc], json!({ "dismissed": true }); "dismissed")]
+#[test_case(
+    true,
+    &[KeyCode::Enter, KeyCode::Esc],
+    json!({ "dismissed": true, "answers": [[FIRST]] });
+    "dismissed_with_what_was_chosen"
+)]
 fn keys_answer_the_question(multiple: bool, keys: &[KeyCode], expected: Value) {
     let mut app = test_app();
     let pending = ask_colour(&mut app, multiple);

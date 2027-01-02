@@ -27,6 +27,34 @@ fn at_completion_works_while_streaming() {
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
 }
 
+const TEXT_WITH_SKILL: &str = "@skill:review now";
+const SKILL_LABEL: &str = "skill:review";
+
+/// A reference that comes with the text at once is checked too, not only one that is typed.
+#[test_case(|app| { app.update(Msg::Paste(TEXT_WITH_SKILL.into())); } ; "paste")]
+#[test_case(|app| {
+    app.input_box.record_and_discard(TEXT_WITH_SKILL.into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+} ; "history")]
+fn a_reference_that_came_at_once_is_known(put: fn(&mut App)) {
+    let (_tmp, mut app, backend) = completion_app();
+    seed_skill(&backend, "review");
+    put(&mut app);
+    assert_eq!(app.input_box.buffer.value(), TEXT_WITH_SKILL);
+    assert!(!app.file_completion.is_active());
+    wait_for(
+        || {
+            app.hear_lines();
+            let _ = app.poll_at_ref_labels();
+            app.input_box
+                .at_ref_labels
+                .iter()
+                .any(|label| label == SKILL_LABEL)
+        },
+        "the labels of the references never came",
+    );
+}
+
 #[test]
 fn no_token_no_popup() {
     let (_tmp, mut app, _backend) = completion_app();

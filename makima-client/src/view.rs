@@ -257,6 +257,8 @@ pub struct Live {
     pub text: String,
     pub thinking: String,
     pub writer: Option<String>,
+    /// What its thoughts are called.
+    pub thinker: Option<String>,
     /// The names of calls that it writes.
     pub coming: Vec<String>,
     /// The provider failed, and is asked again.

@@ -14,6 +14,7 @@ use crate::{
     calls::{Calls, MADE_ROWS},
     connection::Call,
     journal::{Change, Journal, Piece},
+    live::LiveNames,
     view::{Item, MadeCall, Milestone, SessionPart, ToolState},
     writers::{Writer, Writers},
 };
@@ -192,15 +193,24 @@ impl Items {
         self.writers.changed(is_thinking);
     }
 
-    /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by).
-    pub(crate) fn live_writer(&mut self, journal: &Journal) -> Option<String> {
+    /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by). Both names are asked
+    /// for while it writes, so that what it wrote keeps them once it is saved.
+    pub(crate) fn live_writer(&mut self, journal: &Journal) -> LiveNames {
         let agent = self.agent(journal).to_owned();
-        let generation = journal.generation(&agent)?;
-        self.writers.name(Writer {
-            agent,
-            is_thinking: false,
-            generation,
-        })
+        let Some(generation) = journal.generation(&agent) else {
+            return LiveNames::default();
+        };
+        let mut name = |is_thinking| {
+            self.writers.name(Writer {
+                agent: agent.clone(),
+                is_thinking,
+                generation,
+            })
+        };
+        LiveNames {
+            answer: name(false),
+            thought: name(true),
+        }
     }
 
     /// As it is shown now.
@@ -772,14 +782,17 @@ pub(crate) mod tests {
         assert_eq!(session.texts(), ["a", "b"]);
     }
 
-    #[test]
-    fn whoever_wrote_is_named_once_the_name_is_there() {
-        const NAME: &str = "slow";
+    const NAME: &str = "slow";
+
+    fn config() -> Value {
         let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
             "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
-        let config =
-            json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
-        let mut session = Session::new([config, of(AGENT, "a"), of(AGENT, "b")]);
+        json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } })
+    }
+
+    #[test]
+    fn whoever_wrote_is_named_once_the_name_is_there() {
+        let mut session = Session::new([config(), of(AGENT, "a"), of(AGENT, "b")]);
         let writers = |session: &Session| {
             let writers = session.screen.0.iter().map(|item| match item {
                 Some(Item::Agent { writer, .. }) => writer.clone(),
@@ -814,11 +827,44 @@ pub(crate) mod tests {
         assert_eq!(session.step(), 2);
         let name = Some(NAME.to_owned());
         assert_eq!(writers(&session), [name.clone(), name.clone()]);
-        assert_eq!(session.items.live_writer(&session.journal), name);
+        assert_eq!(session.items.live_writer(&session.journal).answer, name);
         session.items.names_changed(false);
-        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
+        let asked = session.items.ask_writers(&session.journal);
+        let asked: Vec<bool> = asked.iter().map(|(writer, _)| writer.is_thinking).collect();
+        assert_eq!(asked, [false, true]);
         session.items.lost();
-        assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
+        assert_eq!(session.items.ask_writers(&session.journal).len(), 2);
+    }
+
+    /// Thoughts that were written with a name are saved with it, not with the one of nobody.
+    #[test]
+    fn what_was_written_keeps_its_names_once_it_is_saved() {
+        const THOUGHTS: &str = "slow[thinking]";
+        let mut session = Session::new([config(), of(AGENT, "a")]);
+        session.step();
+        session.items.live_writer(&session.journal);
+        for (writer, _) in session.items.ask_writers(&session.journal) {
+            let name = if writer.is_thinking { THOUGHTS } else { NAME };
+            session.items.named(writer, Some(name.to_owned()));
+        }
+        let names = LiveNames {
+            answer: Some(NAME.to_owned()),
+            thought: Some(THOUGHTS.to_owned()),
+        };
+        assert_eq!(session.items.live_writer(&session.journal), names);
+        let thought = json!({ "type": "thinking", "thinking": "hm" });
+        let answer = json!({ "type": "text", "text": "a" });
+        session.record([json!({ "t": "msg", "id": "m", "agent": AGENT,
+            "d": { "role": "assistant", "content": [thought, answer] } })]);
+        session.step();
+        let writers = session.screen.0.iter().map(|item| match item {
+            Some(Item::Thinking { writer, .. } | Item::Agent { writer, .. }) => writer.as_deref(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(
+            writers.collect::<Vec<_>>(),
+            [Some(NAME), Some(THOUGHTS), Some(NAME)]
+        );
     }
 
     #[test]
