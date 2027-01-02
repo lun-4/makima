@@ -290,7 +290,7 @@ jobs:
   # only users with write access to the repository can start.
   macos:
     name: Lint + Test (macOS)
-    needs: changes
+    needs: [changes, web]
     if: >-
       github.repository == 'lun-4/makima' &&
       github.event_name == 'push' &&
@@ -298,6 +298,8 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, sandboxed]
     permissions:
       contents: read
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     timeout-minutes: 60
     # One runner: a newer push to the same branch replaces the queued or
     # running job instead of waiting behind it.
@@ -306,6 +308,10 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -317,8 +323,8 @@ jobs:
       - run: just lint
       # The release workflow runs the full suite on macOS.
       - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-store-remote -p makima-match -p makima-lua -p makima-ui --lib --test integration
-      # ukai's daemons, workers and terminals. Those of the web client need the page and a Chrome, and are
-      # left out. macOS allows 256 open files, which some tests need more than. 64 at once starve each other
+      # ukai's daemons, workers and terminals. Those of the web client need a Chrome, and are left out.
+      # macOS allows 256 open files, which some tests need more than. 64 at once starve each other
       # until their hang guards fire, as on Linux.
       - run: |
           ulimit -n 65536

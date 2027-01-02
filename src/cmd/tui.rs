@@ -99,7 +99,7 @@ fn run_headless(
         eprintln!("warning: {warning}");
     }
     super::check_disallowed_tools(&cli, tools)?;
-    super::check_disallowed_servers(&stack.config.agent, tools, &cwd, &trust.project_config)?;
+    super::check_disallowed_servers(&stack.config, tools, &cwd, &trust.project_config)?;
     let sdk = cli.is_sdk_mode();
     let initial_prompt = if sdk {
         None
@@ -113,6 +113,7 @@ fn run_headless(
         cli,
         cwd,
         model: stack.model,
+        inherit_mcp: stack.config.plugins.inherits_mcp(),
         config: stack.config.agent,
         permissions_config: stack.config.permissions,
         timeouts,

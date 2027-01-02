@@ -265,7 +265,7 @@ fn asking(ask: &Ask) -> Asking {
                 })
             });
             match QuestionForm::new(&questions.collect(), from.as_deref()) {
-                Ok(form) => Asking::Question(form.without_feedback()),
+                Ok(form) => Asking::Question(form),
                 Err(error) => Asking::Other(error),
             }
         }
@@ -2143,14 +2143,22 @@ impl Beneath for Open {
 }
 
 fn answered(ask: String, action: QuestionAction) -> Option<SessionAction> {
-    let answers = match action {
+    let (answers, feedback) = match action {
         QuestionAction::Answered(answer) => {
-            Some(serde_json::from_value(answer["answers"].clone()).unwrap_or_default())
+            let answers = serde_json::from_value(answer["answers"].clone()).unwrap_or_default();
+            (
+                Some(answers),
+                answer["feedback"].as_str().map(str::to_owned),
+            )
         }
-        QuestionAction::Dismissed => None,
+        QuestionAction::Dismissed => (None, None),
         QuestionAction::Consumed | QuestionAction::Ignored => return None,
     };
-    Some(SessionAction::Answer { ask, answers })
+    Some(SessionAction::Answer {
+        ask,
+        answers,
+        feedback,
+    })
 }
 
 fn clicked(clicked: Clicked) -> SessionAction {

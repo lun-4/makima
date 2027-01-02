@@ -1495,8 +1495,12 @@ pub(crate) struct CompleteOf<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum HistoryOf<'a> {
-    InputHistory { limit: usize },
-    PushInputHistory { entry: &'a str, limit: usize },
+    #[serde(rename = "input_history")]
+    List { limit: usize },
+    #[serde(rename = "push_input_history")]
+    Push { entry: &'a str, limit: usize },
+    #[serde(rename = "remove_input_history")]
+    Remove { id: u64 },
 }
 
 // For what plugins show, and how agents are set up.
@@ -1695,7 +1699,7 @@ tagged! {
         },
         "session" => Session { request: SessionsAsk },
         "recall_prompt" => Recall { id: u64, listed: Vec<HistoryEntry> },
-        "prompt_removed" => PromptRemoved,
+        "prompt_removed" => PromptRemoved { id: u64 },
     }
 }
 
@@ -2364,13 +2368,18 @@ mod tests {
         assert_written(&complete, &expected);
         let limit = 9;
         assert_written(
-            &HistoryOf::InputHistory { limit },
+            &HistoryOf::List { limit },
             &StateGetParams::InputHistory { limit },
         );
         let entry = NAME.to_owned();
         assert_written(
-            &HistoryOf::PushInputHistory { entry: NAME, limit },
+            &HistoryOf::Push { entry: NAME, limit },
             &StateSetParams::PushInputHistory { entry, limit },
+        );
+        let id = 3;
+        assert_written(
+            &HistoryOf::Remove { id },
+            &StateSetParams::RemoveInputHistory { id },
         );
     }
 

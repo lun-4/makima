@@ -13,14 +13,40 @@ Write one for anything you keep explaining: how you cut a release, how you write
 
 ## Where skills live
 
-A skill is a directory with a `SKILL.md` inside. Makima looks for them every time the `skill` tool runs (and once at startup, to build the list). When two skills share a name, the one found last wins:
+A skill is a directory with a `SKILL.md` inside. Makima looks for them every time the `skill` tool runs (and once at startup, to build the list). It reads two groups of folders.
 
-1. The builtin skills (`makima-plugin-dev` and `skill-creator` when enabled, plus the hidden `init`)
-2. `~/.config/makima/skills/` (Windows: `%APPDATA%\makima\skills\`)
-3. `~/.claude/skills/`, `~/.config/opencode/skills/`, `~/.agents/skills/`
-4. In your project, walking from the current directory up to the `.git` root, at each step: `.makima/skills/`, `.claude/skills/`, `.opencode/skills/`, `.agents/skills/`
+Makima's own are always read, whatever your plugin settings say:
 
-So project skills beat personal ones, and a skill at the repo root beats one with the same name deeper down. The `.claude`, `.opencode` and `.agents` dirs are there so skills you already wrote for other agents keep working.
+- `~/.config/makima/skills/` (Windows: `%APPDATA%\makima\skills\`)
+- `~/.agents/skills/`
+- in your project, `.makima/skills/` and `.agents/skills/`
+
+`.agents/skills` is Makima's own, and it is shared with other agents that read it.
+
+The folders of other agents are there so skills you already wrote for them keep working:
+
+| Agent | In your home directory | In your project |
+|-------|------------------------|-----------------|
+| Claude Code | `~/.claude/skills/`, and its commands in `~/.claude/commands/` | `.claude/skills/`, `.claude/commands/` |
+| opencode | `~/.config/opencode/skills/` | `.opencode/skills/` |
+| oh-my-pi | `~/.omp/agent/skills/` | |
+| Codex | `~/.codex/skills/` | `.codex/skills/` |
+| Copilot | `~/.copilot/skills/` | `.github/skills/` |
+| Cursor | | `.cursor/skills/` |
+
+They are the `skills` kind of [`plugins.inherit`](/docs/inherit/#what-you-can-take), which is on by default. Turn it off, or turn the whole `inherit` plugin off, and Makima reads only its own folders:
+
+```lua
+makima.setup({ plugins = { inherit = { skills = false } } })
+```
+
+In the project, Makima looks in each folder from the current directory up to the `.git` root. When two skills share a name, this decides which one you get:
+
+1. Makima's own always win over those of other agents, wherever either of them is.
+2. Among Makima's own: a project skill beats `~/.agents/skills/`, which beats `~/.config/makima/skills/`, which beats a builtin skill of the same name.
+3. A skill at the repo root beats one with the same name deeper down.
+
+A plugin adds folders of its own by wrapping the `skill.dirs` slot, which returns `{ global = {...}, project = {...} }`. Makima's own win over those too.
 
 Only `SKILL.md` is read. If you want extra notes, put them in files next to it and link them from the body, like `./notes.md`.
 
@@ -45,7 +71,7 @@ description: Cut a tagged release and open the changelog PR
 3. Only tag after the user confirms.
 ```
 
-The frontmatter is optional. Without it, the directory name is the skill name and the whole file is the body. An empty body is skipped. The `description` is what the model reads when picking a skill, so make it specific.
+The `description` is required: it is what the model reads when picking a skill, so make it specific. `name` is optional, and without it the directory name is the skill name. A skill whose `description` is missing or empty, or whose `name` or `description` is not text, is skipped, and Makima tells you which file it was. The others load as usual. An empty body is skipped too.
 
 ## Keep a skill out of the model's list
 
