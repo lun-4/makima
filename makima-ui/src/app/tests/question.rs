@@ -397,6 +397,7 @@ fn wait_for_references(app: &mut App) {
     wait_for(
         || {
             app.hear_lines();
+            app.take_late_answers();
             let _ = app.file_completion.tick();
             app.file_completion.has_selectable()
         },

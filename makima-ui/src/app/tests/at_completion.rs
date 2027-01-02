@@ -1044,6 +1044,7 @@ fn mixed_list_includes_skills_subagents_and_models() {
     app.update(Msg::Key(key(KeyCode::Char('@'))));
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     let items = loop {
+        app.take_late_answers();
         let _ = app.file_completion.tick();
         let items = completion_match_items(&app);
         if ["skill", "subagent", "model"]

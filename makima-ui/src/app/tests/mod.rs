@@ -2676,6 +2676,8 @@ fn converge_completion(app: &mut App) {
     wait_for(
         || {
             app.hear_lines();
+            // Items that came after the popup opened are offered here, as the event loop does.
+            app.take_late_answers();
             let _ = app.file_completion.tick();
             let _ = app.command_palette.poll_arguments();
             if reference {
