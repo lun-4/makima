@@ -26,8 +26,8 @@ pub use actor::{
 };
 pub use agent::compaction::CompactionOutcome;
 pub use agent::{
-    Agent, AgentParams, AgentRunParams, History, HistorySnapshot, Instructions, LoadedInstructions,
-    RESTART_TOOL_INTERRUPTION, RunSettings, SharedMessages, UNAVAILABLE_RESULT,
+    Agent, AgentParams, AgentRunParams, BUDGET_SPENT, History, HistorySnapshot, Instructions,
+    LoadedInstructions, RESTART_TOOL_INTERRUPTION, RunSettings, SharedMessages, UNAVAILABLE_RESULT,
     USER_TOOL_INTERRUPTION, close_dangling_tool_calls, end_conversation_detached,
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };

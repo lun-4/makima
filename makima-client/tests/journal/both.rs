@@ -22,7 +22,7 @@ use makima_agent::{
     },
 };
 use makima_domain::id::{AgentId, MakimaId, RANDOM_BYTES, TurnId};
-use makima_json::from_str;
+use makima_json::{Spanned, from_str};
 use makima_providers::{ContentBlock, Message as Typed, TokenUsage};
 use makima_storage::calls::{CallOp, SavedCall};
 use makima_storage::plans::{PLAN_STATE_KEY, PlanSlot};
@@ -137,8 +137,9 @@ impl Client {
                 self.look(record);
                 let text = record.to_string();
                 let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
-                journal.read(&mut Out::default(), &text);
-                journal.save(&mut Out::default(), from_str(&text).unwrap());
+                let Spanned { it, raw } = from_str(&text).unwrap();
+                journal.save(&mut Out::default(), raw, &it);
+                journal.apply(&mut Out::default(), it);
             }
             JournalMessage::CaughtUp(head) => {
                 self.cursor.caught_up(head.log_version, head.next_ord);

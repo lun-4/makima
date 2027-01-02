@@ -317,6 +317,19 @@ impl<'json> Reader<'json> {
         }
     }
 
+    /// What comes next if it is a `T`. Else it is skipped, and there is nothing.
+    pub fn attempt<T: FromJson<'json>>(&mut self) -> Read<Option<T>> {
+        self.peek();
+        let (at, depth) = (self.at, self.depth);
+        match T::read(self) {
+            Ok(it) => Ok(Some(it)),
+            Err(_) => {
+                (self.at, self.depth) = (at, depth);
+                self.skip().map(|()| None)
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn fill<T: FromJson<'json>>(&mut self, place: &mut Option<T>) -> Read<()> {
         *place = Some(T::read(self)?);
@@ -349,6 +362,32 @@ impl<'json: 'a, 'a> FromJson<'json> for RawRef<'a> {
         let from = reader.at;
         reader.skip()?;
         Ok(Self(&reader.text[from..reader.at]))
+    }
+}
+
+/// A value with the JSON that it was read from, in one pass. Two are the same when their values are,
+/// however they were written.
+#[derive(Clone, Copy, Debug)]
+pub struct Spanned<'a, T> {
+    pub it: T,
+    pub raw: RawRef<'a>,
+}
+
+impl<T: PartialEq> PartialEq for Spanned<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.it == other.it
+    }
+}
+
+impl<T: Eq> Eq for Spanned<'_, T> {}
+
+impl<'json: 'a, 'a, T: FromJson<'json>> FromJson<'json> for Spanned<'a, T> {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        reader.peek();
+        let from = reader.at;
+        let it = T::read(reader)?;
+        let raw = RawRef(&reader.text[from..reader.at]);
+        Ok(Self { it, raw })
     }
 }
 
@@ -454,18 +493,18 @@ macro_rules! record {
 /// `Unknown`, for all that the table does not have. Fields are as in [`record!`].
 #[macro_export]
 macro_rules! tagged {
-    ($(#[$meta:meta])* $vis:vis enum $name:ident by $tag:literal {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident $(<$life:lifetime>)? by $tag:literal {
         $($(#[$about:meta])* $text:literal => $variant:ident
             $({ $($field:ident $(= $key:literal)?: $type:ty $(= $default:ident)?),* $(,)? })?
         ),* $(,)?
     }) => {
         $(#[$meta])*
-        $vis enum $name {
+        $vis enum $name $(<$life>)? {
             $($(#[$about])* $variant $({ $($field: $type),* })?,)*
             Unknown,
         }
 
-        impl<'json> $crate::FromJson<'json> for $name {
+        impl<'json $(: $life, $life)?> $crate::FromJson<'json> for $name $(<$life>)? {
             fn read(reader: &mut $crate::Reader<'json>) -> $crate::Read<Self> {
                 let tag = reader.tag($tag)?;
                 $(if tag == $text {
@@ -796,6 +835,41 @@ mod tests {
     #[test_case("[]", None ; "no_object")]
     fn a_tag_says_what_it_is(text: &str, expected: Option<Shape>) {
         assert_eq!(from_str(text).ok(), expected);
+    }
+
+    tagged! {
+        #[derive(Debug, PartialEq)]
+        enum Said<'a> by "kind" {
+            "words" => Words { words: Spanned<'a, Vec<String>> },
+        }
+    }
+
+    #[test]
+    fn a_value_keeps_the_text_that_it_was_read_from() {
+        let text = r#"{"kind":"words","words": [ "a","b\n" ] }"#;
+        let Ok(Said::Words { words }) = from_str(text) else {
+            panic!("not read");
+        };
+        assert_eq!(words.it, ["a", "b\n"]);
+        assert_eq!(words.raw.text(), r#"[ "a","b\n" ]"#);
+    }
+
+    #[test_case("[true, 1, false]", vec![Some(true), None, Some(false)] ; "what_is_no_bool_is_skipped")]
+    #[test_case(r#"[[true, 2], true]"#, vec![None, Some(true)] ; "also_in_depth")]
+    fn an_attempt_skips_what_does_not_fit(text: &str, expected: Vec<Option<bool>>) {
+        let mut found = Vec::new();
+        let mut reader = Reader {
+            text,
+            at: 0,
+            depth: 0,
+        };
+        reader
+            .array(&mut |reader| {
+                found.push(reader.attempt()?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(found, expected);
     }
 
     #[test]

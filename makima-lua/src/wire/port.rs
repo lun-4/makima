@@ -39,7 +39,7 @@ use super::convert::{
 };
 use super::host::OpenSaves;
 use super::patience::{PATIENCE, Unanswered, wait};
-use super::session::{SessionClient, Subscribing};
+use super::session::{Following, SessionClient, Subscribing};
 use super::session_call::SessionCall;
 use super::splash::{SplashCall, SplashFeed};
 use super::views::{FrontendSession, encode_views};
@@ -98,9 +98,9 @@ impl WireRoute {
         self.modes.load_full()
     }
 
-    async fn subscribe(&self, session_id: String) -> Result<SessionClient, String> {
+    fn follow(&self, session_id: String) -> Following {
         let subscription = NEXT_SUBSCRIPTION.fetch_add(1, Ordering::Relaxed);
-        SessionClient::over_wire(Arc::clone(&self.queue), session_id, subscription).await
+        SessionClient::over_wire(Arc::clone(&self.queue), session_id, subscription)
     }
 
     fn show_splash(&self, show: SplashShow) -> Option<SplashFeed> {
@@ -531,7 +531,15 @@ impl LuaPort {
     /// Follows a session that the worker has open. Resolves once the client
     /// has all of its journal.
     pub async fn subscribe(&self, session_id: String) -> Result<SessionClient, String> {
-        self.route.subscribe(session_id).await
+        let Following { client, replayed } = self.follow(session_id);
+        replayed.wait().await?;
+        Ok(client)
+    }
+
+    /// Follows a session that the worker has open, and has its journal come to
+    /// the client while the worker reads it out.
+    pub fn follow(&self, session_id: String) -> Following {
+        self.route.follow(session_id)
     }
 
     /// Lets plugins resume what an opened session had saved.

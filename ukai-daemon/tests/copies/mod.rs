@@ -354,8 +354,11 @@ impl Puppet {
         let entry = Directory::new(node)
             .write(id, Body::Project(project), &key, 1)
             .unwrap();
+        let kind = Directory::new(node)
+            .write(Key::Kind, Body::Kind { client_only: false }, &key, 1)
+            .unwrap();
         for line in [
-            json!({ "type": "hello", "version": PEER_VERSION, "name": "puppet", "secret": secret_of(&ticket(client)), "contracts": contracts }),
+            json!({ "type": "hello", "version": PEER_VERSION, "name": "puppet", "secret": secret_of(&ticket(client)), "contracts": contracts, "kind": kind }),
             json!({ "type": "welcome" }),
             json!({ "type": "entries", "entries": [entry] }),
         ] {

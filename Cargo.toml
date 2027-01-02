@@ -179,7 +179,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.10", default-features = false }
-ed25519-dalek = "3"
+# Without the tables that make signing fast, which iroh takes on machines: the page signs once.
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 # Exact: nodes of one mesh must speak the same wire protocol.
 iroh = "=1.7.0"
 iroh-mdns-address-lookup = "=0.6.1"

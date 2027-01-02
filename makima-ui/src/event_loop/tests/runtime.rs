@@ -45,6 +45,9 @@ fn load_memory_is_released_once_when_the_restore_ended(still_draws: bool) {
             runtime
         },
         |event_loop| {
+            // What the restore asked is answered after the first frame.
+            let _ = event_loop.sessions[0].handles.events.sync().recv();
+            event_loop.sessions[0].app.hear_lines();
             event_loop.sessions[0].poll_restoring();
             event_loop.publish_views();
             restoring.store(still_draws, Ordering::Relaxed);

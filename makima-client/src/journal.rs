@@ -24,9 +24,12 @@ use crate::{
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
         JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
-        Record, Thinking, TurnAsk, TurnOutcome, cost_of,
+        Record, Thinking, TurnAsk, TurnOutcome, cost_of, shown,
     },
 };
+
+#[cfg(any(test, feature = "saved"))]
+use makima_json::RawRef;
 
 #[cfg(any(test, feature = "saved"))]
 use crate::saved::Saved;
@@ -712,10 +715,10 @@ impl Journal {
         self.saved.as_deref()
     }
 
-    /// Keeps what else is in a record.
-    pub(crate) fn save(&mut self, out: &mut Out, record: Raw) {
+    /// Keeps what else is in a record, which was written as {raw}.
+    pub(crate) fn save(&mut self, out: &mut Out, raw: RawRef<'_>, record: &Maybe<Record<'_>>) {
         if let Some(saved) = &mut self.saved {
-            saved.read(out, record);
+            saved.heard(out, raw, record);
         }
     }
 
@@ -1217,28 +1220,38 @@ impl Journal {
         self.apply(out, Maybe(from_str(record).ok()))
     }
 
-    pub(crate) fn apply(&mut self, out: &mut Out, record: Maybe<Record>) -> Change {
+    pub(crate) fn apply(&mut self, out: &mut Out, record: Maybe<Record<'_>>) -> Change {
         let mut change = Change::default();
         self.take(out, record, &mut change);
         change
     }
 
-    fn take(&mut self, out: &mut Out, record: Maybe<Record>, change: &mut Change) {
+    fn take(&mut self, out: &mut Out, record: Maybe<Record<'_>>, change: &mut Change) {
         let Maybe(Some(record)) = record else {
             return out.log(UNREADABLE.to_owned());
         };
+        let unreadable = |out: &mut Out| out.log(UNREADABLE.to_owned());
         match record {
             Record::Group { records } => {
                 for record in records {
                     self.take(out, record, change);
                 }
             }
-            Record::Agent { agent } => self.meet(agent),
+            Record::Agent { agent } => self.meet(agent.it),
             Record::Message { id, agent, message } => {
+                let Maybe(Some(message)) = message.it else {
+                    return unreadable(out);
+                };
                 let agent = self.speaker(agent);
                 self.say(&agent, id, message, change);
             }
             Record::Input { state, messages } => {
+                let messages = messages
+                    .into_iter()
+                    .map(|(id, said)| Some((id, said.it.0?)));
+                let Some(messages) = messages.collect::<Option<Vec<_>>>() else {
+                    return unreadable(out);
+                };
                 let Some(agent) = state.agent else {
                     return;
                 };
@@ -1251,6 +1264,11 @@ impl Journal {
                 ids,
                 messages,
             } => {
+                let messages = messages.unwrap_or_default().into_iter();
+                let Some(messages) = messages.map(|said| said.it.0).collect::<Option<Vec<_>>>()
+                else {
+                    return unreadable(out);
+                };
                 let conversation = self.of(&agent);
                 conversation.failure = None;
                 let is_known = |id: &&String| conversation.known.contains_key(*id);
@@ -1308,7 +1326,12 @@ impl Journal {
                 target,
                 note_id,
                 note,
+                ..
             } => {
+                let Some(note_id) = note_id else {
+                    return unreadable(out);
+                };
+                let note = note.unwrap_or_default();
                 change.went_back.push(agent.clone());
                 let has_milestones = self.has_milestones();
                 let conversation = self.of(&agent);
@@ -1330,6 +1353,9 @@ impl Journal {
                 change.turned.push(agent);
             }
             Record::Post { posted } => {
+                let Maybe(Some(posted)) = posted else {
+                    return unreadable(out);
+                };
                 let agent = self.speaker(posted.agent);
                 let Post {
                     text,
@@ -1350,36 +1376,52 @@ impl Journal {
                         .add_behind(&posted.after_message, vec![piece], Kind::Record);
                 change.kept.extend(kept.map(|kept| (agent, kept)));
             }
-            Record::State { state } => match (state.agent, state.change) {
-                (_, StateChange::Plugin { key, value }) if key == PLANS => {
-                    let plans = value.and_then(|plans| from_str(plans.text()).ok());
-                    self.plans = plans.unwrap_or_default();
+            Record::State { state } => {
+                let now = state.change.and_then(|Maybe(now)| now);
+                let Some(now) = now.and_then(|now| now.it.for_conversations()) else {
+                    return unreadable(out);
+                };
+                match (state.agent, now) {
+                    (_, StateChange::Plugin { key, value }) if key == PLANS => {
+                        let plans = value.and_then(|plans| from_str(plans.text()).ok());
+                        self.plans = plans.unwrap_or_default();
+                    }
+                    (Some(agent), now) => self.stand(agent, state.generation, now, change),
+                    (None, _) => {}
                 }
-                (Some(agent), now) => self.stand(agent, state.generation, now, change),
-                (None, _) => {}
-            },
-            Record::Out { call } => {
+            }
+            Record::Out { call, .. } => {
                 self.ended.insert(call.clone());
                 change.calls.push(call);
             }
-            Record::Call { id, op } => match op {
-                CallOp::Opened {
+            Record::Call { id, op } => match op.it {
+                Maybe(None) => unreadable(out),
+                Maybe(Some(CallOp::Opened {
                     parent,
                     tool,
                     summary,
                     children,
-                } => {
-                    if children.as_deref() == Some(MADE_IS_RESULT) {
+                })) => {
+                    let (Some(Some(tool)), Some(summary)) = (shown(tool), shown(summary)) else {
+                        return unreadable(out);
+                    };
+                    if children.0.as_deref() == Some(MADE_IS_RESULT) {
                         self.showing_made.insert(id.clone());
                     }
+                    let summary = summary.unwrap_or_default();
                     self.open_call(id, parent, (tool, summary), change);
                 }
-                CallOp::Ended {
+                Maybe(Some(CallOp::Ended {
                     is_error,
                     annotation,
                     usage,
                     output,
-                } => {
+                })) => {
+                    let (Some(is_error), Some(annotation), Some(usage)) =
+                        (shown(is_error), shown(annotation), shown(usage))
+                    else {
+                        return unreadable(out);
+                    };
                     let end = End {
                         annotation,
                         usage,
@@ -1387,20 +1429,21 @@ impl Journal {
                     };
                     self.ends.insert(id.clone(), end);
                     if let Some(made) = self.made.get_mut(&id) {
-                        made.has_failed = Some(is_error);
+                        made.has_failed = Some(is_error.unwrap_or_default());
                         change.calls.push(made.by.clone());
                     }
                     self.ended.insert(id.clone());
                     change.calls.push(id);
                 }
-                CallOp::Unknown => {}
+                Maybe(Some(CallOp::Unknown)) => {}
             },
             Record::Title { title } => self.title = Some(title),
-            Record::Usage { models } => self.cost = cost_of(&models),
+            Record::Usage { models, .. } => self.cost = cost_of(&models),
             Record::Meta {
                 title,
                 context_size,
                 models,
+                ..
             } => {
                 self.title = title.filter(|title| title != NO_TITLE);
                 self.cost = cost_of(&models);
@@ -1410,11 +1453,11 @@ impl Journal {
                     self.context_size = context_size.unwrap_or_default();
                 }
             }
-            Record::Unknown => {}
+            Record::Header { .. } | Record::History | Record::Draft { .. } | Record::Unknown => {}
         }
     }
 
-    fn stand(&mut self, agent: String, generation: u64, now: StateChange, change: &mut Change) {
+    fn stand(&mut self, agent: String, generation: u64, now: StateChange<'_>, change: &mut Change) {
         if matches!(
             now,
             StateChange::Admitted { .. } | StateChange::TurnInput { .. }
@@ -2228,6 +2271,21 @@ mod tests {
         let of_a_call = message("1", "user", json!([outcome, picture]));
         let of_the_user = message("2", "user", json!([picture]));
         assert_eq!(words(&journal([of_a_call, of_the_user]), ROOT), ["user:+1"]);
+    }
+
+    /// What only the conversations show cannot keep the rest of the session from being read.
+    #[test_case(json!("3 tokens"), Some(Some("3 tokens")) ; "as_it_is_written")]
+    #[test_case(json!({ "tokens": 3 }), None ; "in_another_shape")]
+    fn the_usage_of_a_call_is_shown(usage: Value, expected: Option<Option<&str>>) {
+        let call = |op: Value| json!({ "t": "call", "id": "c", "d": op });
+        let journal = journal([
+            call(json!({ "op": "opened", "tool": SHELL })),
+            call(json!({ "op": "ended", "usage": usage })),
+            text("1", ASSISTANT, "after"),
+        ]);
+        let shown = journal.end("c").map(|end| end.usage.as_deref());
+        assert_eq!(shown, expected);
+        assert_eq!(words(&journal, ROOT), ["agent:after"]);
     }
 
     #[test]

@@ -10,15 +10,15 @@ use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelId, ModelPolicy};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
-    OpenedSession, SessionClient, ToastReader,
+    BarReader, CloseReason, Following, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
+    OpenedSession, ToastReader,
 };
 
 use crate::agent::RuntimeChannels;
 #[cfg(test)]
 use crate::agent::live::LiveSession;
-use crate::app::App;
 use crate::app::outbox::Outbox;
+use crate::app::{App, Mode};
 use crate::command_runtime::CommandRuntime;
 use crate::components::arg_completion::ThemeCompletion;
 use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
@@ -54,7 +54,7 @@ pub(super) struct TabCtx {
 /// A session this client follows, before it has a tab.
 struct Followed {
     opened: OpenedSession,
-    client: SessionClient,
+    following: Following,
 }
 
 /// What a worker has to tell when it starts.
@@ -176,25 +176,25 @@ impl TabCtx {
     ) -> Result<Box<SessionRuntime>, Refusal> {
         let id = opened.session_id;
         let port = self.lua_event_handle.clone();
-        let attached = match self.follow(opened).await {
-            // Reading a long transcript takes a while, so it is done here.
-            Ok(followed) => smol::unblock(move || self.runtime(followed)).await,
-            Err(error) => Err(eyre!(error)),
-        };
+        let followed = self.follow(opened);
+        // Reading a long journal takes a while, so it is done here, while the worker reads it out.
+        let attached = smol::unblock(move || self.runtime(followed)).await;
         attached.map(Box::new).map_err(|error| {
             drop(port.close_session(id, CloseReason::Unused));
             error.to_string().into()
         })
     }
 
-    async fn follow(&self, opened: OpenedSession) -> Result<Followed, String> {
-        let port = &self.lua_event_handle;
-        let client = port.subscribe(opened.session_id.to_string()).await?;
-        Ok(Followed { opened, client })
+    fn follow(&self, opened: OpenedSession) -> Followed {
+        let following = self.lua_event_handle.follow(opened.session_id.to_string());
+        Followed { opened, following }
     }
 
     fn runtime(&self, followed: Followed) -> Result<SessionRuntime> {
-        let Followed { opened, client } = followed;
+        let Followed {
+            opened,
+            following: Following { client, replayed },
+        } = followed;
         let OpenedSession {
             session_id,
             root,
@@ -203,12 +203,13 @@ impl TabCtx {
             warnings,
             lease: _,
         } = opened;
-        let outbox = Outbox::of(&client);
+        let outbox = Outbox::replayed(&client, &replayed).map_err(|error| eyre!(error))?;
         let saved = outbox.saved();
         if saved.is_unread() {
             return Err(eyre!(UNREAD_ERR));
         }
         let config = outbox.config(root).ok_or_else(|| eyre!(NO_CONFIG_ERR))?;
+        let resumed = !App::is_blank_as(saved, Mode::from(&config.mode));
         let mut app = App::prepare(
             config,
             &self.config,
@@ -235,14 +236,16 @@ impl TabCtx {
             #[cfg(test)]
             live: LiveSession::of(self.host(), session_id),
         };
+        // Before the saved parts are shown, so that their calls are left to the restore.
+        if resumed {
+            app.hold_draft();
+        }
         handles.apply_to_app(&mut app, outbox);
-        let resumed = !app.is_blank();
         Ok(SessionRuntime::new(
             session_id,
             self.clone(),
             app,
             handles,
-            resumed,
             warnings,
         ))
     }

@@ -501,12 +501,6 @@ impl Daemon {
         self.threads.clone()
     }
 
-    /// Whether the directory began anew without the machines and phones that were in it.
-    #[must_use]
-    pub fn has_lost_others(&self) -> bool {
-        self.shared.state.has_lost_others
-    }
-
     /// This machine's node id.
     #[must_use]
     pub fn node(&self) -> String {
@@ -817,8 +811,8 @@ fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
     let state = &shared.state;
     let let_in = || {
         let token = generate_token();
-        let added = state.add_device_token(&token, state.node)?;
-        Ok(added.then_some(token))
+        state.add_browser(&token)?;
+        Ok(Some(token))
     };
     let answer = shared.logins.redeem(code, (state.now)(), let_in);
     answer.unwrap_or(Ok(None))
@@ -875,11 +869,7 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
         let trusted_device = || {
             let device = shared.state.device_of(token)?;
             // A browser of this machine has no other door than its own.
-            let is_welcome = |node: &NodeId| {
-                (door == Door::Browser || *node != shared.state.node)
-                    && shared.state.directory().trusts(*node)
-            };
-            Ok(device.filter(is_welcome))
+            Ok(device.filter(|_| door == Door::Browser))
         };
         match let_device_in(&shared.clients, trusted_device) {
             Ok(Some((node, connection))) => (node, Some(connection)),
