@@ -3,6 +3,8 @@
 use makima_domain::id::AgentId;
 use serde::{Deserialize, Serialize};
 
+use crate::ui::BuiltinAction;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyCode {
@@ -49,6 +51,27 @@ pub struct KeymapEntry {
     /// Wakes a dormant agent on screen before the key runs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub wakes_agent: bool,
+    #[serde(default, skip_serializing_if = "KeymapRhs::is_callback")]
+    pub rhs: KeymapRhs,
+}
+
+/// What a key of a plugin does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KeymapRhs {
+    /// Calls the function of the plugin, see [`KeymapPress`].
+    #[default]
+    Callback,
+    /// Runs a built-in action, which then leaves its default key.
+    Action { action: BuiltinAction },
+    /// Takes the built-in default off the key, and does nothing.
+    Released,
+}
+
+impl KeymapRhs {
+    fn is_callback(&self) -> bool {
+        *self == Self::Callback
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -646,10 +646,25 @@ fn set_window_title(
 /// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 /// `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
 /// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
-/// `"history_prev"`, `"history_next"`. The thinking actions affect the
-/// focused chat's transcript. The history actions replace the input with the
-/// prompt sent before or after the one it shows, like the up and down arrows
-/// from the first and last line.
+/// `"history_prev"`, `"history_next"`, `"move_to_background"`,
+/// `"scroll_half_up"`, `"scroll_half_down"`, `"scroll_top"`,
+/// `"defer_input"`, `"toggle_mode"`, `"copy_prompt"`, `"cut_prompt"`,
+/// `"delete_word"`, `"kill_line"`, `"line_start"`, `"line_end"`, `"undo"`,
+/// `"paste_image"`.
+/// The thinking actions affect the focused chat's transcript. The history
+/// actions replace the input with the prompt sent before or after the one it
+/// shows, like the up and down arrows from the first and last line.
+///
+/// `copy_prompt` puts the whole prompt on the clipboard, wherever the cursor
+/// is. `cut_prompt` does the same and then empties the prompt, but only when
+/// the copy worked, so nothing is lost. Both do nothing on an empty prompt.
+/// `toggle_mode` switches between the modes, as Shift+Tab does. The editing
+/// actions (`delete_word` to `undo`) act on the prompt. `paste_image` puts
+/// the image on the clipboard into the prompt, when the model takes images.
+///
+/// Most actions have a default key. To move one to another key, bind its
+/// name with `makima.keymap.set`, and read its key with
+/// `makima.keymap.chord`.
 ///
 /// The menu actions open the menu next to `opts.anchor`, one of your
 /// `makima.ui.bar` items. When that item is not on screen, or you name

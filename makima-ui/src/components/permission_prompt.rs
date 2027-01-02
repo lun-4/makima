@@ -11,12 +11,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use makima_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use makima_config::ToolKey;
 use makima_domain::id::{AgentId, MakimaId};
-use makima_lua::AnswerKey;
+use makima_lua::{AnswerKey, BuiltinAction};
 
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
-use crate::components::keybindings::key;
+use crate::components::keybindings;
 use crate::components::scrollbar::saturating_u16;
 use crate::components::truncate::{self, drawn_width};
 use crate::text_buffer::TextBuffer;
@@ -62,7 +62,7 @@ const HINT_DENY_ROW: &[(&str, &str)] = &[
     ("d", "Deny-always (project)"),
     ("D", "Deny-always (all)"),
 ];
-const HINT_DEFER_ROW: &[(&str, &str)] = &[(key::DEFER_INPUT.label, "defer, keep typing")];
+const DEFER_DESC: &str = "defer, keep typing";
 
 const CONFIRM_ALLOW_PROJECT_HINTS: &[(&str, &str)] = &[
     ("Enter / y", "Confirm allow-always (project)"),
@@ -108,14 +108,18 @@ enum HintAction {
 
 #[derive(Debug, Clone)]
 struct HintCell {
-    key: &'static str,
+    key: Cow<'static, str>,
     desc: &'static str,
     action: HintAction,
 }
 
 impl HintCell {
-    fn new(key: &'static str, desc: &'static str, action: HintAction) -> Self {
-        Self { key, desc, action }
+    fn new(key: impl Into<Cow<'static, str>>, desc: &'static str, action: HintAction) -> Self {
+        Self {
+            key: key.into(),
+            desc,
+            action,
+        }
     }
 }
 
@@ -487,15 +491,14 @@ impl PermissionPrompt {
                     HintAction::Esc,
                 ),
             ]],
-            PromptState::Normal => vec![
-                hint_cells(HINT_ALLOW_ROW),
-                hint_cells(HINT_DENY_ROW),
-                vec![HintCell::new(
-                    HINT_DEFER_ROW[0].0,
-                    HINT_DEFER_ROW[0].1,
-                    HintAction::Defer,
-                )],
-            ],
+            PromptState::Normal => {
+                let defer = keybindings::key_of(BuiltinAction::DeferInput)
+                    .map(|key| vec![HintCell::new(key, DEFER_DESC, HintAction::Defer)]);
+                [hint_cells(HINT_ALLOW_ROW), hint_cells(HINT_DENY_ROW)]
+                    .into_iter()
+                    .chain(defer)
+                    .collect()
+            }
         }
     }
 

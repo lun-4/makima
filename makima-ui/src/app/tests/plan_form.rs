@@ -738,7 +738,7 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     ready_root_plan(&mut app, "test-plan.md");
     let original = app.root_config().model.id.clone();
     let persisted_model = makima_storage::model::read_model(&app.storage());
-    let recents = makima_storage::model::read_recents(&app.storage());
+    let recents = makima_storage::model::stored_recents(&app.storage()).unwrap();
     let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap();
     let actions = if row {
         for _ in 0..3 {
@@ -765,7 +765,10 @@ fn plan_model_picker_stages_without_switching(row: bool) {
         makima_storage::model::read_model(&app.storage()),
         persisted_model
     );
-    assert_eq!(makima_storage::model::read_recents(&app.storage()), recents);
+    assert_eq!(
+        makima_storage::model::stored_recents(&app.storage()).unwrap(),
+        recents
+    );
     assert_eq!(
         serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap(),
         prefs

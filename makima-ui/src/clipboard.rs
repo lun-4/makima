@@ -9,23 +9,69 @@ pub enum CopyResult {
 }
 
 pub struct ClipboardState {
-    native: Option<Clipboard>,
+    backend: Backend,
+}
+
+enum Backend {
+    System(Option<Clipboard>),
+    /// Keeps what it was given, or fails with the error it holds.
+    #[cfg(test)]
+    Stub {
+        copied: Vec<String>,
+        error: Option<&'static str>,
+    },
 }
 
 impl ClipboardState {
     pub fn new() -> Self {
         Self {
-            native: Clipboard::new().ok(),
+            backend: Backend::System(Clipboard::new().ok()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stub(error: Option<&'static str>) -> Self {
+        Self {
+            backend: Backend::Stub {
+                copied: Vec::new(),
+                error,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copied(&self) -> &[String] {
+        match &self.backend {
+            Backend::Stub { copied, .. } => copied,
+            Backend::System(_) => &[],
         }
     }
 
     pub fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
-        Self::copy_text_impl(
-            text,
-            terminal::supports_osc52(),
-            |t| self.copy_native(t),
-            terminal::copy_to_clipboard,
-        )
+        match &mut self.backend {
+            Backend::System(native) => Self::copy_text_impl(
+                text,
+                terminal::supports_osc52(),
+                |t| Self::copy_native(native, t),
+                terminal::copy_to_clipboard,
+            ),
+            #[cfg(test)]
+            Backend::Stub { copied, error } => {
+                let error = *error;
+                Self::copy_text_impl(
+                    text,
+                    false,
+                    |t| match error {
+                        Some(error) => Err(error.to_owned()),
+                        None => {
+                            copied.push(t.to_owned());
+                            Ok(())
+                        }
+                    },
+                    |_| Err(error.unwrap_or_default().to_owned()),
+                )
+            }
+        }
     }
 
     fn copy_text_impl<F, G>(
@@ -56,8 +102,8 @@ impl ClipboardState {
         }
     }
 
-    fn copy_native(&mut self, text: &str) -> Result<(), String> {
-        let Some(clipboard) = &mut self.native else {
+    fn copy_native(native: &mut Option<Clipboard>, text: &str) -> Result<(), String> {
+        let Some(clipboard) = native else {
             return Err("native clipboard unavailable".into());
         };
 

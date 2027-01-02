@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
+use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use makima_domain::{LockExt, ModelId};
 use makima_protocol::method::{
     FILES_COMPLETE, FILES_EXIST, MODELS_CATALOG, RequestMethod, SESSION_CLOSE, SESSION_DELETE,
     SESSION_GIVE, SESSION_LIST, SESSION_OPEN, SESSION_RETITLE, SHUTDOWN, STATE_GET, STATE_SET,
@@ -224,23 +224,8 @@ impl LuaPort {
     ) -> impl Future<Output = Result<Vec<HistoryEntry>, Refusal>> + Send + 'static + use<> {
         let read = self.ask_host::<STATE_GET>(&StateGetParams::InputHistory { limit });
         async move {
-            match read.await? {
-                StateValue::InputHistory { entries } => Ok(stored_prompts(entries)),
-                StateValue::RecentModels { .. } => Err(OTHER_STATE.into()),
-            }
-        }
-    }
-
-    /// Newest first.
-    pub fn recent_models(
-        &self,
-    ) -> impl Future<Output = Result<Vec<ModelId>, Refusal>> + Send + 'static + use<> {
-        let read = self.ask_host::<STATE_GET>(&StateGetParams::RecentModels);
-        async move {
-            match read.await? {
-                StateValue::RecentModels { models } => Ok(models),
-                StateValue::InputHistory { .. } => Err(OTHER_STATE.into()),
-            }
+            let StateValue::InputHistory { entries } = read.await?;
+            Ok(stored_prompts(entries))
         }
     }
 

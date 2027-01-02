@@ -10,8 +10,8 @@ use super::key::{terminal_key, wire_key};
 use super::line::{snapshot_line, span_style, wire_line, wire_style};
 use crate::{
     BarEntry, BarItem, BarRow, BarScope, BarSide, BarSnapshot, BarSpan, BarSpanKind, BarTruncate,
-    HintSnapshot, KeymapEntry, KeymapSnapshot, ToastEntry, ToastEvent, ToastScope, ToastSnapshot,
-    ToastSpec,
+    HintSnapshot, KeymapEntry, KeymapRhs, KeymapSnapshot, ToastEntry, ToastEvent, ToastScope,
+    ToastSnapshot, ToastSpec,
 };
 use crossterm::event::KeyEvent;
 
@@ -359,6 +359,7 @@ impl From<&KeymapSnapshot> for key::KeymapSnapshot {
                         plugin,
                         id,
                         wakes_agent,
+                        rhs,
                     } = entry;
                     Some(key::KeymapEntry {
                         id: *id,
@@ -366,6 +367,7 @@ impl From<&KeymapSnapshot> for key::KeymapSnapshot {
                         desc: desc.clone(),
                         plugin: plugin.to_string(),
                         wakes_agent: *wakes_agent,
+                        rhs: (*rhs).into(),
                     })
                 })
                 .collect(),
@@ -390,6 +392,7 @@ impl From<key::KeymapSnapshot> for KeymapSnapshot {
                         desc,
                         plugin,
                         wakes_agent,
+                        rhs,
                     } = entry;
                     let pressed = terminal_key(key);
                     KeymapEntry {
@@ -399,10 +402,33 @@ impl From<key::KeymapSnapshot> for KeymapSnapshot {
                         plugin: plugin.into(),
                         id,
                         wakes_agent,
+                        rhs: rhs.into(),
                     }
                 })
                 .collect(),
             generation,
+        }
+    }
+}
+
+impl From<KeymapRhs> for key::KeymapRhs {
+    fn from(rhs: KeymapRhs) -> Self {
+        match rhs {
+            KeymapRhs::Callback => Self::Callback,
+            KeymapRhs::Action(action) => Self::Action {
+                action: action.into(),
+            },
+            KeymapRhs::Released => Self::Released,
+        }
+    }
+}
+
+impl From<key::KeymapRhs> for KeymapRhs {
+    fn from(rhs: key::KeymapRhs) -> Self {
+        match rhs {
+            key::KeymapRhs::Callback => Self::Callback,
+            key::KeymapRhs::Action { action } => Self::Action(action.into()),
+            key::KeymapRhs::Released => Self::Released,
         }
     }
 }

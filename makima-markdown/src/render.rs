@@ -13,6 +13,7 @@ use makima_highlight::{CodeHighlighter, StyledSegment, TAB_SPACES};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::nested::{Nested, holds_document};
 use crate::table::{Align, Column, TableRow, border_width, constrain_widths, draw, natural_widths};
 use crate::{
     Block, Cell, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind, code_lines, parse,
@@ -260,6 +261,7 @@ impl Renderer {
             width,
             wrap_paragraphs: self.wrap_paragraphs,
             depth: 0,
+            documents: 0,
         };
 
         for block in &blocks {
@@ -279,6 +281,8 @@ struct RenderCtx<'a> {
     wrap_paragraphs: bool,
     /// How many quotes and list items are around what is drawn.
     depth: usize,
+    /// How many documents in code blocks are around what is drawn.
+    documents: usize,
 }
 
 struct RenderState<'a> {
@@ -364,6 +368,14 @@ fn render_block(
                 spans: vec![rule],
             });
         }
+        Block::Code {
+            fence: Some(fence),
+            code,
+        } if holds_document(&ctx.text[fence.clone()], ctx.documents) => {
+            ensure_blank_line(lines);
+            render_nested(code, lines, state, ctx);
+            ensure_blank_line(lines);
+        }
         Block::Code { fence, code } => {
             ensure_blank_line(lines);
             let fence = fence.clone().map_or("", |fence| &ctx.text[fence]);
@@ -406,20 +418,65 @@ fn render_block(
                 width,
                 wrap_paragraphs: false,
                 depth: ctx.depth + 1,
+                documents: ctx.documents,
             };
             let mut quoted = Vec::new();
             for block in blocks {
                 render_block(block, &mut quoted, state, &ctx);
             }
             finalize_lines(&mut quoted);
+            let bar = Bar {
+                style: StyleToken::QuoteBar,
+                source: Source::Marker {
+                    depth: ctx.depth - 1,
+                    start: None,
+                },
+            };
             lines.extend(
                 quoted
                     .into_iter()
                     .skip_while(Line::is_blank)
-                    .flat_map(|line| quote_line(line, width as usize, ctx.depth - 1)),
+                    .flat_map(|line| bar.draw(line, width as usize)),
             );
         }
     }
+}
+
+/// Markdown in a code block, drawn as a document behind the bar of the code. The
+/// document counts as one more container around what it holds.
+fn render_nested(
+    code: &[Range<usize>],
+    lines: &mut Vec<Line>,
+    state: &mut RenderState<'_>,
+    ctx: &RenderCtx<'_>,
+) {
+    let nested = Nested::new(ctx.text, code);
+    let width = ctx.width.saturating_sub(CODE_BAR.width() as u16);
+    let inner_ctx = RenderCtx {
+        text: &nested.text,
+        width,
+        wrap_paragraphs: false,
+        depth: ctx.depth + 1,
+        documents: ctx.documents + 1,
+    };
+    let mut document = Vec::new();
+    for block in &parse(&nested.text) {
+        render_block(block, &mut document, state, &inner_ctx);
+    }
+    finalize_lines(&mut document);
+    for span in document.iter_mut().flat_map(|line| &mut line.spans) {
+        span.source = nested.outer_source(&span.source);
+    }
+    let bar = Bar {
+        style: StyleToken::CodeBar,
+        source: Source::None,
+    };
+    lines.extend(
+        document
+            .into_iter()
+            .skip_while(Line::is_blank)
+            .flat_map(|line| bar.draw(line, width as usize)),
+    );
 }
 
 /// Tabs are drawn as blanks, so a run of them is a span of its own.
@@ -479,6 +536,7 @@ fn render_item(
         width: ctx.width.saturating_sub(indent as u16),
         wrap_paragraphs: ctx.wrap_paragraphs,
         depth: ctx.depth + 1,
+        documents: ctx.documents,
     };
     let mut item = Vec::new();
     for block in blocks {
@@ -578,53 +636,62 @@ fn inline_spans(line: &InlineLine, ctx: &RenderCtx<'_>, style: &StyleToken) -> V
     spans
 }
 
-/// Draws the bar of one quote level in front of `line`, wrapping it if needed.
-///
-/// As in code, only continuation rows open with `CODE_BAR_WRAP`, which is how
-/// copying rejoins them. A space swallowed at the break goes in the last column
-/// of the gutter, styled as text, so that copying keeps it.
-fn quote_line(mut line: Line, width: usize, depth: usize) -> Vec<Line> {
-    let blank = |text: &str| Span::new(text, StyleToken::QuoteBar);
-    let bar = |text: &str| blank(text).with_source(Source::Marker { depth, start: None });
-    if width == 0 || line.width() <= width {
-        if line.is_bar_continuation() {
-            line.spans.splice(0..0, [bar(CODE_BAR_WRAP), blank(" ")]);
-        } else {
-            line.spans.insert(0, bar(CODE_BAR));
+/// The bar in front of a quote or a nested document. The blanks beside it are drawn as
+/// those of a quote whatever the bar, so that copying drops them.
+struct Bar {
+    style: StyleToken,
+    source: Source,
+}
+
+impl Bar {
+    /// Draws the bar in front of `line`, wrapping it if needed.
+    ///
+    /// As in code, only continuation rows open with `CODE_BAR_WRAP`, which is how
+    /// copying rejoins them. A space swallowed at the break goes in the last column
+    /// of the gutter, styled as text, so that copying keeps it.
+    fn draw(&self, mut line: Line, width: usize) -> Vec<Line> {
+        let blank = |text: &str| Span::new(text, StyleToken::QuoteBar);
+        let bar = |text: &str| Span::new(text, self.style.clone()).with_source(self.source.clone());
+        if width == 0 || line.width() <= width {
+            if line.is_bar_continuation() {
+                line.spans.splice(0..0, [bar(CODE_BAR_WRAP), blank(" ")]);
+            } else {
+                line.spans.insert(0, bar(CODE_BAR));
+            }
+            return vec![line];
         }
-        return vec![line];
-    }
 
-    let markers = line
-        .spans
-        .iter()
-        .take_while(|s| s.style == StyleToken::ListMarker)
-        .count();
-    let mut markers: Vec<Span> = line.spans.drain(..markers).collect();
-    if spans_width(&markers) >= width {
-        line.spans.splice(0..0, markers.drain(..));
-    }
-    let indent = " ".repeat(spans_width(&markers));
-    let width = width - indent.len();
+        let markers = line
+            .spans
+            .iter()
+            .take_while(|s| s.style == StyleToken::ListMarker)
+            .count();
+        let mut markers: Vec<Span> = line.spans.drain(..markers).collect();
+        if spans_width(&markers) >= width {
+            line.spans.splice(0..0, markers.drain(..));
+        }
+        let indent = " ".repeat(spans_width(&markers));
+        let width = width - indent.len();
 
-    let mut rows = Vec::new();
-    let mut spans: Vec<Span> = iter::once(bar(CODE_BAR)).chain(markers).collect();
-    let mut start = (0, 0);
-    while let Some((end, next)) = row_end(&line.spans, start, width) {
-        spans.extend(clip_spans(&line.spans, start..end));
-        rows.push(Line {
-            kind: line.kind.clone(),
-            spans,
-        });
-        let last_column = if next > end {
-            Span::new(" ", StyleToken::Text)
-        } else {
-            blank(" ")
-        };
-        spans = vec![bar(CODE_BAR_WRAP), blank(&indent), last_column];
-        start = next;
+        let mut rows = Vec::new();
+        let mut spans: Vec<Span> = iter::once(bar(CODE_BAR)).chain(markers).collect();
+        let mut start = (0, 0);
+        while let Some((end, next)) = row_end(&line.spans, start, width) {
+            spans.extend(clip_spans(&line.spans, start..end));
+            rows.push(Line {
+                kind: line.kind.clone(),
+                spans,
+            });
+            let last_column = if next > end {
+                Span::new(" ", StyleToken::Text)
+            } else {
+                blank(" ")
+            };
+            spans = vec![bar(CODE_BAR_WRAP), blank(&indent), last_column];
+            start = next;
+        }
+        rows
     }
-    rows
 }
 
 /// Where the row that starts at `start` ends, and where the next one starts. `None` if no text
@@ -1546,6 +1613,36 @@ mod tests {
         assert_eq!(lines_text(&render(text, 12)), expected);
     }
 
+    #[test_case("```md\n# A `b`\n\n- c\n```", &["", "│ A b", "│ ", "│ • c"]; "heading_and_list")]
+    #[test_case("```markdown\none two three\n```", &["", "│ one two", "│ three"]; "wrapped_text")]
+    #[test_case("````md\n```rs\na\n```\n````", &["", "│ │ a"]; "code_in_the_document")]
+    #[test_case("> ```md\n> *a*\n> ```", &["│ │ a"]; "in_a_quote")]
+    #[test_case("- ```md\n  a\n  b\n  ```", &["• ", "  │ a", "  │ b"]; "in_a_list")]
+    fn nested_markdown_layout(text: &str, expected: &[&str]) {
+        assert_eq!(lines_text(&render(text, 12)), expected);
+    }
+
+    #[test]
+    fn documents_in_code_blocks_nest_only_so_deep() {
+        use crate::nested::MAX_DOCUMENTS;
+        let text = format!("{}x", "```md\n".repeat(MAX_DOCUMENTS + 2));
+        let rows = lines_text(&render(&text, 0));
+        let bars = CODE_BAR.repeat(MAX_DOCUMENTS + 1);
+        assert_eq!(rows.last(), Some(&format!("{bars}x")), "{rows:?}");
+    }
+
+    #[test]
+    fn nested_markdown_keeps_its_styles() {
+        let lines = render("```md\n**a** `b` [c](d)\n```", TEST_WIDTH);
+        assert_eq!(find_span(&lines, "│").unwrap().style, StyleToken::CodeBar);
+        assert_eq!(find_span(&lines, "a").unwrap().emphasis, Emphasis::BOLD);
+        assert_eq!(
+            find_span(&lines, "b").unwrap().style,
+            StyleToken::InlineCode
+        );
+        assert_eq!(find_span(&lines, "c").unwrap().style, StyleToken::Link);
+    }
+
     #[test_case("a\n|b|\n|-|", &["a", "", "╭───╮", "│ b │", "╰───╯"]; "header_only")]
     #[test_case("|a|\n|-|\nb\nc", &["", "╭───╮", "│ a │", "╰───╯", "", "b", "c"]; "text_below")]
     #[test_case("|a|\n|-|\n|[b](c)|", &["", "╭───────╮", "│ a     │", "├───────┤", "│ b (c) │", "╰───────╯"]; "link")]
@@ -1595,6 +1692,7 @@ mod tests {
     #[test_case("a\n---\nb\n===\nc"; "underlines")]
     #[test_case("> a\n> - b\n>\n> c\n\nd"; "quote")]
     #[test_case("<a>\n- b\n\n[c]: d\n\n**e** f"; "tags_and_definitions")]
+    #[test_case("````md\n# a\n- b\n```rs\nc\n```\ne\n````\n\nd"; "nested_markdown")]
     fn finished_lines_keep_their_look_while_streaming(text: &str) {
         let mut streamer = Renderer::streaming();
         let mut shown: Vec<Line> = Vec::new();

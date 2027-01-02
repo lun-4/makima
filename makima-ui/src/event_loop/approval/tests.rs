@@ -32,7 +32,7 @@ use makima_providers::{
     ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
 };
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
-use makima_storage::model::{read_model, read_recents};
+use makima_storage::model::{read_model, stored_recents};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_lock;
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
@@ -457,7 +457,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         let child_before = child.snapshot();
         assert!(matches!(child_before.status, ActorStatus::Running(_)));
         let history = actor.committed_history();
-        let recent = read_recents(&event_loop.ctx.storage);
+        let recent = stored_recents(&event_loop.ctx.storage).unwrap();
         let saved = saved_defaults(event_loop);
         let run = event_loop.sessions[index].app.run_id;
         let config = actor.effective_config().unwrap();
@@ -473,7 +473,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         assert_eq!(child.snapshot().active_turn, child_before.active_turn);
         assert_eq!(child.snapshot().lifecycle, child_before.lifecycle);
         assert!(Arc::ptr_eq(&history, &actor.committed_history()));
-        assert_eq!(read_recents(&event_loop.ctx.storage), recent);
+        assert_eq!(stored_recents(&event_loop.ctx.storage).unwrap(), recent);
         assert_eq!(saved_defaults(event_loop), saved);
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Plan);
         assert_eq!(
@@ -850,7 +850,7 @@ fn managed_child_approval(
         stage_with_picker(event_loop, index);
         let history = child.committed_history();
         let defaults = saved_defaults(event_loop);
-        let recents = read_recents(&event_loop.ctx.storage);
+        let recents = stored_recents(&event_loop.ctx.storage).unwrap();
         if matches!(&failure, Some((_, ChildApprovalFailure::Unsupported))) {
             let prepare = preparer(&event_loop.ctx);
             set_preparer(
@@ -984,7 +984,7 @@ fn managed_child_approval(
             ));
             assert!(Arc::ptr_eq(&root_history, &root_actor.committed_history()));
             assert_eq!(saved_defaults(event_loop), defaults);
-            assert_eq!(read_recents(&event_loop.ctx.storage), recents);
+            assert_eq!(stored_recents(&event_loop.ctx.storage).unwrap(), recents);
             assert!(requests.is_empty());
             shutdown_manager(&manager);
             return;
@@ -1695,14 +1695,14 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         stage_with_picker(event_loop, index);
         let original_id = event_loop.sessions[index].id();
         let saved = saved_defaults(event_loop);
-        let recents = read_recents(&event_loop.ctx.storage);
+        let recents = stored_recents(&event_loop.ctx.storage).unwrap();
         let preparation = hold_preparation(event_loop);
         approve(event_loop, index, fresh);
         approve(event_loop, index, fresh);
         preparation.entered();
         assert!(requests.is_empty());
         assert_eq!(event_loop.sessions[index].id(), original_id);
-        assert_eq!(read_recents(&event_loop.ctx.storage), recents);
+        assert_eq!(stored_recents(&event_loop.ctx.storage).unwrap(), recents);
         assert_eq!(saved_defaults(event_loop), saved);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.id,
@@ -1739,7 +1739,8 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         );
         let storage = event_loop.ctx.storage.clone();
         smol::block_on(poll_until(RECENT_MODEL_TIMEOUT, || {
-            (read_recents(&storage).first() == Some(&model_id(TARGET_MODEL))).then_some(())
+            (stored_recents(&storage).unwrap().first() == Some(&model_id(TARGET_MODEL)))
+                .then_some(())
         }))
         .expect(RECENT_MODEL_NEVER_STORED);
         let saved = saved_defaults(event_loop);

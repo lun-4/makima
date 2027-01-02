@@ -56,8 +56,7 @@ local function render_content(content, path, ctx)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
 
-  local ext = path:match("%.([^%.]+)$") or "md"
-  if not view:set_highlight(content, ext) then
+  if not view:set_document(content, path) then
     view:append_text(content)
   end
   view:finish()
@@ -179,9 +178,18 @@ makima.api.register_tool({
     return table.concat(parts, " ")
   end,
 
-  restore = function(input, output, _is_error, ctx)
-    local content = (input.command == "write" and input.content) or output
-    return render_content(content, input.path or "memory.md", ctx)
+  -- Only a note is drawn as its file; errors, lists, notes read by tag and the
+  -- like stay as written.
+  restore = function(input, output, is_error, ctx)
+    local by_tag = input.tags ~= nil and input.tags ~= "" and (type(input.tags) ~= "table" or #input.tags > 0)
+    if not is_error and type(input.path) == "string" and input.path ~= "" then
+      if input.command == "write" and input.content then
+        return render_content(input.content, input.path, ctx)
+      elseif input.command == "read" and not by_tag then
+        return render_content(output, input.path, ctx)
+      end
+    end
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "other"))
   end,
 
   mutable_path = function(input, ctx)

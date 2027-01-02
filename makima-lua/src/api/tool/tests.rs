@@ -594,6 +594,21 @@ fn output_limits_parse_preview_and_zero_per_tool_limits() {
 }
 
 #[test]
+fn output_limits_keep_the_state_for_restore() {
+    let lua = Lua::new();
+    let reply = lua.create_table().unwrap();
+    reply.set("llm_output", "body").unwrap();
+    reply
+        .set("output_limits", lua.create_table().unwrap())
+        .unwrap();
+    reply.set("state", true).unwrap();
+    let parsed = reply_from_lua(&lua, &LuaValue::Table(reply));
+    assert!(parsed.result.is_ok(), "{:?}", parsed.result);
+    assert!(parsed.output_limits.is_some());
+    assert_eq!(parsed.state, Some(Value::Bool(true)));
+}
+
+#[test]
 fn output_limits_require_plain_llm_text_without_sidecar_fields() {
     let lua = Lua::new();
     let cases = [
@@ -601,7 +616,6 @@ fn output_limits_require_plain_llm_text_without_sidecar_fields() {
             "format",
             LuaValue::String(lua.create_string(LUA_FORMAT_MARKDOWN).unwrap()),
         ),
-        ("state", LuaValue::Boolean(true)),
         ("instructions", LuaValue::Boolean(true)),
         ("image", LuaValue::Boolean(true)),
         (

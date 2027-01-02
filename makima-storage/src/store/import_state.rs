@@ -321,7 +321,7 @@ mod tests {
 
     use super::*;
     use crate::input_history;
-    use crate::model::{read_model, read_recents};
+    use crate::model::{read_model, stored_recents};
     use crate::sessions::read_prefs;
     use crate::store::contract::history_texts;
     use crate::store::{Store, uninstall};
@@ -448,7 +448,7 @@ mod tests {
     }
 
     fn holds_recents(dir: &StateDir) {
-        assert_eq!(read_recents(dir), [gpt_oss(), sonnet()]);
+        assert_eq!(stored_recents(dir).unwrap(), [gpt_oss(), sonnet()]);
     }
 
     fn holds_history(dir: &StateDir) {

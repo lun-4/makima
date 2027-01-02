@@ -233,26 +233,48 @@ local question_tool
 makima.api.register_tool = function(spec)
   question_tool = spec
 end
+-- The agent's slot, which the ctx of these runs cannot reach.
+local kept = {}
+makima.state.register = function()
+  return {
+    get = function()
+      return kept.draft
+    end,
+    set = function(_, _, value)
+      kept.draft = value
+      return value, 1
+    end,
+    delete = function()
+      kept.draft = nil
+      return nil, 1
+    end,
+  }
+end
 load_plugin()
 
 local FEEDBACK = "Do not start yet.\nShow me the plan first."
+local DISMISSED_OUTPUT = "(question dismissed by user)"
 
 -- Runs the tool with {reply}, the JSON that a client answers the form with, and
 -- restores its card from the saved state. Returns the output for the model, the
--- live card and the restored one.
-local function run_question_tool(reply)
+-- live card, the restored one and the questions that the form got.
+local OTHER_QUESTIONS = { { question = "C?", header = "c", options = { { label = "c1" } } } }
+
+local function run_question_tool(reply, questions)
   local input = {
-    questions = {
+    questions = questions or {
       { question = "A?", header = "a", options = { { label = "a1" }, { label = "a2" } } },
       { question = "B?", header = "b", options = { { label = "b1" }, { label = "b2" } } },
     },
   }
+  local asked
   local ctx = {
     tool_output_lines = function() end,
     question_mode = function()
       return "elicitation"
     end,
-    ask = function()
+    ask = function(_, questions)
+      asked = makima.json.decode(makima.json.encode(questions))
       return makima.json.decode(makima.json.encode(reply))
     end,
   }
@@ -277,7 +299,7 @@ local function run_question_tool(reply)
     question_tool.restore(input, output, false, ctx)
     restored = card()
   end)
-  return output, live, restored
+  return output, live, restored, asked
 end
 
 case("feedback_reaches_the_model_and_the_card_only_when_given", function()
@@ -301,6 +323,31 @@ case("feedback_reaches_the_model_and_the_card_only_when_given", function()
     eq(live:match("\n\nFeedback.*$"), c.card)
     eq(restored, live, "a restored card must look like the live one")
   end
+end)
+
+case("a_dismissed_form_keeps_what_was_entered_and_offers_it_again", function()
+  kept.draft = nil
+  local dismissal = { dismissed = true, answers = { { "a2" }, {} }, feedback = FEEDBACK }
+  local output, live, restored = run_question_tool(dismissal)
+  eq(output, DISMISSED_OUTPUT, "the model gets no answers the user did not send")
+  assert(live:find("Dismissed by user", 1, true) and live:find("✓ a2", 1, true), live)
+  eq(restored, live, "a restored card must look like the live one")
+
+  local _, _, _, asked = run_question_tool({ dismissed = true })
+  eq(makima.json.encode(asked[1].draft), '["a2"]', "the same questions begin with the draft")
+  eq(asked[1].draft_feedback, FEEDBACK, "and with its feedback")
+  run_question_tool({ answers = { { "c1" } } }, OTHER_QUESTIONS)
+  local _, _, _, still = run_question_tool({ answers = { { "a1" }, { "b1" } } })
+  eq(makima.json.encode(still[1].draft), '["a2"]', "neither answerless clients nor other questions use it up")
+  local _, _, _, again = run_question_tool({ answers = { { "a1" }, { "b1" } } })
+  eq(again[1].draft, nil, "an answer uses the draft up")
+end)
+
+case("a_draft_that_was_emptied_is_gone", function()
+  kept.draft = nil
+  run_question_tool({ dismissed = true, answers = { { "a2" }, {} } })
+  run_question_tool({ dismissed = true, answers = { {}, {} } })
+  eq(kept.draft, nil)
 end)
 
 if #failures > 0 then

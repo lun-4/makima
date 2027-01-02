@@ -8,7 +8,6 @@ use makima_agent::permissions::{PermissionManager, PermissionSnapshot};
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::{AgentActorHandle, AgentConfig};
 use makima_config::UiConfig;
-use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_lua::{
     BarReader, HintReader, KeymapReader, LuaPort, McpReader, ShownConfig, ToastReader,
@@ -77,7 +76,6 @@ impl App {
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
         lua_event_handle: LuaPort,
-        model_policy: Arc<ModelPolicy>,
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
     ) -> Self {
@@ -127,7 +125,6 @@ impl App {
             ui_config,
             input_history_size,
             lua_event_handle,
-            model_policy,
             theme_provider,
             command_runtime,
         )
@@ -144,10 +141,6 @@ impl App {
 
     pub(crate) fn wait_for_stored_state(&mut self) {
         self.input_box.wait_for_history();
-        if let Some(stored) = &self.stored_recents {
-            let recents = stored.recv().expect("stored recent models");
-            self.adopt_recents(recents);
-        }
     }
 
     pub(crate) fn notices(&self) -> &[Notice] {

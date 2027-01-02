@@ -28,7 +28,7 @@
 //! `append_rows` calls `needs_space()` to decide.
 
 use std::cmp::Ordering;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::time::Instant;
 
 use ratatui::buffer::{Buffer, Cell};
@@ -502,20 +502,47 @@ fn is_quote_bar(cell: &Cell, bar: Style) -> bool {
         && cell.modifier.contains(bar.add_modifier)
 }
 
-pub(crate) fn strip_code_bar_prefix(cell: &Cell, out: &mut String, line_start: usize) -> usize {
-    if cell.style().fg != theme::current().code_gutter.fg || cell.symbol() != "│" {
-        return 0;
-    }
-    let line = &out[line_start..];
-    let prefix_len = if line.starts_with(CODE_BAR) {
-        CODE_BAR.len()
-    } else if line.starts_with(CODE_BAR_WRAP) {
-        CODE_BAR_WRAP.len()
-    } else {
-        return 0;
+fn is_code_bar(cell: &Cell, symbol: &str, bar: Style) -> bool {
+    cell.symbol() == symbol && cell.style().fg == bar.fg && cell.modifier.contains(bar.add_modifier)
+}
+
+/// The bars of quotes, code and nested documents in front of the text of a row, and
+/// whether one of code is among them. Those of code count only where the row is copied
+/// from its start.
+///
+/// The bar of code takes a blank after it where a line starts, `CODE_BAR`, and none
+/// where it goes on, `CODE_BAR_WRAP`: a blank there is the code's own. The blanks beside
+/// the bar of a nested document are drawn as those of a quote.
+fn bar_columns(
+    buf: &Buffer,
+    row: u16,
+    columns: RangeInclusive<u16>,
+    opens_row: bool,
+    is_new_line: bool,
+) -> (u16, bool) {
+    let (quote_bar, code_bar) = {
+        let theme = theme::current();
+        (theme.quote_bar(), theme.code_bar())
     };
-    out.drain(line_start..line_start + prefix_len);
-    prefix_len
+    let (start, end) = columns.into_inner();
+    let mut col = start;
+    let mut has_code = false;
+    while col <= end {
+        let cell = &buf[(col, row)];
+        if is_quote_bar(cell, quote_bar) {
+            col += 1;
+        } else if opens_row && is_code_bar(cell, CODE_BAR_WRAP, code_bar) {
+            has_code = true;
+            col += 1;
+            let blank = &CODE_BAR[CODE_BAR_WRAP.len()..];
+            if is_new_line && col <= end && is_code_bar(&buf[(col, row)], blank, code_bar) {
+                col += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    (col - start, has_code)
 }
 
 /// What [`append_rows`] hands to itself when one block of text is copied in
@@ -547,16 +574,15 @@ pub(crate) fn append_rows(
     let right = area.right().saturating_sub(1);
     let row_start = rows.start.max(area.y);
     let row_end = rows.end.min(area.bottom());
-    let quote_bar = theme::current().quote_bar();
     for row in row_start..row_end {
         let rel_row = u32::from(row - top);
         let is_new_line = breaks.is_line_start(rel_row);
 
         let (mut col_start, col_end) = col_range(ss, area.x, right, row);
         let opens_row = col_start == area.x;
-        while col_start <= col_end && is_quote_bar(&buf[(col_start, row)], quote_bar) {
-            col_start += 1;
-        }
+        let (bars, has_code_bar) =
+            bar_columns(buf, row, col_start..=col_end, opens_row, is_new_line);
+        col_start += bars;
         let line_start = out.len();
         // Wide chars (CJK, emoji) leave continuation cells with " "; skip them.
         // An empty column range copies nothing from this row, so there is no
@@ -577,12 +603,6 @@ pub(crate) fn append_rows(
             skip_next = w.saturating_sub(1);
         }
 
-        let stripped = if opens_row && col_start <= col_end {
-            strip_code_bar_prefix(&buf[(col_start, row)], out, line_start)
-        } else {
-            0
-        };
-
         let trimmed_len = out[line_start..].trim_end().len() + line_start;
         out.truncate(trimmed_len);
         let has_content = out.len() > line_start;
@@ -599,7 +619,7 @@ pub(crate) fn append_rows(
                 carry.pending_newlines = 0;
                 out.insert(line_start, '\n');
             }
-        } else if has_content && !is_first_row && stripped == 0 && breaks.needs_space(rel_row) {
+        } else if has_content && !is_first_row && !has_code_bar && breaks.needs_space(rel_row) {
             out.insert(line_start, ' ');
         }
     }
@@ -881,10 +901,10 @@ mod tests {
     fn code_bar_buffer() -> (Buffer, Rect) {
         let area = Rect::new(0, 0, 20, 2);
         let mut buf = Buffer::empty(area);
-        let code_bar_style = theme::current().code_gutter;
-        buf.set_string(0, 0, "│", code_bar_style);
+        let code_bar_style = theme::current().code_bar();
+        buf.set_string(0, 0, CODE_BAR, code_bar_style);
         buf.set_string(2, 0, "fn main() {}        ", Style::default());
-        buf.set_string(0, 1, "│", code_bar_style);
+        buf.set_string(0, 1, CODE_BAR, code_bar_style);
         buf.set_string(2, 1, "let x = 1;          ", Style::default());
         (buf, area)
     }
@@ -930,7 +950,7 @@ mod tests {
     fn strips_code_bar_wrap_prefix() {
         let area = Rect::new(0, 0, 12, 1);
         let mut buf = Buffer::empty(area);
-        let code_bar_style = theme::current().code_gutter;
+        let code_bar_style = theme::current().code_bar();
         buf.set_string(0, 0, "│", code_bar_style);
         buf.set_string(1, 0, "continued  ", Style::default());
         let region = ContentRegion {
@@ -1022,10 +1042,10 @@ mod tests {
     fn code_wrap_continuation_no_space() {
         let area = Rect::new(0, 0, 20, 2);
         let mut buf = Buffer::empty(area);
-        let code_style = theme::current().code_gutter;
-        buf.set_string(0, 0, "│", code_style);
+        let code_style = theme::current().code_bar();
+        buf.set_string(0, 0, CODE_BAR, code_style);
         buf.set_string(2, 0, "long_variable_na", Style::default());
-        buf.set_string(0, 1, "│", code_style);
+        buf.set_string(0, 1, CODE_BAR_WRAP, code_style);
         buf.set_string(1, 1, "me_here         ", Style::default());
         let breaks = LineBreaks::from_heights([2].iter().copied());
         let region = ContentRegion {
@@ -1035,6 +1055,24 @@ mod tests {
         };
         let text = extract_selected_text(&buf, &ss(0, 0, 1, 19), &[region]);
         assert_eq!(text, "long_variable_name_here");
+    }
+
+    #[test]
+    fn continued_code_keeps_the_blank_after_its_bar() {
+        let area = Rect::new(0, 0, 12, 2);
+        let mut buf = Buffer::empty(area);
+        let code_style = theme::current().code_bar();
+        buf.set_string(0, 0, CODE_BAR, code_style);
+        buf.set_string(2, 0, "let x =", Style::default());
+        buf.set_string(0, 1, CODE_BAR_WRAP, code_style);
+        buf.set_string(1, 1, " 1;", Style::default());
+        let region = ContentRegion {
+            area,
+            line_breaks: LineBreaks::from_heights([2].into_iter()),
+            ..Default::default()
+        };
+        let text = extract_selected_text(&buf, &ss(0, 0, 1, 11), &[region]);
+        assert_eq!(text, "let x = 1;");
     }
 
     #[test]

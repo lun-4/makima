@@ -39,6 +39,20 @@ mirror_enum!(
         ResumeAutoScroll,
         HistoryPrev,
         HistoryNext,
+        MoveToBackground,
+        ScrollHalfUp,
+        ScrollHalfDown,
+        ScrollTop,
+        DeferInput,
+        ToggleMode,
+        CopyPrompt,
+        CutPrompt,
+        DeleteWord,
+        KillLine,
+        LineStart,
+        LineEnd,
+        Undo,
+        PasteImage,
     }
 );
 

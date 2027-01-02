@@ -26,7 +26,6 @@ mod views;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
-use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -52,7 +51,7 @@ use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
 use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
-use crate::components::keybindings::key;
+use crate::components::keybindings::{self, Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
@@ -98,19 +97,18 @@ use makima_client::Drafts;
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
+use makima_domain::LockExt;
 use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_domain::id::MakimaId;
-use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
-    BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
+    BarSnapshot, Bound, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
     FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
     NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
     ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
-    normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -130,7 +128,6 @@ use ratatui::layout::{Position, Rect};
 const YOLO_ENABLED: &str = "YOLO mode enabled";
 const YOLO_DISABLED: &str = "YOLO mode disabled";
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
-const RECENT_NOT_SAVED: &str = "recent model not saved";
 const SUBAGENT_IDLE_STATUS: Status = Status::Idle;
 #[cfg(test)]
 use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
@@ -163,6 +160,8 @@ const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 const FLASH_COPIED: &str = "Copied selection";
+pub(crate) const FLASH_PROMPT_COPIED: &str = "Copied prompt";
+pub(crate) const COPY_FAILED_PREFIX: &str = "Copy failed: ";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const ESC_HINT_KEY: &str = "esc_hint";
@@ -371,6 +370,8 @@ pub struct App {
     pub(super) screen: SessionScreen,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
+    /// The `@`-labels asked for after a paste or a recall, in the context they were asked in.
+    asked_at_ref_labels: Option<(CompletionCtx, flume::Receiver<Vec<ItemSpec>>)>,
     asks: Asks,
     /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
@@ -391,15 +392,12 @@ pub struct App {
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
-    /// The stored recent models while they load off the UI thread.
-    stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
     fixture: tests::Fixture,
     pub(crate) phase: Phase,
     pub(crate) ui_config: UiConfig,
-    pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: LuaPort,
     tool_filter: ToolFilter,
     pub(super) keymap_reader: KeymapReader,
@@ -427,6 +425,12 @@ struct SavedPlan {
     entry: Option<PlanEntry>,
 }
 
+fn has_tagged_at_token(text: &str) -> bool {
+    makima_lua::parse_at_tokens(text)
+        .iter()
+        .any(|token| !token.prefix.is_empty())
+}
+
 /// Many terminals paste the end of a line as a carriage return.
 pub fn pasted_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
@@ -448,7 +452,6 @@ impl App {
         ui_config: UiConfig,
         input_history_size: usize,
         lua_event_handle: LuaPort,
-        model_policy: Arc<ModelPolicy>,
         theme_provider: Arc<dyn ThemesProvider>,
         command_runtime: Arc<CommandRuntime>,
     ) -> color_eyre::Result<Self> {
@@ -461,20 +464,13 @@ impl App {
             ui_config.max_input_lines,
         );
         let (history_tx, stored_history) = flume::bounded(1);
-        let (recents_tx, stored_recents) = flume::bounded(1);
         let history = lua_event_handle.input_history(input_history_size);
-        let recents = lua_event_handle.recent_models();
         smol::spawn(async move {
             let entries = history.await.unwrap_or_else(|refusal| {
                 tracing::warn!(error = refusal.message, "input history starts empty");
                 Vec::new()
             });
             let _ = history_tx.send(InputHistory::new(entries, input_history_size));
-            let recents = recents.await.unwrap_or_else(|refusal| {
-                tracing::warn!(error = refusal.message, "recent models start over");
-                Vec::new()
-            });
-            let _ = recents_tx.send(recents);
         })
         .detach();
         input_box.connect(lua_event_handle.clone(), stored_history);
@@ -536,6 +532,7 @@ impl App {
             screen: SessionScreen::default(),
             clipboard: ClipboardState::new(),
             last_esc: None,
+            asked_at_ref_labels: None,
             asks: Asks::default(),
             pending_bell: false,
             reset: Reset::None,
@@ -548,13 +545,11 @@ impl App {
             changed_at: None,
             drafts: Drafts::default(),
             image_paste_rx: vec![],
-            stored_recents: Some(stored_recents),
             trust_grant: None,
             #[cfg(test)]
             fixture: tests::Fixture::new(command_runtime),
             phase: Phase::default(),
             ui_config,
-            model_policy: Arc::clone(&model_policy),
             lua_event_handle,
             hints: Watch::seeded(hint_reader.load_full()),
             bar: Watch::seeded(bar_reader.load_full()),
@@ -910,57 +905,6 @@ impl App {
             && self.loaded_chat == key
     }
 
-    /// Puts `model` first in the picker now and has the worker store it.
-    pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
-        let recents = iter::once(model.clone())
-            .chain(self.model_picker.recents().iter().cloned())
-            .collect();
-        self.set_recents(recents);
-        let model = model.clone();
-        self.lua_event_handle
-            .save_state(StateSetParams::PushRecentModel { model }, RECENT_NOT_SAVED);
-    }
-
-    /// Shows `recents`, newest first, without repeats or models the policy
-    /// forbids.
-    fn set_recents(&mut self, recents: Vec<ModelId>) {
-        let mut seen = HashSet::new();
-        let recents = recents
-            .into_iter()
-            .filter(|model| self.model_policy.allows(model) && seen.insert(model.clone()))
-            .take(makima_storage::model::MAX_RECENTS)
-            .collect();
-        self.model_picker.set_recents(recents);
-        self.command_palette.refresh_model_arguments();
-    }
-
-    /// Applies the input history and recent models once they load off the
-    /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker or `/model` popup
-    /// repaints itself.
-    fn poll_stored_state(&mut self) {
-        self.input_box.poll_history();
-        if let Some(stored) = self
-            .stored_recents
-            .as_ref()
-            .and_then(|stored| stored.try_recv().ok())
-        {
-            self.adopt_recents(stored);
-        }
-    }
-
-    fn adopt_recents(&mut self, stored: Vec<ModelId>) {
-        self.stored_recents = None;
-        let recents = self
-            .model_picker
-            .recents()
-            .iter()
-            .cloned()
-            .chain(stored)
-            .collect();
-        self.set_recents(recents);
-    }
-
     /// Hands {notice} about this session to `makima.notify`. Some failures
     /// surface nowhere else and a notice is gone within seconds, so it is
     /// mirrored to the log as well.
@@ -983,10 +927,21 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: &str) {
+        self.copy_flashing(text, FLASH_COPIED);
+    }
+
+    /// Whether {text} is on the clipboard now, which {copied} says.
+    fn copy_flashing(&mut self, text: &str, copied: &'static str) -> bool {
         match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.notify(Notice::info(FLASH_COPIED)),
-            Err(error) => self.notify(Notice::error(format!("Copy failed: {error}"))),
+            Ok(CopyResult::Noop) => false,
+            Ok(CopyResult::Copied) => {
+                self.notify(Notice::info(copied));
+                true
+            }
+            Err(error) => {
+                self.notify(Notice::error(format!("{COPY_FAILED_PREFIX}{error}")));
+                false
+            }
         }
     }
 
@@ -1219,7 +1174,11 @@ impl App {
         let answer = self
             .question
             .as_mut()
-            .and_then(|question| act(&mut question.form).into_answer());
+            .and_then(|question| match act(&mut question.form) {
+                QuestionAction::Answered(answer) => Some(answer),
+                QuestionAction::Dismissed => Some(question.form.dismissal()),
+                QuestionAction::Consumed | QuestionAction::Ignored => None,
+            });
         if let Some(answer) = answer
             && let Some(question) = self.question.take()
         {
@@ -1364,7 +1323,7 @@ impl App {
                 vec![]
             }
             PickerId::Task => {
-                if key::TASKS.matches(key) {
+                if keybindings::is_key_of(BuiltinAction::Tasks, key) {
                     self.task_picker.close();
                     return vec![];
                 }
@@ -1714,10 +1673,7 @@ impl App {
         self.command_palette.close();
     }
 
-    fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
-        if !is_ctrl(&key) {
-            return None;
-        }
+    fn handle_ctrl(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
         if key::QUIT.matches(key) {
             self.close_command_palette();
             self.sync_file_completion();
@@ -1738,39 +1694,23 @@ impl App {
                 vec![]
             });
         }
-        if key::HELP.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Help));
+        match bound {
+            Some(Bound::Action(
+                action @ (BuiltinAction::Help
+                | BuiltinAction::Tasks
+                | BuiltinAction::MoveToBackground
+                | BuiltinAction::ScrollHalfUp
+                | BuiltinAction::ScrollHalfDown
+                | BuiltinAction::ScrollTop),
+            )) => Some(self.run_builtin(action)),
+            _ => None,
         }
-        if key::TASKS.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Tasks));
-        }
-        if key::BACKGROUND.matches(key) {
-            return Some(vec![Action::MoveToBackground {
-                agent: self.selected_agent_id(),
-            }]);
-        }
-        if key::SCROLL_HALF_UP.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_HALF_DOWN.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(-half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_TOP.matches(key) {
-            self.active_chat().scroll_to_top();
-            return Some(vec![]);
-        }
-        None
     }
 
-    fn dispatch_overlay(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+    fn dispatch_overlay(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
         // It is consumed also when nothing is asked.
-        if key::DEFER_INPUT.matches(key) {
-            self.toggle_put_off();
-            return Some(vec![]);
+        if bound == Some(Bound::Action(BuiltinAction::DeferInput)) {
+            return Some(self.run_builtin(BuiltinAction::DeferInput));
         }
 
         let front = self.front();
@@ -1783,7 +1723,7 @@ impl App {
                     MenuKey::Passes => {
                         self.screen.menu.close();
                         self.update_asks();
-                        return self.dispatch_overlay(key);
+                        return self.dispatch_overlay(key, bound);
                     }
                 };
                 self.screen.menu.close();
@@ -1845,7 +1785,14 @@ impl App {
             self.queue.unfocus();
         }
 
-        if !key::BACKGROUND.matches(key) && self.queue.focus().is_some() {
+        // A plugin function on the default key of the background takes it
+        // past the queue too, as the key did before it could move.
+        let passes_queue = match bound {
+            Some(Bound::Action(action)) => action == BuiltinAction::MoveToBackground,
+            Some(Bound::Callback(_)) => key::BACKGROUND.matches(key),
+            None => false,
+        };
+        if !passes_queue && self.queue.focus().is_some() {
             if let Some(removal) = removal_of(key) {
                 self.remove_focused_queued(removal);
                 return Some(vec![]);
@@ -1855,13 +1802,15 @@ impl App {
                 KeyCode::Down => self.queue.move_focus_down(),
                 KeyCode::Esc => self.queue.unfocus(),
                 _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                _ if key::POP_QUEUE.matches(key) => self.pop_newest_queued(),
+                _ if bound == Some(Bound::Action(BuiltinAction::PopQueue)) => {
+                    self.pop_newest_queued()
+                }
                 _ => {}
             }
             return Some(vec![]);
         }
 
-        if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
+        if keybindings::is_key_of(BuiltinAction::PlanToggle, key) && self.plan_toggle_ready() {
             return Some(self.run_builtin(BuiltinAction::PlanToggle));
         }
 
@@ -2139,11 +2088,61 @@ impl App {
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
             BuiltinAction::HistoryPrev => return self.browse_history(InputBox::history_up),
             BuiltinAction::HistoryNext => return self.browse_history(InputBox::history_down),
+            BuiltinAction::MoveToBackground => {
+                return vec![Action::MoveToBackground {
+                    agent: self.selected_agent_id(),
+                }];
+            }
+            BuiltinAction::ScrollHalfUp => {
+                let half = self.chats[self.active_chat].half_page();
+                self.active_chat().scroll(half);
+            }
+            BuiltinAction::ScrollHalfDown => {
+                let half = self.chats[self.active_chat].half_page();
+                self.active_chat().scroll(-half);
+            }
+            BuiltinAction::ScrollTop => self.active_chat().scroll_to_top(),
+            BuiltinAction::DeferInput => self.toggle_put_off(),
+            BuiltinAction::ToggleMode if self.is_bash_input() => {}
+            BuiltinAction::ToggleMode => return self.toggle_mode(),
+            BuiltinAction::CopyPrompt => _ = self.copy_prompt(),
+            BuiltinAction::CutPrompt if self.input_wake_pending() => {}
+            BuiltinAction::CutPrompt => {
+                if self.copy_prompt() {
+                    self.input_box.clear_text();
+                    self.file_completion.close();
+                    self.close_command_palette();
+                }
+            }
+            BuiltinAction::DeleteWord => return self.edit_prompt(key::DELETE_WORD),
+            BuiltinAction::KillLine => return self.edit_prompt(key::KILL_LINE),
+            BuiltinAction::LineStart => return self.edit_prompt(key::LINE_START),
+            BuiltinAction::LineEnd => return self.edit_prompt(key::LINE_END),
+            BuiltinAction::Undo => return self.edit_prompt(key::UNDO),
+            BuiltinAction::PasteImage if self.image_paste_rx.is_empty() => {
+                self.start_image_paste();
+            }
+            BuiltinAction::PasteImage => {}
         }
         // A script may switch the chat and go on with its input, with no
         // `update` in between.
         self.sync_loaded_chat();
         vec![]
+    }
+
+    /// Whether the prompt is on the clipboard now. An empty prompt is not.
+    fn copy_prompt(&mut self) -> bool {
+        let text = self.input_box.buffer.value();
+        !text.is_empty() && self.copy_flashing(&text, FLASH_PROMPT_COPIED)
+    }
+
+    /// Edits the prompt as {bind}, the key of the field that does it.
+    fn edit_prompt(&mut self, bind: Bind) -> Vec<Action> {
+        if self.input_wake_pending() {
+            return vec![];
+        }
+        let action = self.input_box.handle_key(bind.to_key_event());
+        self.handle_input_action(action)
     }
 
     fn browse_history(&mut self, step: fn(&mut InputBox)) -> Vec<Action> {
@@ -2205,7 +2204,7 @@ impl App {
 
     fn sync_recalled_input(&mut self) -> Vec<Action> {
         let text = self.input_box.buffer.value();
-        self.handle_input_action(InputAction::PaletteSync(text))
+        self.handle_input_action(InputAction::Recalled(text))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -2215,26 +2214,37 @@ impl App {
             return vec![Action::Suspend];
         }
 
-        if let Some(actions) = self.dispatch_overlay(key) {
+        keybindings::follow(self.keymap_reader.load_full());
+        let bound = match keybindings::bound(key) {
+            Some(Bound::Callback(_)) if self.lua_event_handle.is_disconnected() => {
+                keybindings::default_bound(key)
+            }
+            bound => bound,
+        };
+        if let Some(actions) = self.dispatch_overlay(key, bound) {
             return actions;
         }
 
-        if key::SCROLL_BOTTOM.matches(key) {
-            self.active_chat().enable_auto_scroll();
-            return vec![];
+        if bound == Some(Bound::Action(BuiltinAction::ResumeAutoScroll)) {
+            return self.run_builtin(BuiltinAction::ResumeAutoScroll);
         }
 
-        if !(is_streaming_stop_key(key) && self.focused_can_cancel())
-            && let Some(id) = self.dispatch_override(key)
-        {
-            return vec![Action::RunKeybind(id)];
+        // A key that stops a turn does that, whatever it is bound to.
+        let bound = bound.filter(|_| !(is_streaming_stop_key(key) && self.focused_can_cancel()));
+        match bound {
+            Some(Bound::Callback(id)) => return vec![Action::RunKeybind(id)],
+            // Before what the key does when it is not an action.
+            Some(Bound::Action(action)) if key::QUIT.matches(key) => {
+                return self.run_builtin(action);
+            }
+            _ => {}
         }
 
-        if let Some(actions) = self.handle_ctrl(key) {
+        if let Some(actions) = self.handle_ctrl(key, bound) {
             return actions;
         }
 
-        self.handle_chat_key(key)
+        self.handle_chat_key(key, bound)
     }
 
     /// Whether keymap callback {id} asked for a live agent.
@@ -2246,18 +2256,7 @@ impl App {
             .any(|entry| entry.id == id && entry.wakes_agent)
     }
 
-    fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
-        let (code, modifiers) = normalize_key(key.code, key.modifiers);
-        self.keymap_reader
-            .load()
-            .entries
-            .iter()
-            .find(|entry| entry.key == code && entry.modifiers == modifiers)
-            .filter(|_| !self.lua_event_handle.is_disconnected())
-            .map(|entry| entry.id)
-    }
-
-    fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
+    fn handle_chat_key(&mut self, key: KeyEvent, bound: Option<Bound>) -> Vec<Action> {
         // Also with nothing typed, which is never submitted.
         if matches!(self.phase, Phase::WorkerLost { .. })
             && key.code == KeyCode::Enter
@@ -2268,30 +2267,16 @@ impl App {
         if self.input_wake_pending() {
             return vec![];
         }
-        if key::SHOW_ALL_THINKING.matches(key) {
-            return self.run_builtin(BuiltinAction::ShowAllThinking);
-        }
-        if key::COLLAPSE_ALL_THINKING.matches(key) {
-            return self.run_builtin(BuiltinAction::CollapseAllThinking);
-        }
-        if key::EDIT_INPUT.matches(key) {
-            return self.run_builtin(BuiltinAction::EditInput);
-        }
-        if key::MODEL_PICKER.matches(key) {
-            return self.run_builtin(BuiltinAction::ModelPicker);
+        let released = keybindings::live().is_released_default(key.code, key.modifiers);
+        // On Tab the mode waits for the palette and the completion.
+        let on_tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !is_ctrl(&key);
+        match bound {
+            Some(Bound::Action(BuiltinAction::ToggleMode)) if on_tab => {}
+            Some(Bound::Action(action)) => return self.run_builtin(action),
+            Some(Bound::Callback(_)) | None => {}
         }
         if is_ctrl(&key) {
-            if key::POP_QUEUE.matches(key) {
-                return self.run_builtin(BuiltinAction::PopQueue);
-            } else if key::OPEN_EDITOR.matches(key) {
-                return self.run_builtin(BuiltinAction::PlanEditor);
-            } else if key::SEARCH.matches(key) {
-                return self.run_builtin(BuiltinAction::Search);
-            } else if key::FILE_PICKER.matches(key) {
-                return self.run_builtin(BuiltinAction::FilePicker);
-            } else if key.code == KeyCode::Char('v') && self.image_paste_rx.is_empty() {
-                self.start_image_paste();
-            } else {
+            if !released {
                 let action = self.input_box.handle_key(key);
                 return self.handle_input_action(action);
             }
@@ -2357,6 +2342,12 @@ impl App {
             return vec![];
         }
 
+        if bound == Some(Bound::Action(BuiltinAction::ToggleMode)) {
+            return self.run_builtin(BuiltinAction::ToggleMode);
+        }
+        if released {
+            return vec![];
+        }
         let action = self.input_box.handle_key(key);
         self.handle_input_action(action)
     }
@@ -2374,24 +2365,28 @@ impl App {
 
     fn handle_input_action(&mut self, action: InputAction) -> Vec<Action> {
         let streaming = self.focused_streaming();
-        if matches!(action, InputAction::PaletteSync(_)) {
+        if matches!(
+            action,
+            InputAction::PaletteSync(_) | InputAction::Recalled(_)
+        ) {
             self.wrote();
         }
-        match action {
+        let recalled = matches!(action, InputAction::Recalled(_));
+        let actions = match action {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
                 self.handle_submit(sub)
             }
             // An open palette would take the next arrow key from the history,
             // and Enter could swap the recalled argument for a completion.
-            InputAction::PaletteSync(_) | InputAction::CursorMoved
+            InputAction::PaletteSync(_) | InputAction::Recalled(_) | InputAction::CursorMoved
                 if self.input_box.holds_recalled_command() =>
             {
                 self.close_command_palette();
                 self.file_completion.close();
                 vec![]
             }
-            InputAction::PaletteSync(val) => {
+            InputAction::PaletteSync(val) | InputAction::Recalled(val) => {
                 self.pending_dirty |= self.command_palette.sync(&val);
                 self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
                 self.sync_file_completion();
@@ -2415,12 +2410,6 @@ impl App {
                     KeyCode::Down if streaming => {
                         self.active_chat().scroll(-1);
                         vec![]
-                    }
-                    KeyCode::BackTab if !self.is_bash_input() => self.toggle_mode(),
-                    KeyCode::Tab
-                        if key.modifiers.contains(KeyModifiers::SHIFT) && !self.is_bash_input() =>
-                    {
-                        self.toggle_mode()
                     }
                     KeyCode::Esc => {
                         if let Some(t) = self.last_esc.take()
@@ -2446,7 +2435,12 @@ impl App {
                 }
             }
             InputAction::None => vec![],
+        };
+        if recalled {
+            let text = self.input_box.buffer.value();
+            self.look_up_at_ref_labels(&text);
         }
+        actions
     }
 
     /// Store the labels the completion sources currently offer in the input,
@@ -2471,10 +2465,7 @@ impl App {
     /// input. File references resolve by path existence, so the Lua round-trip
     /// is skipped unless the text has a tagged `@`-token.
     pub(crate) fn refresh_at_ref_labels(&mut self, text: &str) {
-        if !makima_lua::parse_at_tokens(text)
-            .iter()
-            .any(|t| !t.prefix.is_empty())
-        {
+        if !has_tagged_at_token(text) {
             return;
         }
         let items = self
@@ -2483,6 +2474,47 @@ impl App {
         self.once_answered(items, |app, items| {
             app.store_at_ref_labels(&items.unwrap_or_default());
         });
+    }
+
+    /// As [`Self::refresh_at_ref_labels`] without waiting, for text that came at once: a paste or a
+    /// recall may be a step of many, and the labels go in once they are there. The popup collects
+    /// them itself, and one question is enough for one context.
+    fn look_up_at_ref_labels(&mut self, text: &str) {
+        let ctx = self.completion_ctx();
+        let is_asked = matches!(&self.asked_at_ref_labels, Some((asked, _)) if *asked == ctx);
+        if is_asked || self.file_completion.is_active() || !has_tagged_at_token(text) {
+            return;
+        }
+        self.asked_at_ref_labels = self
+            .lua_event_handle
+            .ask_completion_items(&ctx)
+            .map(|answer| (ctx, answer));
+    }
+
+    fn poll_at_ref_labels(&mut self) -> Dirty {
+        let Some((ctx, answer)) = &self.asked_at_ref_labels else {
+            return Dirty::NO;
+        };
+        let items = match answer.try_recv() {
+            Err(flume::TryRecvError::Empty) => return Dirty::NO,
+            Err(flume::TryRecvError::Disconnected) => None,
+            Ok(items) => Some(items),
+        };
+        let is_current = *ctx == self.completion_ctx();
+        self.asked_at_ref_labels = None;
+        match items {
+            Some(items) if is_current => {
+                self.store_at_ref_labels(&items);
+                Dirty::YES
+            }
+            Some(_) => {
+                // The mode or the models changed meanwhile.
+                let text = self.input_box.buffer.value();
+                self.look_up_at_ref_labels(&text);
+                Dirty::NO
+            }
+            None => Dirty::NO,
+        }
     }
 
     fn typed_path_completion_context(
@@ -3479,7 +3511,6 @@ impl App {
         match news {
             CommandNews::Ran { outcome } => self.show_command_outcome(Ok(outcome)),
             CommandNews::Replied { command: _, text } => self.notify(Notice::info(text)),
-            CommandNews::ModelSelected { model } => self.record_recent_model(&model),
             CommandNews::Yolo { enabled } => self.announce_yolo(enabled),
             CommandNews::ContextReloaded => self.notify(Notice::info(CONTEXT_RELOADED)),
             CommandNews::Moved { cwd } => self.apply_directory_change(cwd.into()),
@@ -3648,7 +3679,7 @@ impl App {
     }
 
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
-        self.poll_stored_state();
+        self.input_box.poll_history();
         let is_news = self.hear_some_lines(Instant::now());
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = Dirty::from(is_news)
@@ -3659,6 +3690,7 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_image_paste()
             | self.input_box.poll_files()
+            | self.poll_at_ref_labels()
             | self.mcp_picker.refresh()
             | self.poll_models()
             | self.hints.poll(self.hint_reader.load_full())
@@ -3666,7 +3698,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick(self.model_picker.recents());
+            | self.command_palette.tick();
         dirty |= self.tick_chats();
         dirty |= Dirty::from(self.follow_saved());
         while let Some(shown) = self.chats[0].take_splash_event() {
@@ -3753,6 +3785,7 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
+            Cadence::when(self.asked_at_ref_labels.is_some(), Cadence::PENDING),
             self.asks_cadence(),
         ])
     }
@@ -3821,6 +3854,7 @@ impl App {
             self.pending_dirty |= self.command_palette.sync(&val);
             self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
             self.sync_file_completion();
+            self.look_up_at_ref_labels(&val);
         }
     }
 

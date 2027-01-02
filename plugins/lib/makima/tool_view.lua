@@ -15,6 +15,14 @@ ToolView.__index = ToolView
 
 -- How often a streaming view redraws, in seconds: often enough to look live.
 local STREAM_FLUSH_INTERVAL = 0.05
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
+-- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
+ToolView.BODY_CHROME_COLS = 6
+-- The narrowest a body is drawn, however small the terminal.
+ToolView.MIN_BODY_COLS = 20
+local MARKDOWN_EXTENSIONS = { md = true, markdown = true }
+-- What a file without an extension is taken for.
+local DEFAULT_EXTENSION = "md"
 
 local function format_line_nr(fmt, idx)
   return { string.format(fmt, idx), "line_nr" }
@@ -258,6 +266,74 @@ function ToolView:set_highlight(content, ext)
   return true
 end
 
+-- Shows {text} as plain lines at once and swaps in its Markdown rendering
+-- from a background task, then calls {opts.on_rendered} so a caller that
+-- draws the view into a buf of its own redraws. Rendering hops to the
+-- highlight thread, which a busy machine can make slow, so a tool call must
+-- never wait on it. An {opts.prefix} span starts every line, narrowing the
+-- wrap width to fit it. Only the source lines the view keeps are rendered,
+-- and the rest count as omitted. Returns false when {text} is empty.
+function ToolView:set_markdown(text, opts)
+  opts = opts or {}
+  if type(text) ~= "string" then
+    return false
+  end
+  if text:sub(-1) == "\n" then
+    text = text:sub(1, -2)
+  end
+  if text == "" then
+    return false
+  end
+  local prefix = opts.prefix
+  local function append_lines(lines)
+    for _, line in ipairs(lines) do
+      if prefix then
+        table.insert(line, 1, { prefix, "dim" })
+      end
+      self:append(line)
+    end
+  end
+  local source_lines = makima.split(text, "\n")
+  local plain = {}
+  for _, line in ipairs(source_lines) do
+    plain[#plain + 1] = { { line } }
+  end
+  append_lines(plain)
+  local omitted = 0
+  if self.keep == "head" and #source_lines > self.max_expand_lines then
+    omitted = #source_lines - self.max_expand_lines
+    text = table.concat(source_lines, "\n", 1, self.max_expand_lines)
+  end
+  local prefix_cols = prefix and utf8.len(prefix) or 0
+  local width =
+    math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS - prefix_cols, ToolView.MIN_BODY_COLS)
+  makima.async.run(function()
+    local lines = tool_text.markdown(text, width)
+    if not lines then
+      return
+    end
+    self:clear()
+    append_lines(lines)
+    self.skipped = self.skipped + omitted
+    self.all_skipped = self.all_skipped + omitted
+    self:finish()
+    if opts.on_rendered then
+      opts.on_rendered()
+    end
+  end)
+  return true
+end
+
+-- Shows {content} of the file at {path}: Markdown rendered, anything else
+-- highlighted with line numbers. Returns false when {content} is empty.
+function ToolView:set_document(content, path)
+  local ext = path:match("%.([^%.]+)$") or DEFAULT_EXTENSION
+  if MARKDOWN_EXTENSIONS[ext:lower()] then
+    return self:set_markdown(content)
+  end
+  return self:set_highlight(content, ext)
+end
+
 -- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
 -- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
 -- that highlighted row {i} replaces and the new line, or nil to leave it;
@@ -280,7 +356,16 @@ function ToolView:visible_count()
   if self.expanded then
     return #self.all_lines
   end
-  return self.ring_count + (self.skipped == 1 and 1 or 0)
+  return self.ring_count + (self:single_hidden_line() and 1 or 0)
+end
+
+-- The one hidden line, if the view kept it. Lines past the expansion cap, or
+-- omitted from the source, are not kept, and a notice tells of them instead.
+function ToolView:single_hidden_line()
+  if self.skipped ~= 1 then
+    return nil
+  end
+  return self.all_lines[self.keep == "tail" and 1 or self.ring_count + 1]
 end
 
 function ToolView:toggle()
@@ -304,8 +389,8 @@ function ToolView:flush()
     end
   else
     local hidden = self.skipped
-    local notice = hidden >= 2 and { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
-      or hidden == 1 and self.all_lines[self.keep == "tail" and 1 or self.ring_count + 1]
+    local notice = hidden > 0
+        and (hidden == 1 and self:single_hidden_line() or { { "... (" .. hidden .. " lines) (click to expand)", "dim" } })
       or nil
 
     if self.keep == "tail" and notice then
