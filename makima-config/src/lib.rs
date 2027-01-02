@@ -62,6 +62,9 @@ pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
 pub const DEFAULT_IDENTITY_NAME: &str = "makima";
 pub const DEFAULT_BACKGROUND_WAIT_TIMEOUT_SECS: u64 = 600;
 const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
+const INHERIT_PLUGIN: &str = "inherit";
+const INHERIT_MCP_OPTION: &str = "mcp";
+const INHERIT_SKILLS_OPTION: &str = "skills";
 const SHELL_AUTO: &str = "auto";
 const SHELL_CMD: &str = "cmd";
 const SHELL_POWERSHELL: &str = "powershell";
@@ -108,12 +111,14 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "btw",
     "code_execution",
     "compaction",
+    "context",
     "edit",
     "glob",
     "goal",
     "grep",
     "history",
     "index",
+    "inherit",
     "list",
     "memory",
     "mode_plan_override",
@@ -1232,6 +1237,10 @@ pub struct AgentConfig {
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
+    /// US dollars all agents of a run may spend together.
+    #[config(skip, default = "None")]
+    pub max_budget_usd: Option<f64>,
+
     #[config(skip, default = "Vec::new()")]
     pub allowed_tools: Vec<String>,
 
@@ -1549,6 +1558,29 @@ pub struct PluginsConfig {
 }
 
 impl PluginsConfig {
+    /// `plugins.inherit.mcp`: take the MCP servers of the user's other coding
+    /// agents. Off unless the user turned it on.
+    pub fn inherits_mcp(&self) -> bool {
+        self.inherits(INHERIT_MCP_OPTION, false)
+    }
+
+    /// `plugins.inherit.skills`: read the skill and command folders of the
+    /// user's other coding agents, such as Claude Code's `.claude/commands`.
+    /// On unless the user turned it off.
+    pub fn inherits_skills(&self) -> bool {
+        self.inherits(INHERIT_SKILLS_OPTION, true)
+    }
+
+    fn inherits(&self, kind: &str, default: bool) -> bool {
+        self.names.iter().any(|name| name == INHERIT_PLUGIN)
+            && self
+                .opts
+                .get(INHERIT_PLUGIN)
+                .and_then(|opts| opts.get(kind))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(default)
+    }
+
     pub fn from_plugins(plugins: HashMap<String, PluginFileConfig>) -> Self {
         let mut all: Vec<String> = DEFAULT_BUILTINS
             .iter()

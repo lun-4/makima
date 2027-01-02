@@ -1320,6 +1320,22 @@ impl Drop for Actor {
     }
 }
 
+/// Stores a session that no writer owns, such as an imported one. False when
+/// the store has one with its id, which stays as it is. Blocks on the store.
+pub fn store_new(state: &StateDir, session: &StoredSession) -> Result<bool, SessionError> {
+    let id = session.id;
+    let lock = session_lock::claim(state, &id)?.ok_or(SessionError::OpenElsewhere)?;
+    let guard = lock.publication_guard();
+    let store = guard.store();
+    if store.journal_head(guard.session_id())?.is_some() {
+        return Ok(false);
+    }
+    initialize_session(&**store, guard.lease(), session, |record| {
+        fit_records(id, slice::from_mut(record), store.max_write_bytes())
+    })?;
+    Ok(true)
+}
+
 fn update_journals(journals: &Mutex<Vec<Weak<SessionJournal>>>, error: Option<String>) {
     let attached = {
         let mut journals = journals.lock_unpoisoned();

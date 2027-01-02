@@ -99,7 +99,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Asks
 
 - **asks-1** A permission shows tool and scopes. Each command is by itself, whatever lines it has, and the rest of a long line does not look like the next one. Letters that take no room, turn the order around or control a terminal are written out, as `<U+202E>`. Eight answers: once, this thread, this project, always, no, no with advice, never in this project, never.
-- **asks-2** Questions are read whatever their shape. They can be dismissed.
+- **asks-2** Questions are read whatever their shape. They can be dismissed. A message that the user writes goes with the answers, without the space around it, and not at all when it is blank or the questions were dismissed.
 - **asks-3** A refused login waits until the user says that it was renewed.
 - **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
 - **asks-5** Withdrawn: it goes without a word.
@@ -164,6 +164,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 - **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
+- **history-3** The pictures of a draft with a text go aside with it while an earlier message is in the field, also those that are still read, and come back with it. `Unrecall` brings the draft back from any earlier message, and the draft says when there is one (`is_earlier`). Pictures without a text stay in the field, and go with the earlier message. Who changes the earlier message leaves the text of the draft, and its pictures come back into the field.
+- **history-4** A screen without windows of plugins shows the list of the worker's machine as a dialog (`History`), the newest first. `/history` itself is left out. A choice is in the field as in history-2. One that is deleted is gone from the list and from the history of that machine, and the other clients of that thread hear of it, and drop it from an open list too. Clients of other threads on that machine see it when they next read the history. A deletion that fails reads the list again. A list that the client cannot read, from a worker of an older build, closes the dialog with a notice. A client of an older build reads no entry of the list that has ids: it has no history then, and only logs it. *A had no list.*
 
 ## Slash commands
 

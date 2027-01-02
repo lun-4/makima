@@ -903,7 +903,7 @@ impl Session {
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
-        let call = Call::new(STATE_GET, &HistoryOf::InputHistory { limit });
+        let call = Call::new(STATE_GET, &HistoryOf::List { limit });
         self.ask(turn, &call, About::History);
     }
 
@@ -1287,7 +1287,10 @@ impl Session {
                     };
                     self.reply(turn, &request, &reply);
                 }
-                Todo::HistoryChanged => self.ask_history(turn),
+                Todo::HistoryChanged { id } => {
+                    self.dialogs.prompt_removed(id);
+                    self.ask_history(turn);
+                }
                 Todo::Mention => {
                     composer.mention();
                     self.look_for(turn, composer);
@@ -1324,6 +1327,10 @@ impl Session {
                         ..Message::default()
                     };
                     composer.take_back(self.draft_of(&agent), vec![prompt]);
+                }
+                Do::Recall { listed, at } => {
+                    self.attention.wrote(turn.now);
+                    composer.recall_one(listed, at);
                 }
                 Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
                 Do::Go(place) => turn.out.go(place),
@@ -1894,8 +1901,12 @@ impl Session {
                 let reply = self.asks.permit(&ask, choice);
                 self.answer_all(turn, reply);
             }
-            SessionAction::Answer { ask, answers } => {
-                let reply = self.asks.answer(&ask, answers);
+            SessionAction::Answer {
+                ask,
+                answers,
+                feedback,
+            } => {
+                let reply = self.asks.answer(&ask, answers, feedback.as_deref());
                 self.answer_all(turn, reply);
             }
             SessionAction::Done { ask } => {
@@ -1906,12 +1917,16 @@ impl Session {
                 let agent = self.agent().unwrap_or_default();
                 self.configure(turn, agent, change, None);
             }
-            SessionAction::Rewind | SessionAction::Plan | SessionAction::EditPlan => {
+            SessionAction::Rewind
+            | SessionAction::History
+            | SessionAction::Plan
+            | SessionAction::EditPlan => {
                 if let Some(reason) = self.barred() {
                     return turn.out.notice(reason, true);
                 }
                 match act {
                     SessionAction::Rewind => self.dialogs.rewind(),
+                    SessionAction::History => self.dialogs.show_history(),
                     SessionAction::Plan => self.dialogs.toggle_plan(turn.out),
                     _ => self.dialogs.edit_plan(turn.out),
                 }
@@ -2039,7 +2054,8 @@ impl Session {
             ComposeAction::Write(_)
             | ComposeAction::Take { .. }
             | ComposeAction::Highlight { .. }
-            | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
+            | ComposeAction::Recall { .. }
+            | ComposeAction::Unrecall => self.attention.wrote(turn.now),
             ComposeAction::Send if composer.has_message() => {
                 self.put_off = None;
                 self.attention.sent(turn.now);
@@ -2066,6 +2082,7 @@ impl Session {
                 }
             }
             ComposeAction::Recall { is_older } => composer.recall(is_older),
+            ComposeAction::Unrecall => composer.unrecall(),
             ComposeAction::Attach {
                 id,
                 name,
@@ -2195,7 +2212,7 @@ impl Session {
             self.goes_to_agent(turn, agent, message, unescaped(&text));
         }
         if !self.has_fields && composer.remember(&text) {
-            let push = HistoryOf::PushInputHistory {
+            let push = HistoryOf::Push {
                 entry: &text,
                 limit: MOST_RECALLED,
             };

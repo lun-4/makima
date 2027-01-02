@@ -635,10 +635,48 @@ fn a_long_command_is_read_on_the_way_to_allow() {
     desk.stop();
 }
 
+/// `/history` of the worker's machine, in the window of the plugin: the buttons of its footer delete one
+/// entry, and the one after it goes out again.
+#[test]
+fn an_earlier_prompt_is_deleted_and_sent_again_from_the_page() {
+    const FIRST: &str = "alpha one";
+    const GONE: &str = "beta two";
+    const WINDOW: &str = "document.querySelector('.window')";
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    for text in [FIRST, GONE] {
+        send(&page, text);
+        desk.home.provider.next_turn().finish(ANSWER);
+        page.wait_until("document.querySelector('.composer textarea').value === ''");
+    }
+    send(&page, "/history");
+    page.wait_until(&format!("{WINDOW}?.innerText.includes('Prompt history')"));
+    page.click("Ctrl+D delete");
+    page.wait_for_text("Press Ctrl+D again");
+    page.click("Ctrl+D delete");
+    page.click("Enter use");
+    page.wait_until(&format!("{WINDOW} === null"));
+    page.wait_until(&format!(
+        "document.querySelector('.composer textarea').value === '{FIRST}'"
+    ));
+    page.click("Send");
+    let request = desk.home.provider.next_turn().request;
+    assert_eq!(request.matches(FIRST).count(), 2, "{request}");
+    assert_eq!(request.matches(GONE).count(), 1, "{request}");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// With several questions, nothing goes out until all have an answer.
 #[test]
 fn an_own_answer_is_one_answer_and_whole() {
     const OWN: &str = "document.querySelectorAll('.ask fieldset input')";
+    const FEEDBACK: &str = "both were wrong";
     let mut desk = Machine::new();
     start_threads(&mut desk, &[PROMPT]);
     let browser = Browser::start();
@@ -670,9 +708,12 @@ fn an_own_answer_is_one_answer_and_whole() {
     page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))");
     page.eval("document.querySelectorAll('.ask .option')[0].click()");
     page.wait_until(&format!("{OWN}[0]?.value === ''"));
+    page.eval("document.querySelector('.ask textarea').focus()");
+    page.write(FEEDBACK);
     page.click("Answer");
     let request = desk.home.provider.next_turn().request;
     assert!(request.contains("half") && !request.contains("neither"));
+    assert!(request.contains(FEEDBACK), "{request}");
     assert_quiet(&page);
     drop(browser);
     desk.stop();

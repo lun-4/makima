@@ -53,6 +53,7 @@ const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
 const REASON: &str = "the disk is full";
 const MESSAGE: &str = "hello there";
+const FEEDBACK: &str = "left, but slowly";
 /// Into a file, in `$EDITOR`.
 const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
@@ -863,6 +864,7 @@ fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
         options: options.collect(),
         is_waiting: false,
         plan: None,
+        removes: false,
     }
 }
 
@@ -1166,6 +1168,10 @@ fn an_empty_thread_has_a_splash() {
 }
 
 fn question() -> Ask {
+    asked(false)
+}
+
+fn asked(takes_many: bool) -> Ask {
     let option = |label: &str| view::QuestionOption {
         label: label.to_owned(),
         description: None,
@@ -1175,16 +1181,21 @@ fn question() -> Ask {
         from: None,
         questions: vec![view::Question {
             text: "Which way?".to_owned(),
-            takes_many: false,
+            takes_many,
             options: vec![option("left"), option("right")],
         }],
     }
 }
 
 fn answer(label: &str) -> SessionAction {
+    answer_with(label, None)
+}
+
+fn answer_with(label: &str, feedback: Option<&str>) -> SessionAction {
     SessionAction::Answer {
         ask: "ask".to_owned(),
         answers: Some(vec![vec![label.to_owned()]]),
+        feedback: feedback.map(str::to_owned),
     }
 }
 
@@ -1196,6 +1207,19 @@ fn a_question_is_answered() {
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Enter);
     assert_eq!(screen.told(), [answer("right")]);
+}
+
+#[test]
+fn the_message_on_the_review_tab_goes_with_the_answers() {
+    let mut screen = opened();
+    screen.part(SessionPart::Asks(vec![asked(true)]));
+    for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::Down] {
+        screen.key(code);
+    }
+    screen.keys(FEEDBACK);
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [answer_with("left", Some(FEEDBACK))]);
 }
 
 impl Screen {
@@ -1368,6 +1392,32 @@ fn a_click_beside_a_window_closes_one(closes: bool) {
     assert!(!screen.window_heard().contains(&json!("close")), "inside");
     screen.click(SMALL.0 - 1, 1);
     assert_eq!(screen.window_heard().contains(&json!("close")), closes);
+}
+
+/// A notice moves a window, which has the same size then. The list of `/history` waits for a second
+/// Ctrl+D, and a new size would begin that anew.
+#[test]
+fn a_window_that_only_moves_hears_of_no_new_size() {
+    let mut screen = opened();
+    screen.part(window(Some(answer_window())));
+    screen.find("an answer");
+    screen.show(View::Notice(Notice {
+        text: REASON.to_owned(),
+        is_error: false,
+        thread: None,
+        is_kept: false,
+    }));
+    screen.find(REASON);
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(ctrl_d));
+    screen.draw(SMALL);
+    let told = screen.told().into_iter().filter_map(|act| match act {
+        SessionAction::Surface { event, .. } => Some(event.text().to_owned()),
+        _ => None,
+    });
+    let drawn = r#"{"type":"resize","width":38,"height":4}"#;
+    let pressed = r#"{"type":"key","key":{"code":{"char":"d"},"ctrl":true}}"#;
+    assert_eq!(told.collect::<Vec<_>>(), [drawn, pressed]);
 }
 
 /// As in makima: a letter is for the message, and the menu goes.
