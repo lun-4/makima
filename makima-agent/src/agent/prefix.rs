@@ -92,7 +92,7 @@ impl PromptFrame {
                 self.0.insert(
                     format!(
                         "{SLOT_KEY} {}.{} ({} {})",
-                        source.plugin, source.name, source.prompt, source.slot
+                        source.plugin, source.name, source.template, source.slot
                     ),
                     content.clone(),
                 );

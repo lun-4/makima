@@ -35,7 +35,7 @@ use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
 use crate::prompt::test_support::{
     COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT, OUTPUT_LIMIT_TEXT,
-    with_test_texts,
+    TEST_TEMPLATE, with_test_texts,
 };
 use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
@@ -71,6 +71,7 @@ const CHANGED_HINT: &str = "hint as changed";
 const RULES_PATH: &str = "/first/AGENTS.md";
 const HINT_PLUGIN: &str = "hints";
 const HINT_NAME: &str = "memory";
+const HINT_SLOT: &str = "identity";
 const KEPT_TOOL: &str = "kept_tool";
 const GONE_TOOL: &str = "gone_tool";
 const NEW_TOOL: &str = "new_tool";
@@ -5184,8 +5185,8 @@ struct TurnSetupValues<'a> {
 fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> PromptFrame {
     let mut slots = ResolvedSlots::default();
     slots.observe(crate::prompt::PromptSource {
-        prompt: PromptId::System,
-        slot: Slot::Identity,
+        template: TEST_TEMPLATE.into(),
+        slot: HINT_SLOT.into(),
         plugin: HINT_PLUGIN.into(),
         name: HINT_NAME.into(),
         content: Some(hint.into()),
