@@ -15,8 +15,8 @@ use makima_commands::{
     ModelSelectionPatch, Producer, ProducerPrecedence, Registration, RegistrationError,
     TargetCapabilities, TargetCapability, resolve_path,
 };
-use makima_config::ProjectConfig;
 use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
+use makima_config::{PluginsConfig, ProjectConfig};
 use makima_domain::ModelPolicy;
 use makima_match::{MatchCandidate, Resolution, fuzzy_resolve, fuzzy_resolve_candidates};
 use makima_providers::{ImageMediaType, ImageSource, ModelId, ProviderRegistry};
@@ -757,13 +757,19 @@ impl CustomCommand {
 }
 
 /// Commands from the user's dirs and the project's, leaving out
-/// `.makima/commands` when {project} is ignored.
-pub fn discover_commands(cwd: &Path, project: &ProjectConfig) -> Vec<CustomCommand> {
+/// `.makima/commands` when {project} is ignored, and Claude Code's
+/// `.claude/commands` unless {plugins} inherits the skills of other agents.
+pub fn discover_commands(
+    cwd: &Path,
+    project: &ProjectConfig,
+    plugins: &PluginsConfig,
+) -> Vec<CustomCommand> {
     discover_commands_inner(
         cwd,
         makima_storage::paths::home().as_deref(),
         makima_storage::paths::config_dir().ok().as_deref(),
         project.is_ignored(),
+        plugins.inherits_skills(),
     )
 }
 
@@ -772,13 +778,14 @@ fn discover_commands_inner(
     home: Option<&Path>,
     global_config: Option<&Path>,
     ignore_project: bool,
+    inherit_skills: bool,
 ) -> Vec<CustomCommand> {
     let mut commands: HashMap<String, CustomCommand> = HashMap::new();
 
     if let Some(dir) = global_config {
         scan_command_dir(&dir.join(COMMANDS_DIR), CommandScope::User, &mut commands);
     }
-    if let Some(home) = home {
+    if inherit_skills && let Some(home) = home {
         scan_command_dir(
             &home.join(CLAUDE_COMMANDS_DIR),
             CommandScope::User,
@@ -794,11 +801,13 @@ fn discover_commands_inner(
                 &mut commands,
             );
         }
-        scan_command_dir(
-            &dir.join(CLAUDE_COMMANDS_DIR),
-            CommandScope::Project,
-            &mut commands,
-        );
+        if inherit_skills {
+            scan_command_dir(
+                &dir.join(CLAUDE_COMMANDS_DIR),
+                CommandScope::Project,
+                &mut commands,
+            );
+        }
     }
 
     let mut result: Vec<_> = commands.into_values().collect();
