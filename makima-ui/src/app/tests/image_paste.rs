@@ -95,13 +95,14 @@ fn finished_image_read_waits_for_the_chat_it_was_pasted_in(child_vision: bool) {
         let (tx, rx) = flume::bounded(1);
         let (agent, vision) = &agents[started];
         focus_chat(&mut app, started, agent);
-        app.image_paste_rx.push(rx);
+        app.image_paste_rx.push(rx.into());
         focus_chat(&mut app, other, &agents[other].0);
         tx.send(Ok(ImageSource::new(
             ImageMediaType::Png,
             Arc::from(TEST_IMAGE_DATA),
-        )))
-        .unwrap();
+        )
+        .into()))
+            .unwrap();
         assert_eq!(app.poll_image_paste(), Dirty::NO, "{QUIET}");
         focus_chat(&mut app, started, agent);
         assert_eq!(app.poll_image_paste(), Dirty::YES, "{OWED}");
@@ -176,12 +177,13 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
 fn confirmed_local_builtin_leaves_pending_images_in_the_input() {
     let mut app = test_app();
     with_image(&mut app);
+    app.update(Msg::Key(key(KeyCode::Home)));
 
-    let actions = type_and_submit(&mut app, "/new");
+    let actions = type_and_submit(&mut app, "/new ");
 
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(LOCAL_COMMAND_ATTACHMENTS_ERROR));
-    assert_eq!(app.input_box.buffer.value(), "");
+    assert_eq!(app.input_box.buffer.value(), "[Image 1]");
     assert_eq!(app.input_box.pending_images().len(), 1);
 }
 
@@ -235,8 +237,8 @@ fn an_image_too_many_is_refused_when_it_is_attached() {
     let large = ImageSource::new(ImageMediaType::Png, large);
     for taken in [1, 2, 2] {
         let (tx, rx) = flume::bounded(1);
-        app.image_paste_rx.push(rx);
-        tx.send(Ok(large.clone())).unwrap();
+        app.image_paste_rx.push(rx.into());
+        tx.send(Ok(large.clone().into())).unwrap();
         assert_eq!(app.poll_image_paste(), Dirty::YES);
         assert_eq!(app.input_box.pending_images().len(), taken);
     }
@@ -248,7 +250,7 @@ fn an_image_too_many_is_refused_when_it_is_attached() {
 fn a_message_stays_until_its_image_is_read() {
     let mut app = test_app();
     let (tx, rx) = flume::bounded(1);
-    app.image_paste_rx.push(rx);
+    app.image_paste_rx.push(rx.into());
     app.update(Msg::Paste("look at it".into()));
     assert!(app.press_enter().is_empty());
     assert_eq!(app.input_box.buffer.value(), "look at it");
@@ -256,8 +258,9 @@ fn a_message_stays_until_its_image_is_read() {
     tx.send(Ok(ImageSource::new(
         ImageMediaType::Png,
         Arc::from(TEST_IMAGE_DATA),
-    )))
-    .unwrap();
+    )
+    .into()))
+        .unwrap();
     assert_eq!(app.poll_image_paste(), Dirty::YES);
     app.press_enter();
     assert_eq!(app.input_box.buffer.value(), "");
@@ -265,4 +268,178 @@ fn a_message_stays_until_its_image_is_read() {
         app.input_box.take_pending_images().is_empty(),
         "it went along"
     );
+}
+
+const SHOT: &str = "shot.png";
+const LINK_PREFIX: &str = "look ";
+
+/// What a text field sends for {text}, one key at a time.
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+}
+
+/// Until every image that is read is attached or failed.
+fn finish_reading(app: &mut App) {
+    while !app.image_paste_rx.is_empty() {
+        let _ = app.poll_image_paste();
+        std::thread::yield_now();
+    }
+}
+
+fn png_bytes() -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    ::image::DynamicImage::new_rgba8(3, 2)
+        .write_to(&mut bytes, ::image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+/// Answers one request with {body}, once {go} lets it, and gives the address
+/// of {SHOT} on it. The guard lets it through when {allowed}.
+fn serve_once(
+    body: Vec<u8>,
+    go: flume::Receiver<()>,
+    allowed: bool,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let allowlist = if allowed {
+        vec![authority.clone()]
+    } else {
+        Vec::new()
+    };
+    makima_lua::set_allowed_private_hosts(&allowlist);
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+            line.clear();
+        }
+        let _ = go.recv();
+        let mut stream = reader.into_inner();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    (format!("http://{authority}/{SHOT}"), server)
+}
+
+#[test]
+fn a_path_pasted_for_a_model_without_vision_stays_text() {
+    let (mut app, agents) = app_with_split_vision(true);
+    focus_chat(&mut app, 0, &agents[0].0);
+    app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
+    assert!(app.image_paste_rx.is_empty());
+    assert_eq!(app.input_box.buffer.value(), IMAGE_PATH_PASTE);
+    assert_eq!(
+        app.last_notice(),
+        Some(super::super::image_paste::IMAGE_NOT_SUPPORTED_MSG)
+    );
+}
+
+#[test]
+fn a_relative_path_of_an_image_in_the_working_folder_is_attached() {
+    let (dir, mut app, _) = completion_app();
+    std::fs::write(dir.path().join(SHOT), png_bytes()).unwrap();
+    app.update(Msg::Paste(SHOT.into()));
+    finish_reading(&mut app);
+    assert_eq!(app.input_box.buffer.value(), "[Image 1]");
+    assert_eq!(app.input_box.image_name(0).as_deref(), Some(SHOT));
+}
+
+#[test]
+fn a_typed_link_is_read_once_and_sending_waits_for_it() {
+    let (go, wait) = flume::bounded(1);
+    let (url, server) = serve_once(png_bytes(), wait, true);
+    let link = format!("![]({url})");
+    let mut app = test_app();
+    type_text(&mut app, &format!("{LINK_PREFIX}{link}"));
+    assert_eq!(
+        app.image_paste_rx.len(),
+        1,
+        "the closing parenthesis reads it"
+    );
+
+    assert!(app.press_enter().is_empty());
+    assert_eq!(app.last_notice(), Some(IMAGE_NOT_READ));
+    go.send(()).unwrap();
+    finish_reading(&mut app);
+    server.join().unwrap();
+
+    assert_eq!(
+        app.input_box.buffer.value(),
+        format!("{LINK_PREFIX}[Image 1]")
+    );
+    assert_eq!(app.input_box.image_name(0).as_deref(), Some(SHOT));
+    app.input_box.remove_image(0);
+    type_text(&mut app, &format!(" {link}"));
+    assert!(
+        app.image_paste_rx.is_empty(),
+        "the same address is not read again"
+    );
+    assert_eq!(
+        app.input_box.buffer.value(),
+        format!("{LINK_PREFIX}[Image 1]")
+    );
+    assert_eq!(app.input_box.pending_images().len(), 1);
+}
+
+#[test]
+fn a_pasted_link_is_read_and_a_link_in_recalled_text_is_not() {
+    let (go, wait) = flume::bounded(1);
+    let (url, server) = serve_once(png_bytes(), wait, true);
+    let mut app = test_app();
+    app.input_box.replace(Submission {
+        text: format!("![]({url})"),
+        images: Vec::new(),
+    });
+    assert!(app.image_paste_rx.is_empty());
+    app.input_box.discard();
+    go.send(()).unwrap();
+    app.update(Msg::Paste(format!("![]({url})")));
+    finish_reading(&mut app);
+    server.join().unwrap();
+    assert_eq!(app.input_box.buffer.value(), "[Image 1]");
+}
+
+#[test_case(png_bytes(), false, "blocked" ; "a_private_address")]
+#[test_case(b"<html></html>".to_vec(), true, crate::image::NOT_AN_IMAGE ; "no_image")]
+fn a_link_that_cannot_be_read_stays_text(body: Vec<u8>, allowed: bool, error: &str) {
+    let (go, wait) = flume::bounded(1);
+    let (url, server) = serve_once(body, wait, allowed);
+    let mut app = test_app();
+    let text = format!("{LINK_PREFIX}![]({url})");
+    go.send(()).unwrap();
+    type_text(&mut app, &text);
+    finish_reading(&mut app);
+    assert_eq!(app.input_box.buffer.value(), text);
+    assert!(app.input_box.pending_images().is_empty());
+    let notice = app.last_notice().unwrap_or_default();
+    assert!(notice.contains(error), "{notice}");
+    if allowed {
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_click_opens_an_image_and_its_cross_removes_it() {
+    let mut app = test_app();
+    with_image(&mut app);
+    let at = Position::new(0, 0);
+    app.dispatch_click(ClickTarget::PromptImage(0), at);
+    assert!(app.image_viewer.is_open());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(!app.image_viewer.is_open());
+    app.dispatch_click(ClickTarget::PromptImageRemove(0), at);
+    assert!(app.input_box.pending_images().is_empty());
+    assert_eq!(app.input_box.buffer.value(), "");
 }

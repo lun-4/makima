@@ -8,6 +8,7 @@ use crate::components::queue_panel;
 use crate::components::session_layout::{Bottom, SessionLayout, Wanted};
 use crate::components::session_screen::{AskOnScreen, SessionScreen};
 use crate::components::toasts;
+use crate::image;
 use crate::selection;
 use crate::theme;
 use makima_lua::{BuiltinAction, Split};
@@ -46,6 +47,14 @@ impl App {
         modal_rects.extend(self.render_permission(frame, &layout));
         self.render_pickers(frame, &mut modal_rects);
         self.render_help(frame, &mut modal_rects);
+        let viewer = self.image_viewer.view(frame, frame.area());
+        if !viewer.is_empty() {
+            self.screen
+                .pointer
+                .hits
+                .surface(Surface::Image, viewer, true);
+            modal_rects.push(viewer);
+        }
         self.screen.draw_menu(frame, frame.area());
         let overlay_rect = modal_rects
             .iter()
@@ -75,7 +84,10 @@ impl App {
             layout: &layout,
             field: match layout.is_taken {
                 true => Rect::default(),
-                false => layout.input,
+                false => below_images(
+                    layout.input,
+                    self.input_box.strip_height(layout.input.width),
+                ),
             },
             is_form: self.plan_form_active(),
             hides_below: self.form_active() || self.screen.floats.below_is_input(),
@@ -222,6 +234,9 @@ impl App {
                 && buffer.cursor_byte_offset() == buffer.line(0).len())
             .then(|| self.command_palette.argument_ghost(buffer.line(0)))
             .flatten();
+            let loading = self.image_paste_rx.iter();
+            let loading = loading.filter_map(|paste| paste.url.as_deref().map(image::url_name));
+            self.input_box.set_loading(loading.collect());
             self.input_box.view(
                 frame,
                 layout.input,
@@ -234,6 +249,8 @@ impl App {
             );
             let hit = self.input_box.scrollbar_hit();
             self.screen.push_scrollbar(hit, ScrollOwner::Input);
+            let hits = self.input_box.image_hits();
+            self.absorb_hits(hits);
             if !self.command_palette.is_active() && !self.any_overlay_open() {
                 self.file_completion.view(frame, layout.input);
                 let hits = self.file_completion.hits();
@@ -388,5 +405,16 @@ impl App {
             }
         }
         Some(Line::from(spans))
+    }
+}
+
+/// {field} without the rows of the images above its text, which are no text
+/// to select or to place the cursor in.
+fn below_images(field: Rect, rows: u16) -> Rect {
+    let rows = rows.min(field.height.saturating_sub(2));
+    Rect {
+        y: field.y + rows,
+        height: field.height - rows,
+        ..field
     }
 }

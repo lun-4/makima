@@ -58,6 +58,7 @@ enum First {
 pub(super) enum Over {
     Rewinding,
     Help,
+    Image,
     Picker(PickerId),
 }
 
@@ -267,6 +268,9 @@ impl App {
     pub(super) fn over(&self) -> Option<Over> {
         if self.phase.is_rewinding() {
             return Some(Over::Rewinding);
+        }
+        if self.image_viewer.is_open() {
+            return Some(Over::Image);
         }
         if self.help_modal.is_open() {
             return Some(Over::Help);

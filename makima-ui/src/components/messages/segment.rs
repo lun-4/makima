@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::render_worker::RenderWorker;
 use crate::repaint::Dirty;
-use crate::terminal_image::InlineImage;
+use crate::terminal_image::{InlineImage, MAX_IMAGE_ROWS};
 use crate::wrap;
 use makima_providers::ImageSource;
 
@@ -153,7 +153,7 @@ impl Segment {
                 previous
                     .next()
                     .filter(|image| Arc::ptr_eq(&image.source().data, &source.data))
-                    .unwrap_or_else(|| InlineImage::new(source, fallback))
+                    .unwrap_or_else(|| InlineImage::new(source, fallback, MAX_IMAGE_ROWS))
             })
             .collect();
     }

@@ -61,7 +61,10 @@ impl App {
         let front = self.front();
         let is_other = matches!(
             front,
-            Front::Permission | Front::Question | Front::Window | Front::Above(Over::Help)
+            Front::Permission
+                | Front::Question
+                | Front::Window
+                | Front::Above(Over::Help | Over::Image)
         );
         if is_other || self.plan_approval_pending {
             return contexts;

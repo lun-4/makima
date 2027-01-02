@@ -10,6 +10,9 @@ use makima_storage::input_history::Prompt;
 use crate::highlight::TAB_SPACES;
 
 pub mod layout;
+pub mod markers;
+
+use markers::{marker, markers, remove_markers, replace_markers, with_all_markers};
 
 /// How many line changes a reader can catch up from before it must rebuild.
 const CHANGE_LOG: usize = 64;
@@ -61,43 +64,46 @@ pub enum EditKind {
 pub struct Recall {
     pub prompt: Arc<Prompt>,
     pub draft: TextBuffer,
-    pub images: Vec<ImageSource>,
 }
 
 impl Recall {
     /// Whether `buffer`, which covers the draft, still has the prompt as it was
     /// sent.
     pub fn is_untouched_in(&self, buffer: &TextBuffer) -> bool {
-        buffer.holds(self.prompt.text())
+        buffer.holds(&with_all_markers(
+            self.prompt.text().to_owned(),
+            buffer.images().len(),
+        ))
     }
 }
 
 /// What a step took out of the chat input besides text. Undo hands it back.
 pub enum Replaced {
-    Cleared {
-        images: Vec<ImageSource>,
-        recalled: Option<Recall>,
-    },
+    Cleared(Option<Recall>),
     /// The prompt shown before another one.
     Prompt(Arc<Prompt>),
-    /// The prompt that covered the draft, with its edits and undo steps. The
-    /// first `own_images` of the images are those of the draft.
+    /// The prompt that covered the draft, with its edits and undo steps.
     Cover {
         prompt: Arc<Prompt>,
         buffer: TextBuffer,
-        own_images: usize,
     },
 }
 
-/// The text and cursor from before an edit.
+/// The text, images and cursor from before an edit.
 struct UndoStep {
     lines: Vec<String>,
+    images: Vec<ImageSource>,
     cursor: (usize, usize),
     replaced: Option<Replaced>,
 }
 
+/// Text with the images that its `[Image N]` markers stand for. An edit that
+/// takes the last marker of an image takes the image, and the markers of
+/// those after it count down, so they always go from 1 to the number of
+/// images. Undo brings both back together.
 pub struct TextBuffer {
     lines: Vec<String>,
+    images: Vec<ImageSource>,
     raw_x: usize,
     cursor_y: usize,
     version: u64,
@@ -125,6 +131,7 @@ impl TextBuffer {
     pub fn new(input: String) -> Self {
         Self {
             lines: split_lines(&input),
+            images: Vec::new(),
             raw_x: 0,
             cursor_y: 0,
             version: 0,
@@ -134,6 +141,136 @@ impl TextBuffer {
             undo: VecDeque::new(),
             last_edit: None,
         }
+    }
+
+    /// {text} with {images}, and a marker at the end for each image that it
+    /// has none for.
+    pub fn with_images(text: String, images: Vec<ImageSource>) -> Self {
+        let mut buffer = Self::new(with_all_markers(text, images.len()));
+        buffer.images = images;
+        buffer
+    }
+
+    pub fn images(&self) -> &[ImageSource] {
+        &self.images
+    }
+
+    /// Inserts {text}, which holds the marker of {source}, as one undo step.
+    pub fn attach_image(&mut self, source: ImageSource, text: &str) {
+        self.edit(EditKind::Single, |buf| {
+            buf.images.push(source);
+            buf.insert_text(text);
+        });
+    }
+
+    /// The marker of the next image that is attached.
+    pub fn next_marker(&self) -> String {
+        marker(self.images.len() + 1)
+    }
+
+    /// Takes the images whose index {gone} names, and their markers, as one
+    /// undo step.
+    pub fn remove_images(&mut self, gone: impl Fn(usize) -> bool) {
+        self.edit(EditKind::Single, |buf| buf.strip_markers(gone));
+    }
+
+    /// Takes the images from {index} on, and their markers, with no undo step.
+    pub fn drop_images_from(&mut self, index: usize) {
+        self.strip_markers(|it| it >= index);
+        self.settle_images();
+    }
+
+    /// Adds {images} and their markers at the end, with no undo step.
+    pub fn join_images(&mut self, images: &[ImageSource]) {
+        if images.is_empty() {
+            return;
+        }
+        let cursor = self.cursor_byte_offset();
+        self.images.extend_from_slice(images);
+        let text = with_all_markers(self.value(), self.images.len());
+        self.replace_text(&text, cursor);
+    }
+
+    fn strip_markers(&mut self, gone: impl Fn(usize) -> bool) {
+        let text = self.value();
+        let cursor = self.cursor_byte_offset();
+        let (left, cursor) = remove_markers(&text, self.images.len(), cursor, |n| gone(n - 1));
+        if left != text {
+            self.replace_text(&left, cursor);
+        }
+    }
+
+    /// Puts the marker of {source} in the place of the first {found}, as one
+    /// undo step, or gives `false` when the text has no {found}.
+    pub fn replace_with_image(&mut self, found: &str, source: ImageSource) -> bool {
+        let text = self.value();
+        let Some(start) = text.find(found) else {
+            return false;
+        };
+        let cursor = self.cursor_byte_offset();
+        let new_marker = self.next_marker();
+        let cursor = match cursor {
+            at if at <= start => at,
+            at if at < start + found.len() => start + new_marker.len(),
+            at => at - found.len() + new_marker.len(),
+        };
+        let mut replaced = text;
+        replaced.replace_range(start..start + found.len(), &new_marker);
+        self.edit(EditKind::Single, |buf| {
+            buf.images.push(source);
+            buf.replace_text(&replaced, cursor);
+        });
+        true
+    }
+
+    /// Drops the images whose markers are gone, and counts the markers of
+    /// those after them down.
+    fn settle_images(&mut self) {
+        if self.images.is_empty() {
+            return;
+        }
+        let text = self.value();
+        let mut has = vec![false; self.images.len()];
+        for (_, number) in markers(&text, has.len()) {
+            has[number - 1] = true;
+        }
+        if has.iter().all(|&kept| kept) {
+            return;
+        }
+        let mut kept = has.iter();
+        self.images.retain(|_| *kept.next().unwrap_or(&false));
+        let numbers: Vec<usize> = has
+            .iter()
+            .scan(0, |count, &kept| {
+                *count += usize::from(kept);
+                Some(*count)
+            })
+            .collect();
+        self.rewrite_markers(has.len(), |n| marker(numbers[n - 1]));
+    }
+
+    fn rewrite_markers(&mut self, count: usize, by: impl FnMut(usize) -> String) {
+        let text = self.value();
+        let (rewritten, cursor) = replace_markers(&text, count, self.cursor_byte_offset(), by);
+        if rewritten != text {
+            self.replace_text(&rewritten, cursor);
+        }
+    }
+
+    /// The bytes of the marker on the cursor's line that ends at char {x}, or
+    /// with {ends} false, starts there.
+    fn marker_at(&self, x: usize, ends: bool) -> Option<Range<usize>> {
+        let line = self.current_line();
+        let at = Self::char_to_byte(line, x);
+        markers(line, self.images.len())
+            .map(|(range, _)| range)
+            .find(|range| {
+                if ends {
+                    range.end == at
+                } else {
+                    range.start == at
+                }
+            })
     }
 
     /// Moves whenever the text does, so a reader tells a stale layout from a
@@ -196,6 +333,7 @@ impl TextBuffer {
     pub fn edit(&mut self, kind: EditKind, apply: impl FnOnce(&mut Self)) {
         let before = (!self.extends_last_step(kind)).then(|| self.undo_step(None));
         apply(self);
+        self.settle_images();
         if let Some(step) = before {
             if step.lines == self.lines {
                 return;
@@ -210,11 +348,13 @@ impl TextBuffer {
     pub fn replace_undoable(&mut self, text: &str, replaced: Replaced) {
         self.push_undo(self.undo_step(Some(replaced)));
         self.replace_text(text, 0);
+        self.settle_images();
     }
 
     fn undo_step(&self, replaced: Option<Replaced>) -> UndoStep {
         UndoStep {
             lines: self.lines.clone(),
+            images: self.images.clone(),
             cursor: self.position(),
             replaced,
         }
@@ -254,10 +394,12 @@ impl TextBuffer {
     pub fn undo(&mut self) -> Option<Option<Replaced>> {
         let UndoStep {
             lines,
+            images,
             cursor: (y, x),
             replaced,
         } = self.undo.pop_back()?;
         self.replace_lines(lines);
+        self.images = images;
         self.set_cursor(y, x);
         Some(replaced)
     }
@@ -480,7 +622,11 @@ impl TextBuffer {
             return;
         }
         let x = self.x();
-        if x == 0 {
+        if let Some(marker) = self.marker_at(x, true) {
+            self.lines[self.cursor_y].replace_range(marker.clone(), "");
+            self.raw_x = Self::byte_to_char(self.current_line(), marker.start);
+            self.touch_line(self.cursor_y);
+        } else if x == 0 {
             self.merge_with_previous_line();
         } else {
             let bx = Self::char_to_byte(self.current_line(), x - 1);
@@ -495,7 +641,10 @@ impl TextBuffer {
             return;
         }
         let x = self.x();
-        if x == self.current_line_len() {
+        if let Some(marker) = self.marker_at(x, false) {
+            self.lines[self.cursor_y].replace_range(marker, "");
+            self.touch_line(self.cursor_y);
+        } else if x == self.current_line_len() {
             self.merge_with_next_line();
         } else {
             let bx = self.byte_x();
@@ -844,6 +993,7 @@ impl TextBuffer {
 mod tests {
     use super::{EditKind, EditResult, MAX_UNDO, TextBuffer};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use makima_providers::{ImageMediaType, ImageSource};
     use std::iter;
     use test_case::test_case;
 
@@ -1395,5 +1545,89 @@ mod tests {
         buf.kill_to_start_of_line();
         assert_eq!(buf.value(), "hello world");
         assert_eq!(buf.x(), 0);
+    }
+
+    fn image(name: &str) -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, name.into())
+    }
+
+    /// Two images, the cursor behind the marker of the first.
+    fn two_images() -> TextBuffer {
+        let images = vec![image("first"), image("second")];
+        let mut buf = TextBuffer::with_images("a [Image 1] b [Image 2]".into(), images);
+        buf.set_cursor(0, 11);
+        buf
+    }
+
+    #[test_case(KeyCode::Backspace, 11 ; "backspace_behind_it")]
+    #[test_case(KeyCode::Delete, 2 ; "delete_before_it")]
+    fn a_marker_goes_as_a_whole_with_its_image(code: KeyCode, x: usize) {
+        let mut buf = two_images();
+        buf.set_cursor(0, x);
+        buf.handle_key(plain(code));
+        assert_eq!(buf.value(), "a  b [Image 1]");
+        assert_eq!(buf.images(), [image("second")]);
+        assert_eq!(buf.x(), 2);
+    }
+
+    #[test]
+    fn undo_brings_back_the_marker_and_the_image() {
+        let mut buf = two_images();
+        buf.handle_key(plain(KeyCode::Backspace));
+        buf.undo();
+        assert_eq!(buf.value(), "a [Image 1] b [Image 2]");
+        assert_eq!(buf.images(), [image("first"), image("second")]);
+    }
+
+    #[test]
+    fn a_marker_that_is_edited_is_no_marker() {
+        let mut buf = two_images();
+        buf.set_cursor(0, 5);
+        buf.handle_key(plain(KeyCode::Char('x')));
+        assert_eq!(buf.value(), "a [Imxage 1] b [Image 1]");
+        assert_eq!(buf.images(), [image("second")]);
+    }
+
+    #[test]
+    fn a_removed_image_takes_all_its_markers() {
+        let images = vec![image("first"), image("second")];
+        let text = "[Image 2] x [Image 1] y [Image 2]";
+        let mut buf = TextBuffer::with_images(text.into(), images);
+        buf.remove_images(|index| index == 1);
+        assert_eq!(buf.value(), "x [Image 1] y");
+        assert_eq!(buf.images(), [image("first")]);
+    }
+
+    #[test]
+    fn the_markers_of_later_images_count_down_and_keep_the_cursor() {
+        let images = (1..=10).map(|n| image(&n.to_string())).collect();
+        let text: Vec<String> = (1..=10).map(|n| format!("[Image {n}]")).collect();
+        let mut buf = TextBuffer::with_images(text.join(""), images);
+        buf.move_to_end();
+        buf.remove_images(|index| index == 0);
+        let expected: Vec<String> = (1..=9).map(|n| format!("[Image {n}]")).collect();
+        assert_eq!(buf.value(), expected.join(""));
+        assert_eq!(buf.images().len(), 9);
+        assert_eq!(buf.cursor_byte_offset(), buf.value().len());
+    }
+
+    #[test_case(0, 0 ; "cursor_before")]
+    #[test_case(12, 13 ; "cursor_inside")]
+    #[test_case(27, 14 ; "cursor_after")]
+    fn a_link_makes_way_for_the_marker_of_its_image(cursor: usize, expected: usize) {
+        const LINK: &str = "![](https://a.b/c.png)";
+        let mut buf = TextBuffer::new(format!("see {LINK} x"));
+        buf.set_cursor_byte_offset(cursor);
+        assert!(buf.replace_with_image(LINK, image("web")));
+        assert_eq!(buf.value(), "see [Image 1] x");
+        assert_eq!(buf.images(), [image("web")]);
+        assert_eq!(buf.cursor_byte_offset(), expected);
+        assert!(!buf.replace_with_image(LINK, image("gone")));
+    }
+
+    #[test]
+    fn text_from_elsewhere_gets_the_markers_it_lacks() {
+        let buf = TextBuffer::with_images("caption".into(), vec![image("only")]);
+        assert_eq!(buf.value(), "caption [Image 1]");
     }
 }

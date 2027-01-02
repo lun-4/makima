@@ -220,7 +220,7 @@ fn cut_leaves_the_images_it_did_not_copy() {
 
     press(&mut app, CUT_KEY);
 
-    assert!(app.input_box.buffer.value().is_empty());
+    assert_eq!(app.input_box.buffer.value(), "[Image 1]");
     assert_eq!(app.input_box.take_pending_images().len(), 1);
 }
 

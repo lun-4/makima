@@ -235,7 +235,11 @@ mod tests {
         app.follow_saved();
         let left = app.typed_journal();
         let kept = left.draft(None).unwrap();
-        assert_eq!((kept.text(), kept.images().len()), (draft.as_str(), 1));
+        let with_marker = format!("{draft} [Image 1]");
+        assert_eq!(
+            (kept.text(), kept.images().len()),
+            (with_marker.as_str(), 1)
+        );
 
         let mut again = test_app();
         let journal = again.journal().unwrap();
@@ -246,7 +250,7 @@ mod tests {
             Some(kept.images().to_vec()),
         );
         again.restore_resumed_session();
-        assert_eq!(again.input_box.buffer.value(), draft);
+        assert_eq!(again.input_box.buffer.value(), with_marker);
         assert_eq!(again.input_box.pending_images().len(), 1);
     }
 
@@ -364,7 +368,11 @@ mod tests {
         assert!(app.hear_lines());
         assert!(!app.is_sending() && app.input_box.is_empty());
         app.swap_input(Some(child));
-        assert!(app.input_box.typed() == removed);
+        let marked = Submission {
+            text: format!("{TEXT} [Image 1]"),
+            ..removed
+        };
+        assert!(app.input_box.typed() == marked);
     }
 
     /// Or it would be sent twice.
@@ -480,7 +488,7 @@ mod tests {
         let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
         app.give_back(TEXT.to_owned(), vec![image], REFUSED);
         let typed = app.input_box.typed();
-        assert_eq!(typed.text, format!("{TEXT}\nsomething new"));
+        assert_eq!(typed.text, format!("{TEXT}\nsomething new [Image 1]"));
         assert_eq!(typed.images.len(), 1);
         let notice = app.last_notice().unwrap();
         assert!(notice.contains(REFUSED) && notice.contains(NOT_SENT));

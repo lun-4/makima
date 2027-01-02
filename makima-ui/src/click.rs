@@ -66,6 +66,8 @@ pub enum Surface {
     Completion,
     Toasts,
     Bar,
+    /// An image of the prompt, large.
+    Image,
     /// What a holder of its own has above a session, whatever that is.
     Above,
 }
@@ -110,6 +112,9 @@ pub enum ClickTarget {
         index: usize,
     },
     Scrollbar(ScrollOwner),
+    /// An image of the prompt, which opens large.
+    PromptImage(usize),
+    PromptImageRemove(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
