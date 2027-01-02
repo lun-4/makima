@@ -12,9 +12,7 @@ use crate::highlight::TAB_SPACES;
 pub mod layout;
 pub mod markers;
 
-use markers::{
-    marker, markers, remove_markers, replace_markers, with_all_markers, without_markers_beyond,
-};
+use markers::{marker, markers, remove_markers, replace_markers, with_all_markers};
 
 /// How many line changes a reader can catch up from before it must rebuild.
 const CHANGE_LOG: usize = 64;
@@ -146,10 +144,9 @@ impl TextBuffer {
         }
     }
 
-    /// {text} with {images}, a marker at the end for each image that it has
-    /// none for, and none for an image that is not there.
+    /// {text} with {images}, and a marker at the end for each image that it
+    /// has none for.
     pub fn with_images(text: String, images: Vec<ImageSource>) -> Self {
-        let text = without_markers_beyond(&text, images.len());
         let mut buffer = Self::new(with_all_markers(text, images.len()));
         buffer.images = images;
         buffer
@@ -279,23 +276,15 @@ impl TextBuffer {
         })
     }
 
-    /// The bytes of the marker on the cursor's line that ends at char {x}, or
-    /// with {ends} false, starts there.
-    fn marker_at(&self, x: usize, ends: bool) -> Option<Range<usize>> {
+    /// The bytes of the marker on the cursor's line that char {x} is part of.
+    fn marker_around(&self, x: usize) -> Option<Range<usize>> {
         if self.images.is_empty() {
             return None;
         }
         let line = self.current_line();
-        let at = Self::char_to_byte(line, x);
-        markers(line, self.images.len())
-            .map(|(range, _)| range)
-            .find(|range| {
-                if ends {
-                    range.end == at
-                } else {
-                    range.start == at
-                }
-            })
+        let char = Self::char_to_byte(line, x)..Self::char_to_byte(line, x + 1);
+        let around = self.over_markers(char.clone());
+        (around != char).then_some(around)
     }
 
     /// Moves whenever the text does, so a reader tells a stale layout from a
@@ -647,7 +636,10 @@ impl TextBuffer {
             return;
         }
         let x = self.x();
-        if let Some(marker) = self.marker_at(x, true) {
+        if let Some(marker) = x
+            .checked_sub(1)
+            .and_then(|before| self.marker_around(before))
+        {
             self.lines[self.cursor_y].replace_range(marker.clone(), "");
             self.raw_x = Self::byte_to_char(self.current_line(), marker.start);
             self.touch_line(self.cursor_y);
@@ -666,7 +658,11 @@ impl TextBuffer {
             return;
         }
         let x = self.x();
-        if let Some(marker) = self.marker_at(x, false) {
+        if let Some(marker) = self
+            .marker_around(x)
+            .filter(|_| x < self.current_line_len())
+        {
+            self.raw_x = Self::byte_to_char(self.current_line(), marker.start);
             self.lines[self.cursor_y].replace_range(marker, "");
             self.touch_line(self.cursor_y);
         } else if x == self.current_line_len() {
@@ -1589,6 +1585,8 @@ mod tests {
 
     #[test_case(KeyCode::Backspace, 11 ; "backspace_behind_it")]
     #[test_case(KeyCode::Delete, 2 ; "delete_before_it")]
+    #[test_case(KeyCode::Backspace, 6 ; "backspace_inside_it")]
+    #[test_case(KeyCode::Delete, 6 ; "delete_inside_it")]
     fn a_marker_goes_as_a_whole_with_its_image(code: KeyCode, x: usize) {
         let mut buf = two_images();
         buf.set_cursor(0, x);

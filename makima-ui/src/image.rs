@@ -130,6 +130,10 @@ pub(crate) fn link_at_end(text: &str) -> Option<ImageLink> {
     link_at(&text[start..]).filter(|link| link.markdown.len() == text.len() - start)
 }
 
+pub(crate) fn starts_with_link(text: &str) -> bool {
+    link_at(text).is_some()
+}
+
 /// The `![alt](url)` that {text} starts with.
 fn link_at(text: &str) -> Option<ImageLink> {
     let rest = text.strip_prefix(LINK_HEAD)?;

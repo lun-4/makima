@@ -9,6 +9,7 @@ use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
 use crate::text_buffer::markers::{
     commands_first, marker, replace_markers, with_all_markers, without_markers,
+    without_markers_beyond,
 };
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
 use crate::theme;
@@ -154,6 +155,13 @@ impl<'a> Draft<'a> {
     }
 }
 
+/// What another client, an older save or a message that came back left: the
+/// markers of images that are not there go, as the next image would take them.
+fn from_elsewhere(typed: Submission) -> TextBuffer {
+    let text = without_markers_beyond(&typed.text, typed.images.len());
+    TextBuffer::with_images(text, typed.images)
+}
+
 /// Whether {buffer} has images and nothing else but their markers.
 fn holds_only_images(buffer: &TextBuffer) -> bool {
     let count = buffer.images().len();
@@ -225,7 +233,7 @@ pub(crate) struct ParkedInput {
 
 impl ParkedInput {
     pub(crate) fn new(typed: Submission) -> Self {
-        let mut buffer = TextBuffer::with_images(typed.text, typed.images);
+        let mut buffer = from_elsewhere(typed);
         buffer.move_to_end();
         Self {
             buffer,
@@ -644,7 +652,7 @@ impl InputBox {
         self.strip.unfocus();
         self.recalled = None;
         self.preferred_column = None;
-        self.buffer = TextBuffer::with_images(typed.text, typed.images);
+        self.buffer = from_elsewhere(typed);
         self.buffer.move_to_end();
     }
 
@@ -3731,5 +3739,22 @@ abcdef"
             .iter()
             .find(|hit| hit.target == ClickTarget::PromptImageRemove(0));
         assert!(cross.is_some_and(|hit| hit.rect.right() <= WIDTH));
+    }
+
+    /// Sent without an image, the marker is text, and the history keeps it.
+    #[test]
+    fn a_recalled_prompt_keeps_a_marker_that_is_text() {
+        const PROMPT: &str = "fix the [Image 1] parser";
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        submit_text(&mut input, PROMPT);
+        input.set_input("draft".into());
+        input.history_up();
+        assert_eq!(input.buffer.value(), PROMPT);
+        assert_eq!(input.submit().map(|sub| sub.text).as_deref(), Some(PROMPT));
+        assert_eq!(
+            input.buffer.value(),
+            "draft",
+            "the draft under it comes back"
+        );
     }
 }

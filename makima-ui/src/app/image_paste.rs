@@ -167,7 +167,8 @@ impl App {
                     {
                         Some(ATTACHED_LIMIT_ERROR)
                     } else {
-                        (!input.attach_pasted(pasted)).then_some(LINK_GONE)
+                        let is_there = input.pending_images().contains(&pasted.source);
+                        (!input.attach_pasted(pasted) && !is_there).then_some(LINK_GONE)
                     }
                 });
                 if let Some(refusal) = refusal {
@@ -203,13 +204,15 @@ impl App {
     fn attach(&mut self, pasted: Pasted) {
         let images = self.input_box.pending_images();
         let is_reused = is_reused(&pasted, images);
+        let is_there = images.contains(&pasted.source);
         if !self.focused_supports_vision() {
             self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
         } else if !is_reused && !image::has_room_for(images, &pasted.source) {
             self.paste_failed(ATTACHED_LIMIT_ERROR);
         } else if self.input_box.attach_pasted(pasted) {
             self.notify(Notice::info("Image attached"));
-        } else {
+        } else if !is_there {
+            // A link typed twice waits twice for the one that took its place.
             self.paste_failed(LINK_GONE);
         }
     }

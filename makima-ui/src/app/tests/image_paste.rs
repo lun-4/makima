@@ -520,3 +520,17 @@ fn a_link_that_is_read_neither_holds_back_ctrl_v_nor_a_message_without_it() {
     assert!(app.image_paste_rx.is_empty(), "the link went");
     assert_ne!(app.last_notice(), Some(IMAGE_NOT_READ));
 }
+
+#[test]
+fn a_prompt_that_starts_with_a_link_is_no_shell_command() {
+    let (_go, wait) = flume::bounded(1);
+    let (url, _server) = serve_once(png_bytes(), wait, true);
+    let mut app = test_app();
+    type_text(&mut app, &format!("![]({url}) what is it"));
+    assert!(app.press_enter().is_empty());
+    assert_eq!(
+        app.last_notice(),
+        Some(IMAGE_NOT_READ),
+        "it waits for the image"
+    );
+}

@@ -8,6 +8,8 @@ const HEAD: &str = "[Image ";
 const TAIL: char = ']';
 /// What starts a command or a `!` command.
 const COMMAND_PREFIXES: [char; 2] = ['/', '!'];
+/// How the markdown of an image starts, which is no `!` command.
+const IMAGE_LINK: &str = "![";
 
 pub fn marker(number: usize) -> String {
     format!("{HEAD}{number}{TAIL}")
@@ -111,7 +113,8 @@ pub fn commands_first(text: String, count: usize) -> String {
         leading.push(&rest[range.clone()]);
         rest = rest[range.end..].trim_start();
     }
-    if leading.is_empty() || !rest.starts_with(COMMAND_PREFIXES) {
+    let is_command = rest.starts_with(COMMAND_PREFIXES) && !rest.starts_with(IMAGE_LINK);
+    if leading.is_empty() || !is_command {
         return text;
     }
     format!("{rest} {}", leading.join(" "))
@@ -179,6 +182,7 @@ mod tests {
     #[test_case("[Image 1] [Image 2] !ls", "!ls [Image 1] [Image 2]" ; "a_shell_command")]
     #[test_case("[Image 1] look", "[Image 1] look" ; "a_message")]
     #[test_case("/btw [Image 1]", "/btw [Image 1]" ; "a_command_before")]
+    #[test_case("[Image 1] ![](https://a.b/c.png)", "[Image 1] ![](https://a.b/c.png)" ; "a_link")]
     fn a_command_goes_before_the_markers_it_follows(text: &str, expected: &str) {
         assert_eq!(commands_first(text.into(), 2), expected);
     }
