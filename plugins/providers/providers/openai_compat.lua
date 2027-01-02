@@ -3,7 +3,8 @@
 -- and auth status. `M.provider(def)` returns a `register_provider` spec.
 --
 -- {def} fields:
---   `id`, `display_name`, `env` (API key variable), `base_url` (default).
+--   `id`, `display_name`, `env` (API key variable, or a list of them where the
+--   first that is set wins), `base_url` (default).
 --   `plans`: optional `{ id, label, base_url?, model?, login_url? }` list,
 --   chosen at login and stored as `plan` in `providers.toml`.
 --   `login_url`, `model`: the key page and default model id after login.
@@ -364,11 +365,7 @@ function M.auth_status(def)
     end
     local details = {}
     if source == "env" then
-      local label = config.api_key_env or env_name
-      if type(label) == "table" then
-        label = label[1]
-      end
-      details[#details + 1] = "via " .. label
+      details[#details + 1] = "via " .. env_name
     elseif source == "saved" then
       details[#details + 1] = "key: " .. mask(keys[1])
     end

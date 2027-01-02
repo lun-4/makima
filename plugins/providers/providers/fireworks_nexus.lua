@@ -17,7 +17,7 @@ local TEXT = "text"
 local AUTO = "auto"
 local FULL = 100
 local FIVE_HOURS = 5
-local DIALECT = { supported = { "low", "medium", "high", "xhigh" }, adaptive = "high", off = "none" }
+local DIALECT = { supported = { "low", "medium", "high", "xhigh", "max" }, adaptive = "high", off = "none" }
 
 local function pricing(input, output, cache_read)
   return { input = input, output = output, cache_write = 0, cache_read = cache_read }

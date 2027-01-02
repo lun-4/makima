@@ -404,7 +404,7 @@ Fireworks Nexus serves open models and Nexus Auto (`auto`) through the Fireworks
 | strong | **claude-sonnet-5-6** (default) | $2.00 / $10.00 | 1000K ctx / 65K out |
 | strong | gpt-6.1-sol | $2.00 / $10.00 | 1050K ctx / 65K out |
 
-Command Code serves Anthropic models over the Messages API and other models over Chat Completions from one key. Create a Provider API key at [commandcode.ai/settings/keys](https://commandcode.ai/settings/keys) and set `COMMANDCODE_API_KEY` (or `COMMAND_CODE_API_KEY` or `CMD_API_KEY`). Models and prices come from the live `/provider/v1/models?view=client` catalog; the table below lists a few defaults. Requests carry a stable `CommandCode-Session-Id` header per conversation, as the API requires.
+Command Code serves Anthropic models over the Messages API and other models over Chat Completions from one key. Create a Provider API key at [commandcode.ai/settings/keys](https://commandcode.ai/settings/keys) and set `COMMANDCODE_API_KEY` (or `COMMAND_CODE_API_KEY` or `CMD_API_KEY`). Models and prices come from the live `/provider/v1/models?view=client` catalog; the table above lists a few defaults. Requests carry a stable `CommandCode-Session-Id` header per conversation, as the API requires.
 
 ### Stencil (omp pass)
 

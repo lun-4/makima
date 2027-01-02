@@ -105,6 +105,41 @@ t.case("parse_model_reads_pricing_efforts_and_vision", function()
   t.eq(commandcode.parse_model(catalog().data[3]), nil)
   local haiku = commandcode.parse_model({ id = "claude-haiku-4-5-20251001", context_length = 1000000 })
   t.eq(haiku.supports_thinking, true)
+  t.eq(haiku.max_output_tokens, 64000)
+end)
+
+t.case("claude_alias_of_a_newer_release_thinks_and_is_sent_as_it", function()
+  local ctx = t.provider_ctx({ messages_sse("ok") })
+  local alias = {
+    id = "claude-opus-4-6",
+    max_output_tokens = 64000,
+    provider_data = { canonical = "claude-opus-4-7" },
+  }
+  local instance = assert(commandcode.provider().prepare(ctx, alias, { api_key = "k" }))
+  local sent_request = request("claude-opus-4-6", { thinking = { kind = "effort", level = "high" } })
+  sent_request.model.provider_data = alias.provider_data
+  assert(instance.stream(ctx, sent_request, t.recorder()))
+  local body = makima.json.decode(ctx.requests[1].body)
+  t.eq(body.model, "claude-opus-4-7")
+  t.eq(body.thinking.type, "adaptive")
+  t.eq(body.output_config.effort, "high")
+end)
+
+t.case("session_header_falls_back_to_the_conversation", function()
+  local headers = commandcode.encode(
+    {},
+    { thinking = { kind = "off" }, model = {}, invocation = { conversation_id = "c1" } },
+    {}
+  )
+  t.same(headers, { ["CommandCode-Session-Id"] = "c1" })
+end)
+
+t.case("models_without_an_off_effort_think_always", function()
+  local model = commandcode.parse_model({ id = "gpt-6.1-sol", reasoningEfforts = { "low", "high" } })
+  t.eq(commandcode.dialect(model).off, false)
+  local body = {}
+  commandcode.encode(body, { thinking = { kind = "off" }, model = {} }, model)
+  t.eq(body.reasoning_effort, nil)
 end)
 
 t.case("list_models_adds_aliases_and_reads_client_catalog", function()

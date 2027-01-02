@@ -58,11 +58,23 @@ local function efforts(row)
   return levels, off
 end
 
+local function data_of(model)
+  return type(model.provider_data) == "table" and model.provider_data or {}
+end
+
+-- The id the catalog lists {model} under, which an alias may name an older
+-- release than.
+local function canonical(model)
+  local id = data_of(model).canonical
+  return type(id) == "string" and id or model.id
+end
+
 function M.dialect(model)
-  if M.is_anthropic(model.id) then
-    return anthropic.dialect(model)
+  local id = canonical(model)
+  if M.is_anthropic(id) then
+    return anthropic.dialect({ id = id })
   end
-  local data = type(model.provider_data) == "table" and model.provider_data or {}
+  local data = data_of(model)
   local supported = type(data.efforts) == "table" and data.efforts or {}
   if #supported == 0 then
     return nil
@@ -70,7 +82,7 @@ function M.dialect(model)
   return {
     supported = supported,
     adaptive = "high",
-    off = data.off and thinking.OFF or nil,
+    off = data.off and thinking.OFF or false,
   }
 end
 
@@ -82,7 +94,8 @@ function M.parse_model(row)
   local model = {
     id = row.id,
     context_window = compat.limit(row.context_length),
-    max_output_tokens = compat.limit(row.maxOutputTokens),
+    max_output_tokens = compat.limit(row.maxOutputTokens)
+      or (M.is_anthropic(row.id) and compat.describe(anthropic_provider.def, { id = row.id }).max_output_tokens or nil),
     supports_thinking = #levels > 0 or M.is_anthropic(row.id),
     supports_vision = has(row.inputModalities, IMAGE),
   }
@@ -114,6 +127,8 @@ function M.list_models(ctx, client)
           seen[alias] = true
           local copy = table.clone(model)
           copy.id = alias
+          copy.provider_data = table.clone(model.provider_data or {})
+          copy.provider_data.canonical = model.id
           models[#models + 1] = copy
         end
       end
@@ -132,7 +147,13 @@ function M.encode(body, request, model)
       body.reasoning_effort = thinking.effort(request.thinking, d, thinking.max_budget(request.model))
     end
   end
-  return { [M.SESSION_HEADER] = request.session_id or M.SESSION_FALLBACK }
+  return { [M.SESSION_HEADER] = M.session(request) }
+end
+
+-- The API wants one id per conversation and a new one for the next.
+function M.session(request)
+  local invocation = type(request.invocation) == "table" and request.invocation or {}
+  return request.session_id or invocation.conversation_id or M.SESSION_FALLBACK
 end
 
 local function messages_base(base)
@@ -151,15 +172,20 @@ function M.stream_anthropic(client, model, ctx, request, emit)
     base = messages_base(client.base),
     headers = function(extra)
       local headers = table.clone(extra or {})
-      headers[M.SESSION_HEADER] = request.session_id or M.SESSION_FALLBACK
+      headers[M.SESSION_HEADER] = M.session(request)
       return client.headers(headers)
     end,
   }
+  local id = canonical(model)
+  if id ~= request.model.id then
+    request.model = table.clone(request.model)
+    request.model.id = id
+  end
   return anthropic_provider.stream(api, model, ctx, request, emit)
 end
 
 function M.stream(client, model, ctx, request, emit)
-  if M.is_anthropic(model.id) then
+  if M.is_anthropic(canonical(model)) then
     return M.stream_anthropic(client, model, ctx, request, emit)
   end
   return compat.stream(M.def, client, model, ctx, request, emit)
@@ -243,7 +269,7 @@ M.def = {
   base_url = "https://api.commandcode.ai/provider/v1",
   login_url = "https://commandcode.ai/settings/keys",
   model = "claude-sonnet-5-6",
-  notes = "Command Code serves Anthropic models over the Messages API and other models over Chat Completions from one key. Create a Provider API key at [commandcode.ai/settings/keys](https://commandcode.ai/settings/keys) and set `COMMANDCODE_API_KEY` (or `COMMAND_CODE_API_KEY` or `CMD_API_KEY`). Models and prices come from the live `/provider/v1/models?view=client` catalog; the table below lists a few defaults. Requests carry a stable `CommandCode-Session-Id` header per conversation, as the API requires.",
+  notes = "Command Code serves Anthropic models over the Messages API and other models over Chat Completions from one key. Create a Provider API key at [commandcode.ai/settings/keys](https://commandcode.ai/settings/keys) and set `COMMANDCODE_API_KEY` (or `COMMAND_CODE_API_KEY` or `CMD_API_KEY`). Models and prices come from the live `/provider/v1/models?view=client` catalog; the table above lists a few defaults. Requests carry a stable `CommandCode-Session-Id` header per conversation, as the API requires.",
   defaults = {
     context_window = 1000000,
     max_output_tokens = 65536,
