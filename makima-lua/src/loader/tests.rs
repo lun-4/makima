@@ -2383,6 +2383,38 @@ fn callback_string_lands_in_targeted_prompt_only() {
     assert!(contents(&slots, SYSTEM, TOOL_USAGE).is_empty());
 }
 
+/// A hint callback that fails keeps what it last gave, where one that
+/// answers `nil` gives nothing.
+#[test]
+fn a_failing_hint_callback_keeps_its_last_answer() {
+    const GIVEN: &str = "given before it failed";
+    let (host, slots) = slots_from(
+        "flaky",
+        &format!(
+            r#"
+            local calls = 0
+            makima.api.register_prompt_hint({{
+                slot = "tool_usage",
+                content = function()
+                    calls = calls + 1
+                    if calls == 1 then return {GIVEN:?} end
+                    if calls == 2 then error("flaky") end
+                    if calls == 3 then return nil end
+                    error("flaky again")
+                end,
+            }})
+            "#
+        ),
+    );
+    assert_eq!(contents(&slots, SYSTEM, TOOL_USAGE), [GIVEN]);
+    let failed = host.event_handle().collect_prompt_slots();
+    assert_eq!(contents(&failed, SYSTEM, TOOL_USAGE), [GIVEN]);
+    let nil = host.event_handle().collect_prompt_slots();
+    assert!(contents(&nil, SYSTEM, TOOL_USAGE).is_empty());
+    let failed_after_nil = host.event_handle().collect_prompt_slots();
+    assert!(contents(&failed_after_nil, SYSTEM, TOOL_USAGE).is_empty());
+}
+
 #[test]
 fn callback_returning_nil_contributes_nothing() {
     let (_host, slots) = slots_from(

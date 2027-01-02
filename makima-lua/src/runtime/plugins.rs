@@ -11,7 +11,7 @@ use super::task::{
 };
 use super::tool_call::{plugin_fn, run_describe};
 use super::watchdog::interrupt_reason;
-use super::{HintContent, HostId, LoadResult, PromptHintCallbacks};
+use super::{HintContent, HostId, LastHintAnswers, LoadResult, PromptHintCallbacks};
 use crate::api::autocmd::AutocmdStore;
 use crate::api::r#fn::{JobOwner, JobStore};
 use crate::api::fs::FsBackend;
@@ -203,6 +203,7 @@ impl LuaRuntime {
         lua.set_app_data(DeferQueue::new());
         lua.set_app_data(crate::api::top::NotifyHandler::default());
         lua.set_app_data(PromptHintCallbacks::default());
+        lua.set_app_data(LastHintAnswers::default());
         lua.set_app_data(PluginOptionSpecs::default());
         lua.set_app_data(SessionOptionStore::default());
         lua.set_app_data(SessionOptionValidators::default());
@@ -419,21 +420,43 @@ impl LuaRuntime {
         }
     }
 
-    async fn run_hint_callback(&self, plugin: &str, func: Function) -> Option<String> {
+    /// What the hint callback {func} of {source} gives: its text, nothing
+    /// for `nil`, and when it fails what it last gave.
+    async fn run_hint_callback(&self, source: &PromptSource, func: Function) -> Option<String> {
         let result: mlua::Result<LuaValue> =
             run_detached(&self.lua, func.call_async::<LuaValue>(())).await;
-        match result {
+        let key = (
+            Arc::clone(&source.plugin),
+            Arc::clone(&source.slot),
+            Arc::clone(&source.name),
+        );
+        let answer = match result {
             Ok(LuaValue::String(s)) => Some(s.to_string_lossy()),
             Ok(LuaValue::Nil) => None,
-            Ok(_) => {
-                tracing::warn!(plugin, "prompt hint callback returned non-string");
-                None
+            failed => {
+                let last = self
+                    .lua
+                    .app_data_ref::<LastHintAnswers>()
+                    .and_then(|answers| answers.0.get(&key).cloned());
+                let error = match failed {
+                    Err(error) => error.to_string(),
+                    Ok(value) => format!("returned a {}, not a string", value.type_name()),
+                };
+                tracing::warn!(
+                    plugin = %source.plugin,
+                    slot = %source.slot,
+                    name = %source.name,
+                    %error,
+                    keeps_last = last.is_some(),
+                    "prompt hint callback failed"
+                );
+                return last.flatten();
             }
-            Err(e) => {
-                tracing::warn!(plugin, error = %e, "prompt hint callback failed");
-                None
-            }
+        };
+        if let Some(mut answers) = self.lua.app_data_mut::<LastHintAnswers>() {
+            answers.0.insert(key, answer.clone());
         }
+        answer
     }
 
     /// The templates, texts and failed loads as they are now, and each hint
@@ -523,7 +546,7 @@ impl LuaRuntime {
                     let Some(observation) = item.observations.first() else {
                         continue;
                     };
-                    self.run_hint_callback(&observation.plugin, func).await
+                    self.run_hint_callback(observation, func).await
                 }
                 None => None,
             };

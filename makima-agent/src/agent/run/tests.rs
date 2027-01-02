@@ -35,7 +35,7 @@ use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
 use crate::prompt::test_support::{
     COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT, OUTPUT_LIMIT_TEXT,
-    TEST_TEMPLATE, with_test_texts,
+    TEST_TEMPLATE, with_test_prompts, with_test_template, with_test_texts,
 };
 use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
@@ -5183,14 +5183,16 @@ struct TurnSetupValues<'a> {
 }
 
 fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> PromptFrame {
-    let mut slots = ResolvedSlots::default();
-    slots.observe(crate::prompt::PromptSource {
-        template: TEST_TEMPLATE.into(),
-        slot: HINT_SLOT.into(),
-        plugin: HINT_PLUGIN.into(),
-        name: HINT_NAME.into(),
-        content: Some(hint.into()),
-    });
+    let mut slots = with_test_template();
+    slots.insert(
+        TEST_TEMPLATE,
+        HINT_SLOT,
+        SlotEntry {
+            plugin: HINT_PLUGIN.into(),
+            name: HINT_NAME.into(),
+            content: hint.into(),
+        },
+    );
     let mode = if plan {
         AgentMode::Plan(TEST_PLAN_PATH.into())
     } else {
@@ -5208,7 +5210,7 @@ fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> Pr
             label: RULES_PATH.into(),
             content: rules.into(),
         }]))
-        .slots(&slots)
+        .template(&slots, TEST_TEMPLATE, &crate::template::Vars::new())
 }
 
 fn first_frame() -> PromptFrame {
@@ -5235,6 +5237,7 @@ async fn framed_turn(
 ) -> Vec<Envelope> {
     let (mut agent, events) = make_agent(dyn_provider(provider), history);
     agent.model = Arc::new(model.clone());
+    agent.prompt_slots = Arc::new(with_test_prompts());
     agent.system = setup.system.into();
     agent.prefix = Some(slot.clone());
     agent.frames = PromptFrames {

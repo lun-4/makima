@@ -60,7 +60,10 @@ impl PromptSlotSource {
         };
         match request.recv_async().await {
             Ok(slots) => (Arc::new(slots), None),
-            Err(_) => (Arc::default(), Some(PROMPT_SLOTS_CLOSED.into())),
+            Err(_) => (
+                Arc::new(ResolvedSlots::uncollected(PROMPT_SLOTS_CLOSED.into())),
+                Some(PROMPT_SLOTS_CLOSED.into()),
+            ),
         }
     }
 }
@@ -219,12 +222,17 @@ pub(crate) async fn resolve_prompt_inputs(
                     policy,
                 )
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
+            let live = mem::replace(&mut ready.slots, Arc::clone(&effective.slots));
             context.observed = Some(Arc::new(RootContext {
                 instructions: mem::replace(
                     &mut prompt.instructions,
                     effective.instructions.clone(),
                 ),
-                slots: mem::replace(&mut ready.slots, Arc::clone(&effective.slots)),
+                // Plugins that did not answer changed nothing that was recorded.
+                slots: match ready.slots_error {
+                    None => live,
+                    Some(_) => Arc::clone(&effective.slots),
+                },
             }));
             context.effective = Some(effective);
             context.update = Some(update);
@@ -509,6 +517,7 @@ mod tests {
             let inputs = snapshot.prompt_inputs.unwrap();
             let slots = smol::block_on(inputs.resolve(&mut input, setup.mcp.as_ref())).unwrap();
             assert!(slots.get("system", "identity").is_empty());
+            assert!(slots.missing_default_template().is_some());
         }
     }
 
@@ -742,6 +751,8 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(Arc::ptr_eq(&slots, &effective.slots));
+                let observed = snapshot.prompt_inputs.unwrap().observed_context().unwrap();
+                assert!(Arc::ptr_eq(&observed.slots, &effective.slots));
             }
             assert_eq!(journal.snapshot().seq, before);
         });

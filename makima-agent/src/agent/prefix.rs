@@ -31,7 +31,7 @@ use serde_json::Value;
 use super::request_inputs::RequestInputs;
 use crate::AgentMode;
 use crate::agent::Instructions;
-use crate::prompt::ResolvedSlots;
+use crate::prompt::{ResolvedSlots, render_slot};
 use crate::template::Vars;
 use crate::tools::TOOL_NAME_FIELD;
 
@@ -47,7 +47,8 @@ const REMOVED_TOOLS: &str = "Removed";
 const MODEL_KEY: &str = "model";
 const MODE_KEY: &str = "mode";
 const INSTRUCTION_KEY: &str = "instructions";
-const SLOT_KEY: &str = "prompt hint";
+const TEMPLATE_KEY: &str = "prompt template";
+const SLOT_KEY: &str = "prompt slot";
 const VAR_BRACES: [char; 2] = ['{', '}'];
 
 /// The values a system prompt was built from, by a key that also names
@@ -86,16 +87,20 @@ impl PromptFrame {
         self
     }
 
-    pub fn slots(mut self, slots: &ResolvedSlots) -> Self {
-        for source in slots.sources() {
-            if let Some(content) = &source.content {
-                self.0.insert(
-                    format!(
-                        "{SLOT_KEY} {}.{} ({} {})",
-                        source.plugin, source.name, source.template, source.slot
-                    ),
-                    content.clone(),
-                );
+    /// The text of {template} and each of its slots as an assembled prompt
+    /// holds it. A slot that holds nothing is not set.
+    pub fn template(mut self, slots: &ResolvedSlots, template: &str, vars: &Vars) -> Self {
+        let Some(entry) = slots.template(template) else {
+            return self;
+        };
+        self.0.insert(
+            format!("{TEMPLATE_KEY} {template}"),
+            entry.template.text.clone(),
+        );
+        for slot in &entry.template.slots {
+            let content = render_slot(slots, template, slot, vars);
+            if !content.is_empty() {
+                self.0.insert(format!("{SLOT_KEY} {}", slot.name), content);
             }
         }
         self
@@ -258,14 +263,13 @@ impl RequestPrefix {
         true
     }
 
-    /// The note with each value of {current} that {history} and this prefix
-    /// do not hold yet.
+    /// The note with each value of {current} that differs from what the
+    /// model read last: this prefix's frame, and after it every note in
+    /// {history}, those given under an earlier prefix too.
     pub(crate) fn note(&self, history: &[Message], current: &PromptFrame) -> Option<Message> {
         let mut known = self.frame.clone();
         for message in history {
-            if let Some(ObservationSource::Frame { prefix, values }) = &message.observation_source
-                && *prefix == self.id
-            {
+            if let Some(ObservationSource::Frame { values, .. }) = &message.observation_source {
                 for (key, value) in values {
                     if value.is_empty() {
                         known.remove(key);
@@ -409,7 +413,12 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::agent::test_support::{MockProvider, dyn_provider};
+    use crate::prompt::test_support::{
+        TEST_PLUGIN, TEST_TEMPLATE, test_template, with_test_template,
+    };
+    use crate::prompt::{PromptTemplate, SlotEntry, TemplateEntry};
     use makima_providers::{Model, ModelSettings};
+    use test_case::test_case;
 
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const DATE_VAR: &str = "{date}";
@@ -423,6 +432,20 @@ mod tests {
     const KEPT_TOOL: &str = "read";
     const DROPPED_TOOL: &str = "write";
     const NEW_TOOL: &str = "grep";
+    const PLAN_PATH: &str = "/project/plan.md";
+    const PLAN_PROMPT: &str = "plan before you build";
+    const RESEARCH_TEMPLATE: &str = "research";
+    const SINGLE_SLOT: &str = "tone";
+    const MANY_SLOT: &str = "tool_usage";
+    const OTHER_SLOT: &str = "conventions";
+    const SHARED_NAME: &str = "shared";
+    const OWN_NAME: &str = "own";
+    const SHADOWED_NAME: &str = "shadowed";
+    const SHARED_HINT: &str = "a hint both templates take";
+    const RESEARCH_HINT: &str = "a hint only research takes";
+    const SHADOWED_HINT: &str = "a single hint that loses";
+    const WINNING_HINT: &str = "a single hint that wins";
+    const EDITED_TAIL: &str = "a line the template gained";
 
     fn frame(date: &str) -> PromptFrame {
         PromptFrame::default().vars(&Vars::new().set(DATE_VAR, date).set(CWD_VAR, PROJECT))
@@ -477,21 +500,119 @@ mod tests {
         assert!(latest.first_text_content().unwrap().contains(THIRD_DATE));
     }
 
-    /// What a note told is read from the history, so a note that a rewind
-    /// dropped, or that amends another prefix, told nothing.
+    /// What a note told is read from the history: a note that a rewind
+    /// dropped told nothing, and one given under an earlier prefix still
+    /// stands after the system prompt, so it counts.
     #[test]
-    fn only_notes_in_the_history_for_this_prefix_count() {
+    fn every_note_in_the_history_counts() {
         let prefix = prefix(&frame(FIRST_DATE), &[]);
-        let other = self::prefix(&frame(FIRST_DATE), &[]);
-        let foreign = other.note(&[], &frame(SECOND_DATE)).unwrap();
-        assert_eq!(
-            told(&prefix.note(&[foreign], &frame(SECOND_DATE)).unwrap()),
-            [DATE]
-        );
+        let earlier = self::prefix(&frame(FIRST_DATE), &[]);
+        let before_rebuild = earlier.note(&[], &frame(SECOND_DATE)).unwrap();
+        assert!(prefix.note(&[before_rebuild], &frame(SECOND_DATE)).is_none());
         assert_eq!(
             told(&prefix.note(&[], &frame(SECOND_DATE)).unwrap()),
             [DATE]
         );
+    }
+
+    /// A session noted plan mode, went back to build and was rebuilt in
+    /// build: the new system prompt says build, but the plan note after it
+    /// is what the model read last, so build is told again.
+    #[test]
+    fn a_rebuild_restates_what_an_older_note_overrides() {
+        let build = frame(FIRST_DATE).mode(&AgentMode::Build, "");
+        let plan = frame(FIRST_DATE).mode(&AgentMode::Plan(PLAN_PATH.into()), PLAN_PROMPT);
+        let planned = prefix(&build, &[]).note(&[], &plan).unwrap();
+        assert_eq!(told(&planned), [MODE_KEY]);
+        let rebuilt = prefix(&build, &[]);
+        let restated = rebuilt.note(&[planned], &build).unwrap();
+        assert_eq!(told(&restated), [MODE_KEY]);
+        assert!(!restated.first_text_content().unwrap().contains(PLAN_PROMPT));
+    }
+
+    fn two_templates() -> ResolvedSlots {
+        let mut slots = with_test_template();
+        slots.add_template(
+            Arc::from(RESEARCH_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                template: Arc::new(test_template()),
+            },
+            false,
+        );
+        slots
+    }
+
+    fn hint(slots: &mut ResolvedSlots, template: &str, slot: &str, name: &str, content: &str) {
+        slots.insert(
+            template,
+            slot,
+            SlotEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                name: Arc::from(name),
+                content: content.into(),
+            },
+        );
+    }
+
+    fn template_frame(slots: &ResolvedSlots) -> PromptFrame {
+        PromptFrame::default().template(slots, TEST_TEMPLATE, &Vars::new())
+    }
+
+    /// The frame holds the agent's own template as assembly renders it: a
+    /// hint of two templates once, a hint of another template not at all,
+    /// and of a single slot only the contribution that wins.
+    #[test]
+    fn the_frame_holds_what_the_agents_own_template_renders() {
+        let mut slots = two_templates();
+        for template in [TEST_TEMPLATE, RESEARCH_TEMPLATE] {
+            hint(&mut slots, template, MANY_SLOT, SHARED_NAME, SHARED_HINT);
+        }
+        hint(&mut slots, RESEARCH_TEMPLATE, OTHER_SLOT, OWN_NAME, RESEARCH_HINT);
+        hint(&mut slots, TEST_TEMPLATE, SINGLE_SLOT, SHADOWED_NAME, SHADOWED_HINT);
+        hint(&mut slots, TEST_TEMPLATE, SINGLE_SLOT, OWN_NAME, WINNING_HINT);
+        let frame = template_frame(&slots);
+        let values: Vec<&str> = frame.0.values().map(String::as_str).collect();
+        assert_eq!(
+            values.iter().filter(|value| value.contains(SHARED_HINT)).count(),
+            1
+        );
+        assert!(!values.iter().any(|value| value.contains(RESEARCH_HINT)));
+        assert!(!values.iter().any(|value| value.contains(SHADOWED_HINT)));
+        assert_eq!(
+            frame.0.get(&format!("{SLOT_KEY} {SINGLE_SLOT}")).map(String::as_str),
+            Some(WINNING_HINT)
+        );
+        let mut shadowed_changed = two_templates();
+        for template in [TEST_TEMPLATE, RESEARCH_TEMPLATE] {
+            hint(&mut shadowed_changed, template, MANY_SLOT, SHARED_NAME, SHARED_HINT);
+        }
+        hint(&mut shadowed_changed, TEST_TEMPLATE, SINGLE_SLOT, SHADOWED_NAME, WINNING_HINT);
+        hint(&mut shadowed_changed, TEST_TEMPLATE, SINGLE_SLOT, OWN_NAME, WINNING_HINT);
+        let prefix = prefix(&frame, &[]);
+        assert!(prefix.note(&[], &template_frame(&shadowed_changed)).is_none());
+    }
+
+    /// A template that changes with no hint changing reaches the model: its
+    /// text under the template's key, a slot default under the slot's.
+    #[test_case(|template: &mut PromptTemplate| template.text.push_str(EDITED_TAIL), TEMPLATE_KEY, TEST_TEMPLATE ; "edited_text")]
+    #[test_case(|template: &mut PromptTemplate| template.slots[1].default = Some(EDITED_TAIL.into()), SLOT_KEY, SINGLE_SLOT ; "edited_slot_default")]
+    fn a_template_change_alone_is_told(edit: fn(&mut PromptTemplate), key: &str, name: &str) {
+        let prefix = prefix(&template_frame(&with_test_template()), &[]);
+        let mut edited = test_template();
+        edit(&mut edited);
+        let mut slots = ResolvedSlots::default();
+        slots.add_template(
+            Arc::from(TEST_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                template: Arc::new(edited),
+            },
+            true,
+        );
+        let note = prefix.note(&[], &template_frame(&slots)).unwrap();
+        assert_eq!(told(&note), [format!("{key} {name}")]);
+        assert!(note.first_text_content().unwrap().contains(EDITED_TAIL));
     }
 
     #[test]

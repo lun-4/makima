@@ -17,6 +17,7 @@ pub const MODEL_VAR: &str = "{model}";
 pub const PROVIDER_VAR: &str = "{provider}";
 pub const NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD: &str =
     "no default prompt template is registered, so the system prompt would be empty";
+pub const PROMPT_NOT_COLLECTED: &str = "the plugins could not be asked for the prompt";
 const DEFAULT_SEPARATOR: &str = "\n";
 const MARKER_OPEN: &str = "{{";
 const MARKER_CLOSE: &str = "}}";
@@ -161,9 +162,19 @@ pub struct ResolvedSlots {
     default_template: Option<Arc<str>>,
     texts: HashMap<TextId, Arc<str>>,
     failed_loads: Vec<FailedLoad>,
+    /// Why the plugins could not be asked, so nothing here is what they hold.
+    collection_error: Option<String>,
 }
 
 impl ResolvedSlots {
+    /// Nothing, because the plugins could not be asked: {error} says why.
+    pub fn uncollected(error: String) -> Self {
+        Self {
+            collection_error: Some(error),
+            ..Self::default()
+        }
+    }
+
     pub fn get(&self, template: &str, slot: &str) -> &[SlotEntry] {
         self.entries
             .get(&(Arc::from(template), Arc::from(slot)))
@@ -233,11 +244,12 @@ impl ResolvedSlots {
         self.texts.get(&id).map(|text| &**text)
     }
 
-    /// Takes the texts and failed loads of {live}, which a session never
-    /// records.
+    /// Takes the texts, failed loads and collection error of {live}, which
+    /// a session never records.
     pub fn with_texts_of(mut self, live: &ResolvedSlots) -> Self {
         self.texts = live.texts.clone();
         self.failed_loads = live.failed_loads.clone();
+        self.collection_error = live.collection_error.clone();
         self
     }
 
@@ -246,9 +258,18 @@ impl ResolvedSlots {
     }
 
     /// Why a turn must not start: there is no default template because a
-    /// plugin failed to load, and the agent would work without its prompt.
+    /// plugin failed to load or the plugins could not be asked, and the
+    /// agent would work without its prompt.
     pub fn missing_default_template(&self) -> Option<String> {
-        if self.default_template.is_some() || self.failed_loads.is_empty() {
+        if self.default_template.is_some() {
+            return None;
+        }
+        if let Some(error) = &self.collection_error {
+            return Some(format!(
+                "{NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD}; {PROMPT_NOT_COLLECTED}: {error}"
+            ));
+        }
+        if self.failed_loads.is_empty() {
             return None;
         }
         let failures = self
@@ -288,7 +309,13 @@ pub fn marker(slot: &str) -> String {
     format!("{MARKER_OPEN}{slot}{MARKER_CLOSE}")
 }
 
-fn render_slot(slots: &ResolvedSlots, template: &str, slot: &TemplateSlot, vars: &Vars) -> String {
+/// What {slot} of {template} holds in an assembled prompt.
+pub fn render_slot(
+    slots: &ResolvedSlots,
+    template: &str,
+    slot: &TemplateSlot,
+    vars: &Vars,
+) -> String {
     let entries = slots.get(template, &slot.name);
     let default = slot
         .default
@@ -313,8 +340,9 @@ fn render_slot(slots: &ResolvedSlots, template: &str, slot: &TemplateSlot, vars:
 }
 
 /// Fill each slot marker of {template} with its rendered content and drop
-/// the project instructions into `{{instructions}}`. Only a slot's default
-/// takes the configured name; a plugin's text stays verbatim.
+/// the project instructions into `{{instructions}}`. The template's own
+/// text takes {vars} and a slot's default the configured name; a plugin's
+/// text stays verbatim.
 pub fn assemble(
     name: &str,
     template: &PromptTemplate,
@@ -322,7 +350,7 @@ pub fn assemble(
     instructions: &str,
     vars: &Vars,
 ) -> String {
-    let mut out = template.text.clone();
+    let mut out = apply_outside_markers(&template.text, vars);
     for slot in &template.slots {
         out = fill_marker(
             &out,
@@ -333,6 +361,24 @@ pub fn assemble(
     out.replace(&marker(INSTRUCTIONS_SLOT), instructions.trim_end())
         .trim_end()
         .to_owned()
+}
+
+/// {text} with {vars} applied to all that is not a `{{marker}}`, so a slot
+/// whose name is also a variable keeps its marker.
+fn apply_outside_markers(text: &str, vars: &Vars) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(MARKER_OPEN) {
+        let Some(end) = rest[start..].find(MARKER_CLOSE) else {
+            break;
+        };
+        let end = start + end + MARKER_CLOSE.len();
+        out.push_str(&vars.apply(&rest[..start]));
+        out.push_str(&rest[start..end]);
+        rest = &rest[end..];
+    }
+    out.push_str(&vars.apply(rest));
+    out
 }
 
 /// Replace a slot marker with its content. When the content is empty, also drop
@@ -574,6 +620,35 @@ mod tests {
         );
     }
 
+    /// A template's own text takes the variables, a marker named like one
+    /// stays a marker, and a plugin's text stays verbatim.
+    #[test]
+    fn template_text_takes_vars_and_contributions_stay_verbatim() {
+        let mut slots = ResolvedSlots::default();
+        slots.add_template(
+            Arc::from(TEST_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from("p"),
+                template: Arc::new(PromptTemplate {
+                    text: "In {cwd}:\n{{cwd}}".into(),
+                    slots: vec![TemplateSlot {
+                        name: "cwd".into(),
+                        kind: SlotKind::Many,
+                        default: None,
+                        separator: None,
+                    }],
+                }),
+            },
+            true,
+        );
+        slots.insert(TEST_TEMPLATE, "cwd", entry("p", "verbatim {cwd}"));
+        let vars = Vars::new().set("{cwd}", "/project");
+        assert_eq!(
+            slots.assemble_default("", &vars),
+            "In /project:\nverbatim {cwd}"
+        );
+    }
+
     #[test]
     fn without_templates_nothing_is_assembled() {
         let slots = ResolvedSlots::default();
@@ -601,6 +676,24 @@ mod tests {
         if let Some(reason) = reason {
             assert!(reason.starts_with(NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD));
             assert!(reason.contains(FAILED_PLUGIN) && reason.contains(FAILED_ERROR));
+        }
+    }
+
+    /// Plugins that could not be asked refuse a turn that has no default
+    /// template, and not one whose session recorded it.
+    #[test_case(false ; "nothing_recorded")]
+    #[test_case(true ; "template_recorded")]
+    fn an_uncollected_prompt_refuses_only_without_a_default(recorded: bool) {
+        let live = ResolvedSlots::uncollected(FAILED_ERROR.into());
+        let slots = if recorded {
+            with_test_template().with_texts_of(&live)
+        } else {
+            live
+        };
+        let reason = slots.missing_default_template();
+        assert_eq!(reason.is_some(), !recorded);
+        if let Some(reason) = reason {
+            assert!(reason.contains(PROMPT_NOT_COLLECTED) && reason.contains(FAILED_ERROR));
         }
     }
 
