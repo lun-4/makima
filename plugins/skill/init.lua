@@ -257,7 +257,11 @@ makima.api.register_tool({
   end,
 })
 
+-- A skill loads for the next turn, so it means nothing in an answer to a question.
+local SURFACES = { "prompt" }
+
 makima.api.register_completion_source("skill", {
+  surfaces = SURFACES,
   get_items = function(_ctx)
     local skills = discover_skills()
     local items = {}
@@ -282,8 +286,8 @@ local function expand_skill(ref)
   return nil, "unknown skill: " .. value
 end
 
-makima.api.register_expander("skill", expand_skill)
-makima.api.register_expander("s", expand_skill)
+makima.api.register_expander("skill", expand_skill, { surfaces = SURFACES })
+makima.api.register_expander("s", expand_skill, { surfaces = SURFACES })
 
 -- `after_instructions` is a system-only slot, so this teaches the main agent
 -- what the token means without costing subagent prompts any tokens.
