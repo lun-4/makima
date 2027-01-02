@@ -5073,7 +5073,9 @@ logged. A binding on the key of a built-in default replaces that default.
 With the name of an action of [`makima.ui.action`](#makima-ui-action) as
 {rhs}, the action moves to {lhs}: the key it had before does nothing
 anymore, and a text field does not get it either. An action has one key,
-so binding it again moves it again.
+so binding it again moves it again. The `name` that a plugin gave one of
+its keymaps works the same way: `makima.keymap.set("n", "<M-t>",
+"todo_toggle")` moves the todo panel to Alt+T.
 
 Without control, shift is part of the character it types: `"<S-a>"` is
 `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
@@ -5100,7 +5102,7 @@ control, `"<C-S-y>"` and `"<C-Y>"` are the same key.
 
 - `{opts?}` (`table?`) Options:
   - `desc` (`string`) short description, shown in the keybindings window.
-  - `name` (`string`) a name that `makima.keymap.chord` finds the key by, so a hint of the plugin shows the key the user left it.
+  - `name` (`string`) names the function as an action: the user can move it to another key by this name, and `makima.keymap.chord` finds its key by it. It may not be the name of a built-in action.
   - `wakes_agent` (`boolean`) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
@@ -5125,8 +5127,9 @@ makima.keymap.del({mode}, {lhs})
 
 Remove the mapping for {lhs} in {mode}. A key that a plugin bound gets
 its built-in default back, if it has one. A key that no plugin bound
-loses its default, so `del` twice frees a key of both. The default comes
-back when the plugin that took it loads again.
+loses its default, so `del` twice frees a key of both, and more calls
+change nothing. The default comes back when the plugin that took it
+loads again.
 
 **Parameters:**
 

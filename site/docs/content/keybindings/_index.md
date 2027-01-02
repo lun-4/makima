@@ -36,6 +36,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+W` | Delete word backward |
 | `Alt+←` / `Alt+→` | Move word left / right |
 | `Shift+motion` | Select text |
+| `Ctrl+K` | Delete to end of line |
 | `Ctrl+A` | Jump to start of line |
 | `Home` / `End` | Jump to start/end of line |
 | `Ctrl+U` | Scroll half page up |
@@ -53,8 +54,8 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 
 | Key | Action |
 |-----|--------|
+| `⌥⌫` | Delete word backward |
 | `Ctrl+Del` / `⌥Del` | Delete word forward |
-| `Ctrl+K` | Delete to end of line |
 
 ## While Streaming
 
