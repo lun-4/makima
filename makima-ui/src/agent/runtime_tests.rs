@@ -2033,13 +2033,13 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
     });
 }
 
+/// The system prompt keeps the recorded instructions, the user hears once
+/// that they changed on disk, and the model hears what they are now as a
+/// system note, again after the session was opened anew.
 #[test_case(false, false; "changed_agents")]
 #[test_case(true, false; "removed_agents")]
 #[test_case(false, true; "changed_agents_resumed")]
 #[test_case(true, true; "removed_agents_resumed")]
-/// The system prompt keeps the recorded instructions, the user hears once
-/// that they changed on disk, and the model hears what they are now as a
-/// system note, again after the session was opened anew.
 fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, resume: bool) {
     const INSTRUCTION_FILE: &str = "AGENTS.md";
     const RECORDED: &str = "recorded TUI project instructions";

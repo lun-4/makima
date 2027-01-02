@@ -2197,8 +2197,6 @@ impl AgentActorHandle {
         receiver
     }
 
-    /// The ticket of the most recently admitted turn, whatever admitted it,
-    /// while it is live or retained.
     /// The next request records its system prompt and tools anew.
     pub(crate) fn rebuild_prefix(&self) {
         self.inner.prefix.rebuild();
@@ -2208,6 +2206,8 @@ impl AgentActorHandle {
         self.inner.history.load().epoch
     }
 
+    /// The ticket of the most recently admitted turn, whatever admitted it,
+    /// while it is live or retained.
     pub fn latest_ticket(&self) -> Option<TurnTicket> {
         let turn_id = (*self.inner.latest_admitted.lock_unpoisoned())?;
         self.turn_ticket(turn_id)
