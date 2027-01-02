@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use makima_agent::{BufferSnapshot, SnapshotLine};
 use makima_config::ToolOutputLines;
-use makima_protocol::{buffer, key, status, ui, window};
+use makima_protocol::{buffer, key, reference, status, ui, window};
 use serde::Deserialize;
 use serde_json::{Error, Value, from_str, from_value, json, to_string};
 
@@ -47,6 +47,12 @@ struct WindowState {
 struct BarState {
     items: Vec<status::BarEntry>,
     provider_stale: bool,
+}
+
+/// How a plugin draws an intent token: its spans, and whether they are the parts of a chip.
+pub fn rendering(look: &str) -> Result<(SnapshotLine, bool), Error> {
+    let reference::Rendering { spans, chip, .. } = from_str(look)?;
+    Ok((snapshot_line(&buffer::Line { spans }), chip))
 }
 
 pub fn window(state: &str) -> Result<Window, Error> {

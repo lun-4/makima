@@ -1021,6 +1021,7 @@ impl Client {
                 ui::UiAction::MessageLabelChanged { label } => {
                     self.show(UiAction::MessageLabelChanged(label.into()));
                 }
+                ui::UiAction::RenderersChanged => self.show(UiAction::RenderersChanged),
                 ui::UiAction::Builtin {
                     asker,
                     action,
@@ -1131,6 +1132,7 @@ impl Client {
             | ui::UiAction::PromptRemoved { .. }
             | ui::UiAction::FocusAgent { .. }
             | ui::UiAction::MessageLabelChanged { .. }
+            | ui::UiAction::RenderersChanged
             | ui::UiAction::Builtin { .. }) => {
                 tracing::warn!(?action, "action has no answer");
                 self.send(encode_error(id, unknown_method(&method))?);

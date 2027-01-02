@@ -23,6 +23,7 @@ use crate::api::fs::FsBackend;
 use crate::api::keymap::{KeymapReader, KeymapStore, KeymapWriter};
 use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
+use crate::api::renderer;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
 use crate::api::top::deliver_host_notice;
@@ -39,6 +40,8 @@ use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
+use futures::future::join_all;
+use futures_lite::future::or;
 use luau_host::INTERRUPT_DEADLINE_MSG;
 use makima_agent::cancel::{CancelMap, CancelToken};
 use makima_agent::permissions::PluginRuleStore;
@@ -60,6 +63,8 @@ use std::time::{Duration, Instant};
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
+/// Tokens show as they are while their renderers run, so those that take longer are cut off.
+const RENDERER_DEADLINE: Duration = Duration::from_millis(500);
 
 /// The argument a tool buffer's click handler receives.
 #[derive(Serialize)]
@@ -931,6 +936,33 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
+                        Request::RenderReferences { tokens, reply } => {
+                            let lua = rt.lua.clone();
+                            let slot = GateGuard::new(&gate);
+                            // They run side by side until one deadline, so a slow renderer keeps
+                            // no other from the screen. What is not done by then shows as it is.
+                            let deadline = Instant::now() + RENDERER_DEADLINE;
+                            ex.spawn(async move {
+                                let renders = tokens.iter().map(|token| {
+                                    let f = renderer::renderer_for(&lua, token);
+                                    let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
+                                    let lua = lua.clone();
+                                    async move {
+                                        let render = async { renderer::render(&lua, f?, token).await };
+                                        let call = ScopedFuture::new(lua.clone(), cell.into_handle(), render);
+                                        let late = async {
+                                            smol::Timer::at(deadline).await;
+                                            None
+                                        };
+                                        or(call, late).await
+                                    }
+                                });
+                                let rendered = join_all(renders).await;
+                                drop(slot);
+                                reply(rendered);
+                            })
+                            .detach();
+                        }
                         Request::Describe {
                             plugin,
                             tool,
@@ -1083,10 +1115,13 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             }
                             work.finish(drop);
                         }
-                        Request::ExpandReferences { text, reply } => {
-                            let res =
-                                run_detached(&rt.lua, completion::expand_references(&rt.lua, &text))
-                                    .await;
+                        Request::ExpandReferences {
+                            text,
+                            surface,
+                            reply,
+                        } => {
+                            let expansion = completion::expand_text(&rt.lua, &text, surface);
+                            let res = run_detached(&rt.lua, expansion).await;
                             reply(res);
                         }
                         Request::SetSessionOption {

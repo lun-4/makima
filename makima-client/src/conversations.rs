@@ -1,7 +1,9 @@
 //! The conversations of all agents at once, for a holder that draws each of them whether or not the
 //! user looks at it. Nothing comes in steps, and nothing is left for later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use makima_protocol::reference::IntentToken;
 
 use crate::{
     calls::Calls,
@@ -9,6 +11,7 @@ use crate::{
     items::{self, CallNews, Items},
     journal::{Change, Journal},
     live::{Lives, Told},
+    looks::Looks,
     view::SessionPart,
     writers::Writer,
 };
@@ -55,6 +58,11 @@ impl Conversations {
         self.items().for_each(Items::lost);
     }
 
+    /// Plugins draw {tokens} otherwise now.
+    pub(crate) fn relooked(&mut self, tokens: &BTreeSet<IntentToken>) {
+        self.items().for_each(|it| it.relooked(tokens));
+    }
+
     pub(crate) fn named(&mut self, writer: Writer, name: Option<String>) {
         if let Some(it) = self.0.get_mut(&writer.agent) {
             it.items.named(writer, name);
@@ -72,6 +80,7 @@ impl Conversations {
         journal: &Journal,
         calls: &mut Calls,
         lives: &mut Lives,
+        looks: &mut Looks,
     ) -> Vec<(String, Shown)> {
         let changed = items::changed(journal, calls);
         let mut all = Vec::new();
@@ -87,7 +96,9 @@ impl Conversations {
             });
             let id = it.items.agent(journal).to_owned();
             let mut parts = Vec::new();
-            let news = it.items.show_all(journal, calls, &changed, &mut parts);
+            let news = it
+                .items
+                .show_all(journal, (&mut *calls, &mut *looks), &changed, &mut parts);
             let writers = it.items.live_writers(journal);
             lives.tell(&id, writers, &mut it.live, &mut parts);
             let news = news.into_iter().map(Shown::Call);
@@ -180,7 +191,9 @@ mod tests {
                 lives,
                 conversations,
             } = self;
-            let shown = conversations.show(journal, calls, lives).into_iter();
+            let shown = conversations
+                .show(journal, calls, lives, &mut Looks::default())
+                .into_iter();
             let parts = shown.map(|(agent, shown)| match shown {
                 Shown::Part(part) => (agent, part),
                 Shown::Call(news) => panic!("{news:?}"),
@@ -350,7 +363,7 @@ mod tests {
                 lives,
                 conversations,
             } = self;
-            for (agent, shown) in conversations.show(journal, calls, lives) {
+            for (agent, shown) in conversations.show(journal, calls, lives, &mut Looks::default()) {
                 if agent == ROOT {
                     holder.take(shown);
                 }

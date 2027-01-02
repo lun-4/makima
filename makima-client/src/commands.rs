@@ -18,6 +18,7 @@ use makima_protocol::{
         COMMANDS_COMPLETE, COMMANDS_COMPLETE_EVENT, FILES_CANCEL, FILES_COMPLETE, FILES_LIST,
         REFERENCES_LIST,
     },
+    reference::InputSurface,
 };
 use serde::Serialize;
 
@@ -70,6 +71,7 @@ pub(crate) struct ModelOf<'a> {
 struct ReferencesFor<'a> {
     mode: &'a str,
     models: &'a [ModelOf<'a>],
+    surface: InputSurface,
 }
 
 #[derive(Serialize)]
@@ -210,6 +212,7 @@ impl Commands {
         let params = ReferencesFor {
             mode: place.mode,
             models: &place.models,
+            surface: InputSurface::Prompt,
         };
         let references = Call::new(REFERENCES_LIST, &params);
         vec![
@@ -586,6 +589,9 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
+    use makima_domain::ModelId;
+    use makima_protocol::reference::ReferenceListParams;
+
     use super::*;
     use crate::action::Written;
 
@@ -748,6 +754,28 @@ mod tests {
         // What still comes is not for the text that is there now.
         commands.walked(&mut writing, 1, walked(&["mad"], true));
         assert!(labels(&writing).is_empty());
+    }
+
+    #[test]
+    fn references_are_asked_for_the_prompt() {
+        let models = [ModelOf {
+            provider: "zai",
+            id: "glm-5",
+        }];
+        let asked = ReferencesFor {
+            mode: PLACE.mode,
+            models: &models,
+            surface: InputSurface::Prompt,
+        };
+        let expected = ReferenceListParams {
+            mode: PLACE.mode.to_owned(),
+            models: vec![ModelId::new("zai", "glm-5")],
+            surface: InputSurface::Prompt,
+        };
+        assert_eq!(
+            serde_json::to_value(asked).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
     }
 
     #[test]

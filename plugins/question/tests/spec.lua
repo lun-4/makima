@@ -255,7 +255,8 @@ load_plugin()
 local FEEDBACK = "Do not start yet.\nShow me the plan first."
 local DISMISSED_OUTPUT = "(question dismissed by user)"
 
--- Runs the tool with {reply}, the JSON that a client answers the form with, and
+-- Runs the tool with {reply}, the JSON that a client answers the form with (or
+-- a function of the questions that the form got, which returns it), and
 -- restores its card from the saved state. Returns the output for the model, the
 -- live card, the restored one and the questions that the form got.
 local OTHER_QUESTIONS = { { question = "C?", header = "c", options = { { label = "c1" } } } }
@@ -275,7 +276,8 @@ local function run_question_tool(reply, questions)
     end,
     ask = function(_, questions)
       asked = makima.json.decode(makima.json.encode(questions))
-      return makima.json.decode(makima.json.encode(reply))
+      local answer = type(reply) == "function" and reply(asked) or reply
+      return makima.json.decode(makima.json.encode(answer))
     end,
   }
   local output, live, restored
@@ -348,6 +350,69 @@ case("a_draft_that_was_emptied_is_gone", function()
   run_question_tool({ dismissed = true, answers = { { "a2" }, {} } })
   run_question_tool({ dismissed = true, answers = { {}, {} } })
   eq(kept.draft, nil)
+end)
+
+local REFERENCE = "@model:zai/glm-5"
+local EXPANDED = "<model:zai/glm-5>"
+local REFUSED = "@model:nope"
+local REFUSAL = "unknown model: nope"
+
+-- Stands in for the expanders of {fn}'s run: {REFERENCE} expands, {REFUSED} is
+-- refused. Returns the surfaces that were asked for and the notices.
+local function with_expanders(fn)
+  local original = { expand = makima.api.expand_references, notify = makima.notify }
+  local surfaces, notices = {}, {}
+  makima.api.expand_references = function(text, opts)
+    surfaces[#surfaces + 1] = opts.surface
+    if text:find(REFUSED, 1, true) then
+      return nil, REFUSAL
+    end
+    local at = text:find(REFERENCE, 1, true)
+    if at then
+      text = text:sub(1, at - 1) .. EXPANDED .. text:sub(at + #REFERENCE)
+    end
+    return text, nil
+  end
+  makima.notify = function(msg)
+    notices[#notices + 1] = msg
+  end
+  local ok, err = pcall(fn)
+  makima.api.expand_references, makima.notify = original.expand, original.notify
+  if not ok then
+    error(err)
+  end
+  return surfaces, notices
+end
+
+case("references_in_what_was_typed_reach_the_model_expanded", function()
+  local output, live, restored
+  local surfaces = with_expanders(function()
+    local typed = { answers = { { "a1", "use " .. REFERENCE }, { "b1" } }, feedback = REFERENCE }
+    output, live, restored = run_question_tool(typed)
+  end)
+  eq(output, "a: a1, use " .. EXPANDED .. "\nb: b1\n\nThe user sent this message along with the answers:\n" .. EXPANDED)
+  assert(live:find("use " .. REFERENCE, 1, true) and not live:find(EXPANDED, 1, true), live)
+  eq(restored, live, "the card keeps what was typed")
+  eq(table.concat(surfaces, ","), "question,question", "offered labels are not expanded")
+end)
+
+case("a_refused_reference_asks_again_with_what_was_typed", function()
+  local typed = { answers = { { REFUSED }, { "b1" } }, feedback = FEEDBACK }
+  local fixed = { answers = { { REFERENCE }, { "b1" } } }
+  local asked_again, output
+  local _, notices = with_expanders(function()
+    output = run_question_tool(function(questions)
+      if questions[1].draft then
+        asked_again = questions
+        return fixed
+      end
+      return typed
+    end)
+  end)
+  eq(table.concat(notices, ","), REFUSAL)
+  eq(makima.json.encode(asked_again[1].draft), makima.json.encode({ REFUSED }))
+  eq(asked_again[1].draft_feedback, FEEDBACK)
+  eq(output, "a: " .. EXPANDED .. "\nb: b1")
 end)
 
 if #failures > 0 then

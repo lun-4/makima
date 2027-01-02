@@ -102,6 +102,18 @@ pub enum SessionLink {
     },
 }
 
+/// An intent token such as `<skill:rev>` in the text of a user message, as a plugin draws it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Reference {
+    /// The bytes of the token in the text, `<` and `>` included.
+    pub start: u32,
+    pub end: u32,
+    /// What stands in for it where there is only text.
+    pub text: String,
+    /// `makima_protocol::reference::Rendering`, for a rich screen.
+    pub look: Raw,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Agent {
     pub id: String,
@@ -115,6 +127,9 @@ pub enum Item {
         text: String,
         /// How many. [`SessionAction::Picture`](crate::SessionAction::Picture) gets one.
         pictures: u32,
+        /// The intent tokens in `text` that plugins draw, in their order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<Reference>,
     },
     Agent {
         text: String,

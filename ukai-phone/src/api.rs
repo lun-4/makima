@@ -17,12 +17,12 @@ pub use ukai_core_host::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Milestone,
         Model, NewThread, Notice, Place, Placement, PlanChoice, PlanOffer, Project, ProjectCopy,
-        Question, QuestionOption, Queued, Revocation, SessionLink as ThreadLink,
+        Question, QuestionOption, Queued, Reference, Revocation, SessionLink as ThreadLink,
         SessionPart as ThreadPart, Setup, Spent, StartQuestion, Status, Surface, Task,
         ThinkingChoice, Thread, ThreadState, ToolState, Used, Waiting,
     },
 };
-use ukai_core_host::{Input, Screen, Start, fresh_seed};
+use ukai_core_host::{Input, Screen, Start, fresh_seed, view::plain};
 
 use crate::shell::{self, Asking, NO_CORE, Order};
 
@@ -85,6 +85,13 @@ pub trait Listener: Send + Sync {
     /// The core ended by a mistake. What it showed of threads and forms counts for nothing, and the
     /// next one shows all of it from the beginning.
     fn begin_anew(&self);
+}
+
+/// {text} with the text that plugins draw in place of each of its {references}.
+#[uniffi::export]
+#[must_use]
+pub fn plain_text(text: String, references: Vec<Reference>) -> String {
+    plain(&text, &references).into_owned()
 }
 
 /// One for the whole app.
@@ -677,11 +684,21 @@ pub struct Agent {
     pub name: String,
 }
 
+#[uniffi::remote(Record)]
+pub struct Reference {
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    pub look: Raw,
+}
+
 #[uniffi::remote(Enum)]
 pub enum Item {
     User {
         text: String,
         pictures: u32,
+        #[uniffi(default = [])]
+        references: Vec<Reference>,
     },
     Agent {
         text: String,

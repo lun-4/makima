@@ -180,6 +180,8 @@ pub(crate) enum Todo {
     NamesChanged {
         is_thinking: bool,
     },
+    /// Plugins draw intent tokens in another way now.
+    LooksChanged,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -874,6 +876,7 @@ impl Surfaces {
     ) {
         match (act, request) {
             (ScreenAct::Notice { text, level }, None) => out.notice(text, level == ERROR_LEVEL),
+            (ScreenAct::LooksChanged, None) => self.todos.push(Todo::LooksChanged),
             (ScreenAct::NamesChanged { label }, None) => {
                 let is_thinking = label == THINKING;
                 self.todos.push(Todo::NamesChanged { is_thinking });

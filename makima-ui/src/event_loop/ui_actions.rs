@@ -67,7 +67,7 @@ impl UiSink for Tab<'_, '_> {
                 event_loop.sessions[named.unwrap_or(idx)].app.notify(notice);
             }
             // The session hears of it itself.
-            UiAction::MessageLabelChanged(_) => {}
+            UiAction::MessageLabelChanged(_) | UiAction::RenderersChanged => {}
             UiAction::SetWindowTitle(title) => {
                 if idx == event_loop.focused {
                     name_window(&title);

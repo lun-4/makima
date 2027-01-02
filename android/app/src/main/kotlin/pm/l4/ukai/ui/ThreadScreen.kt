@@ -77,6 +77,7 @@ import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.ToolState
+import net.ln4.ukai.core.plainText
 import pm.l4.ukai.Client
 import pm.l4.ukai.Cover
 import pm.l4.ukai.Follow
@@ -270,7 +271,7 @@ private fun ItemView(item: Item, thread: OpenThread, key: String, unfolded: Muta
     val isOpen = unfolded[key] == true
     val toggle = { unfolded[key] = !isOpen }
     when (item) {
-        is Item.User -> UserBlock(item.text, item.pictures.toInt())
+        is Item.User -> UserBlock(plainText(item.text, item.references), item.pictures.toInt())
         is Item.Agent -> SelectionContainer { Markdown(item.text, Modifier.padding(vertical = 4.dp)) }
         is Item.Thinking -> Thought(item.text, isOpen, toggle)
         is Item.Note -> Text(

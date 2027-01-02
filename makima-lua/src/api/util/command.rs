@@ -737,6 +737,8 @@ pub enum UiAction {
     },
     /// A plugin set or withdrew this label's policy: cached labels are stale.
     MessageLabelChanged(crate::api::ui::label::MessageLabel),
+    /// A plugin set or withdrew a reference renderer: cached renderings are stale.
+    RenderersChanged,
 }
 
 /// Has {action} reach the client that the running task acts for.

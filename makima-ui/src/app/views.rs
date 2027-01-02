@@ -97,7 +97,8 @@ impl App {
         set_display(&mut view.session_id, self.state.id);
         view.focused = focused;
         let saved = self.saved();
-        set_text(&mut view.title, saved.title());
+        let outbox = self.queue.outbox.as_ref();
+        set_text(&mut view.title, &self.title());
         set_opt_display(
             &mut view.displayed_agent,
             self.chats[self.resolve_render_chat()].agent_id,
@@ -106,7 +107,6 @@ impl App {
             &mut view.active_agent,
             self.chats[self.active_chat].agent_id,
         );
-        let outbox = self.queue.outbox.as_ref();
         let shared = outbox.map(|outbox| outbox.shared());
         view.yolo = shared.as_ref().is_some_and(|shared| shared.yolo);
         view.restricted = self.trust_question.is_some();

@@ -22,7 +22,9 @@ use makima_protocol::method::{
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::plan::PlanEditParams;
-use makima_protocol::reference::{EXPANSION_REFUSED_CODE, ExpandParams, Expansion, ReferenceList};
+use makima_protocol::reference::{
+    EXPANSION_REFUSED_CODE, ExpandParams, Expansion, InputSurface, ReferenceList,
+};
 use makima_protocol::rpc::{Notification, RpcError};
 use makima_protocol::session::SessionNotify;
 use makima_protocol::splash::SplashShow;
@@ -428,10 +430,17 @@ impl LuaPort {
     /// Rewrites a finished prompt by its registered `@prefix:value`
     /// expanders. Without a host the text passes through unchanged, so plain
     /// prompts still submit.
-    pub fn expand_references(&self, text: &str) -> Result<String, Unanswered<String>> {
+    pub fn expand_references(
+        &self,
+        text: &str,
+        surface: InputSurface,
+    ) -> Result<String, Unanswered<String>> {
         let text = text.to_owned();
         let (reply, answer) = flume::bounded(1);
-        let params = ExpandParams { text: text.clone() };
+        let params = ExpandParams {
+            text: text.clone(),
+            surface,
+        };
         let taken = self.request::<REFERENCES_EXPAND>(&params, move |expanded| {
             let _ = match expanded {
                 Ok(Expansion { text }) => reply.send(Ok(text)),

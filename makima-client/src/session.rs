@@ -15,7 +15,7 @@
 //!   opened again before that, it can go on over a link of its own.
 //! - A screen that opens a session begins with [`SessionLink::Opening`] and nothing else.
 
-use std::{collections::BTreeMap, iter, mem, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, iter, mem, time::Duration};
 
 use makima_domain::shell::shell_message_start;
 use makima_json::from_str;
@@ -26,14 +26,14 @@ use makima_protocol::{
         ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
         JOURNAL_START, LOGIN_NEWS, MCP_LIST, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE,
-        REFERENCES_EXPAND, REFERENCES_LIST, SCREEN, SESSION_ADMITTED, SESSION_BACKGROUND,
-        SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_HOLD, SESSION_INPUT,
-        SESSION_SAVE, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
-        SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_HEADERS,
-        TOOL_REDRAWN, UNSUBSCRIBED,
+        REFERENCES_EXPAND, REFERENCES_LIST, REFERENCES_RENDER, SCREEN, SESSION_ADMITTED,
+        SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_HOLD,
+        SESSION_INPUT, SESSION_SAVE, SESSION_STATE, SESSION_SYNC, SESSION_TITLE, SESSION_WAKE,
+        SHELL_CANCEL, SHELL_NEWS, SHELL_RUN, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF,
+        TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
-    reference::ExpandParams,
+    reference::{ExpandParams, InputSurface},
     rpc::NO_CLIENT_ATTACHED_CODE,
     session::{HoldParams, SESSION_REFUSED_CODE},
     subscribe::{SessionParams, SubscribeParams},
@@ -58,6 +58,7 @@ use crate::{
     items::Items,
     journal::{Cursor, Journal, ModelCall},
     live::Lives,
+    looks::{self, Looks},
     out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, json, read},
     queue::{Queue, Unsettled, Waits, Way},
     setup::Setups,
@@ -70,9 +71,9 @@ use crate::{
         Admission, AdmittedAs, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf,
         CommandList, CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content,
         Entry, Expansion, Failure, Happened, Headers, History, HistoryOf, PathCompletion,
-        PromptMeta, PromptOf, Prompted, Queueing, Redrawn, References, ReplayStart, RunOf,
-        SavedUpTo, SessionNews, ShellNews, ShellReport, Standing, Stopped, Subscribed, UnqueueOf,
-        Unqueued, Walked, Workplace, WriterName,
+        PromptMeta, PromptOf, Prompted, Queueing, Redrawn, References, Renderings, ReplayStart,
+        RunOf, SavedUpTo, SessionNews, ShellNews, ShellReport, Standing, Stopped, Subscribed,
+        UnqueueOf, Unqueued, Walked, Workplace, WriterName,
     },
     writers::Writer,
 };
@@ -177,6 +178,8 @@ enum About {
     History,
     /// What plugins call somebody who writes.
     Name(Writer),
+    /// How plugins draw the tokens that were asked for.
+    Looks(looks::Question),
     /// What the user wrote into a file.
     Saved,
     /// The same, after the editor with this number was over.
@@ -306,6 +309,7 @@ pub struct Session {
     items: Items,
     /// Empty unless its holder asks for [all of them](Self::show_all).
     conversations: Conversations,
+    looks: Looks,
     asks: Asks,
     attention: Attention,
     /// The user put off this ask, until the next message.
@@ -415,6 +419,7 @@ impl Session {
             calls: Calls::new(screen.is_rich, screen.has_milestones),
             items: Items::default(),
             conversations: Conversations::default(),
+            looks: Looks::default(),
             asks: Asks::default(),
             attention: Attention::default(),
             put_off: None,
@@ -654,6 +659,7 @@ impl Session {
         for (writer, call) in self.items.ask_writers(&self.journal) {
             self.ask(turn, &call, About::Name(writer));
         }
+        self.ask_looks(turn);
         let shown = self.agent().unwrap_or_default();
         let lives = &self.lives;
         let is_working = |agent: &str| lives.is_working(agent);
@@ -706,6 +712,7 @@ impl Session {
         self.calls.lost();
         self.items.lost();
         self.conversations.lost();
+        self.looks.changed();
         self.asks.lost();
         self.commands.lost();
         self.answer_none(turn.out);
@@ -1295,6 +1302,7 @@ impl Session {
                     composer.mention();
                     self.look_for(turn, composer);
                 }
+                Todo::LooksChanged => self.looks.changed(),
                 Todo::NamesChanged { is_thinking } => {
                     self.items.names_changed(is_thinking);
                     self.conversations.names_changed(is_thinking);
@@ -1655,6 +1663,14 @@ impl Session {
                 if let Some(History { entries }) = read(turn.out, STATE_GET, &history) {
                     composer.remembers(entries.into_iter().map(|entry| entry.text).collect());
                 }
+            }
+            (About::Looks(asked), answer) => {
+                let drawn = answer.ok();
+                let drawn =
+                    drawn.and_then(|it| read::<Renderings>(turn.out, REFERENCES_RENDER, &it));
+                let changed = self.looks.answered(asked, drawn.map(|it| it.renderings));
+                self.items.relooked(&changed);
+                self.conversations.relooked(&changed);
             }
             (About::Name(writer), Ok(name)) => {
                 let name = read::<WriterName>(turn.out, MESSAGE_LABEL, &name);
@@ -2232,7 +2248,13 @@ impl Session {
             agent: agent.clone(),
         };
         let text = text.to_owned();
-        let expand = Call::new(REFERENCES_EXPAND, &ExpandParams { text });
+        let expand = Call::new(
+            REFERENCES_EXPAND,
+            &ExpandParams {
+                text,
+                surface: InputSurface::Prompt,
+            },
+        );
         if let Some(request) = self.ask(turn, &expand, about) {
             self.queue.sends(request, agent, message, Way::Expanding);
         }
@@ -2571,9 +2593,11 @@ impl Session {
             parts.push(SessionPart::Link(link));
         }
         let title = self.journal.title().unwrap_or(around.title);
+        self.looks.want(title);
+        let title = self.looks.plain(title).into_owned();
         if self.told.title != title {
-            title.clone_into(&mut self.told.title);
-            parts.push(SessionPart::Title(title.to_owned()));
+            self.told.title.clone_from(&title);
+            parts.push(SessionPart::Title(title));
         }
         if !matches!(self.step, Step::Subscribing) {
             let shown = self.agent();
@@ -2584,7 +2608,8 @@ impl Session {
                 parts.push(SessionPart::Agents { agents, shown });
             }
             let agent = shown.unwrap_or_default();
-            self.items.show(&self.journal, &mut self.calls, parts);
+            self.items
+                .show(&self.journal, &mut self.calls, &mut self.looks, parts);
             let writers = self.items.live_writers(&self.journal);
             self.lives.written_by(writers);
             self.lives.show(&agent, parts);
@@ -2592,7 +2617,7 @@ impl Session {
             self.surfaces.show(&agent, parts);
             self.dialogs.show(parts);
             self.calls.show(&self.journal, parts);
-            self.queue.show(&agent, parts);
+            self.queue.show(&agent, &mut self.looks, parts);
             let known = Known {
                 journal: &self.journal,
                 calls: &self.calls,
@@ -2609,9 +2634,12 @@ impl Session {
     /// As [`Self::show`], for a holder [without fields](Self::without_fields) that draws all agents: the
     /// items, live text and status of each, with its id. Asks the worker for what they lack.
     pub fn show_all(&mut self, turn: &mut Turn<'_>) -> Vec<(String, Shown)> {
-        let parts = self
-            .conversations
-            .show(&self.journal, &mut self.calls, &mut self.lives);
+        let parts = self.conversations.show(
+            &self.journal,
+            &mut self.calls,
+            &mut self.lives,
+            &mut self.looks,
+        );
         if self.is_ready() {
             let asked = self
                 .conversations
@@ -2626,8 +2654,25 @@ impl Session {
             for (call, asked) in self.calls.ask_refused(&self.journal) {
                 self.ask(turn, &asked, About::LateBody(call));
             }
+            if let Some(title) = self.journal.title() {
+                self.looks.want(title);
+            }
+            self.queue.want_looks(&mut self.looks);
+            self.ask_looks(turn);
         }
         parts
+    }
+
+    fn ask_looks(&mut self, turn: &mut Turn<'_>) {
+        if let Some((asked, call)) = self.looks.ask() {
+            self.ask(turn, &call, About::Looks(asked));
+        }
+    }
+
+    /// {text} with the text that plugins draw in place of each intent token that is known.
+    #[must_use]
+    pub fn plain<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        self.looks.plain(text)
     }
 
     /// A picture of an [`Item`](crate::view::Item), by its place in the conversation: what kind it is, and
@@ -2859,6 +2904,49 @@ mod tests {
 
     fn titled(title: &str) -> Value {
         json!({ "live": true, "record": { "t": "title", "title": title } })
+    }
+
+    /// The title has the text that a plugin draws for a token, once the worker said what that is.
+    #[test]
+    fn a_title_shows_tokens_as_their_plugins_draw_them() {
+        const SAID: &str = "<skill:rev> do it";
+        const PLAIN: &str = "@skill:rev";
+        let mut holder = Holder::new(Word::Session);
+        holder.connect();
+        holder.is_ready();
+        let user = json!({ "t": "msg", "id": "u", "agent": "root",
+            "d": { "role": "user", "content": [{ "type": "text", "text": SAID }] } });
+        holder.hears(JOURNAL, &json!({ "live": true, "record": user }));
+        holder.hears(JOURNAL, &titled(SAID));
+        let titles = |holder: &mut Holder| {
+            let mut composer = Composer::new(iter::empty());
+            let mut parts = Vec::new();
+            holder.does(|session, turn| {
+                session.show(Around::default(), &mut composer, &mut parts);
+                session.look_up(turn, &mut composer);
+            });
+            let titles = parts.into_iter().filter_map(|part| match part {
+                SessionPart::Title(title) => Some(title),
+                _ => None,
+            });
+            titles.collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&mut holder), [SAID]);
+        let mut asked = holder.lines();
+        asked.retain(|line| line["method"] == REFERENCES_RENDER);
+        let [asked] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(
+            asked["params"]["tokens"],
+            json!([{ "prefix": "skill", "value": "rev" }])
+        );
+        let answer = json!({ "jsonrpc": "2.0", "id": asked["id"],
+            "result": { "renderings": [{ "text": PLAIN, "spans": [] }] } });
+        let mut composer = Composer::new(iter::empty());
+        let answer = answer.to_string();
+        holder.does(|session, turn| session.hear(turn, &mut composer, answer.as_bytes()));
+        assert_eq!(titles(&mut holder), ["@skill:rev do it"]);
     }
 
     /// What is known goes on until the next worker told all that it knows.

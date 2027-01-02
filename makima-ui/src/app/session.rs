@@ -131,8 +131,13 @@ impl App {
         self.saved().cost()
     }
 
+    /// As the user sees it: with the text that plugins draw for each intent token in it.
     pub(crate) fn title(&self) -> String {
-        self.saved().title().to_owned()
+        let saved = self.saved();
+        match &self.queue.outbox {
+            Some(outbox) => outbox.plain(saved.title()).into_owned(),
+            None => saved.title().to_owned(),
+        }
     }
 
     pub(crate) fn set_title(&mut self, title: String) {

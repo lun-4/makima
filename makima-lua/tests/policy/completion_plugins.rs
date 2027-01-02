@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::tools::ToolRegistry;
-use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_for_tests};
-use makima_lua::{CompletionCtx, EventHandle, ItemSpec, PluginHost};
+use makima_lua::test_support::{HANG_GUARD, InMemoryFs, run_command, spawn_host_with_fs_for_tests};
+use makima_lua::{CompletionCtx, EventHandle, InputSurface, ItemSpec, PluginHost, UiAction};
 use makima_providers::ModelId;
 
 const SKILL_SRC: &str = include_str!("../../../plugins/skill/init.lua");
@@ -29,6 +29,38 @@ const SUB_RESEARCH: &str = "subagent:research";
 const SUB_GENERAL: &str = "subagent:general";
 const SUB_PLAN_REVIEWER: &str = "subagent:plan_reviewer";
 
+const QUESTION_REFERENCES: &str = "@skill:makima-plugin-dev @subagent:research @model:zai/glm-5";
+const QUESTION_EXPANDED: &str = "@skill:makima-plugin-dev @subagent:research <model:zai/glm-5>";
+const UNKNOWN_FIELD: &str = "unknown field";
+
+/// `/expand <text>` notifies what `makima.api.expand_references` gives for
+/// the question form, and then what it gives for a misspelled option.
+const EXPAND_COMMAND_PLUGIN: &str = r#"
+makima.api.register_command({
+  name = "/expand",
+  tui_only = false,
+  arguments = { raw = true },
+  handler = function(opts)
+    local text, err = makima.api.expand_references(opts.args, { surface = "question" })
+    makima.notify(tostring(text) .. "|" .. tostring(err))
+    text, err = makima.api.expand_references(opts.args, { surfaces = { "question" } })
+    makima.notify(tostring(text) .. "|" .. tostring(err))
+  end,
+})
+"#;
+
+/// Fails to load unless every misspelled option is refused with an error.
+const MISSPELLED_OPTIONS_PLUGIN: &str = r#"
+local function refused(key, ok, err)
+  assert(ok == nil, key .. " was accepted")
+  assert(tostring(err):find(key, 1, true), key .. " is not named in: " .. tostring(err))
+end
+local function items() return {} end
+refused("surface", makima.api.register_expander("p", items, { surface = "prompt" }))
+refused("surface", makima.api.register_completion_source("p", { get_items = items, surface = { "prompt" } }))
+refused("get_item", makima.api.register_completion_source("p", { get_items = items, get_item = items }))
+"#;
+
 const ERR_UNKNOWN_SKILL: &str = "unknown skill";
 const ERR_UNKNOWN_SUBAGENT: &str = "unknown subagent type";
 
@@ -36,6 +68,7 @@ fn ctx(mode: &str) -> CompletionCtx {
     CompletionCtx {
         mode: mode.into(),
         models: Vec::new(),
+        surface: InputSurface::Prompt,
     }
 }
 
@@ -106,6 +139,7 @@ fn ctx_models_flow_into_model_items() {
     let c = CompletionCtx {
         mode: BUILD_MODE.into(),
         models: vec![ModelId::parse(MODEL_SPEC).unwrap()],
+        surface: InputSurface::Prompt,
     };
     let items = eh.collect_completion_items(&c);
     let models = labels(&items, "model");
@@ -152,7 +186,7 @@ fn project_skill_from_cwd_is_offered_and_expands() {
     );
 
     let expanded = handle
-        .expand_references(&format!("use @skill:{PROJECT_SKILL}"))
+        .expand_references(&format!("use @skill:{PROJECT_SKILL}"), InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("project skill must expand: {e}"));
     assert_eq!(expanded, format!("use <skill:{PROJECT_SKILL}>"));
 }
@@ -161,7 +195,10 @@ fn project_skill_from_cwd_is_offered_and_expands() {
 fn expands_all_three_token_kinds_in_place() {
     let (_host, eh) = host_with_real_plugins();
     let out = eh
-        .expand_references("go @subagent:research @skill:makima-plugin-dev @model:zai/glm-5 now")
+        .expand_references(
+            "go @subagent:research @skill:makima-plugin-dev @model:zai/glm-5 now",
+            InputSurface::Prompt,
+        )
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(
         out,
@@ -173,7 +210,10 @@ fn expands_all_three_token_kinds_in_place() {
 fn expands_short_form_aliases() {
     let (_host, eh) = host_with_real_plugins();
     let out = eh
-        .expand_references("@a:general @s:makima-plugin-dev @m:zai/glm-5")
+        .expand_references(
+            "@a:general @s:makima-plugin-dev @m:zai/glm-5",
+            InputSurface::Prompt,
+        )
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(
         out,
@@ -185,7 +225,7 @@ fn expands_short_form_aliases() {
 fn unknown_skill_rejects_submit() {
     let (_host, eh) = host_with_real_plugins();
     let err = eh
-        .expand_references("use @skill:does-not-exist")
+        .expand_references("use @skill:does-not-exist", InputSurface::Prompt)
         .expect_err("unknown skill must reject");
     assert!(err.contains(ERR_UNKNOWN_SKILL), "{err}");
 }
@@ -194,7 +234,7 @@ fn unknown_skill_rejects_submit() {
 fn unknown_subagent_type_rejects_submit() {
     let (_host, eh) = host_with_real_plugins();
     let err = eh
-        .expand_references("@subagent:alien")
+        .expand_references("@subagent:alien", InputSurface::Prompt)
         .expect_err("unknown subagent type must reject");
     assert!(err.contains(ERR_UNKNOWN_SUBAGENT), "{err}");
 }
@@ -255,7 +295,7 @@ fn unknown_prefix_passes_through() {
     let (_host, eh) = host_with_real_plugins();
     let src = "mail foo@bar:baz? and @nothing:whatever";
     let out = eh
-        .expand_references(src)
+        .expand_references(src, InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(out, src);
 }
@@ -265,7 +305,60 @@ fn plain_text_is_untouched() {
     let (_host, eh) = host_with_real_plugins();
     let src = "no references here, just prose.";
     let out = eh
-        .expand_references(src)
+        .expand_references(src, InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(out, src);
+}
+
+#[test]
+fn the_question_form_keeps_skills_and_subagents_as_typed() {
+    let (_host, eh) = host_with_real_plugins();
+    let out = eh
+        .expand_references(QUESTION_REFERENCES, InputSurface::Question)
+        .unwrap_or_else(|e| panic!("expand failed: {e}"));
+    assert_eq!(out, QUESTION_EXPANDED);
+}
+
+#[test]
+fn the_question_form_offers_no_skills_or_subagents() {
+    let (_host, eh) = host_with_real_plugins();
+    let items = eh.collect_completion_items(&CompletionCtx {
+        mode: BUILD_MODE.into(),
+        models: vec![ModelId::parse(MODEL_SPEC).unwrap()],
+        surface: InputSurface::Question,
+    });
+    assert!(labels(&items, "skill").is_empty(), "{items:?}");
+    assert!(labels(&items, "subagent").is_empty(), "{items:?}");
+    assert!(!labels(&items, "model").is_empty(), "{items:?}");
+}
+
+#[test]
+fn a_plugin_expands_references_as_the_question_form_does() {
+    let (host, _eh) = host_with_real_plugins();
+    host.load_source("expand", EXPAND_COMMAND_PLUGIN)
+        .unwrap_or_else(|e| panic!("expand plugin failed to load: {e}"));
+    let notices = host.ui_action_rx();
+    let ran = run_command(
+        &host.command_registry(),
+        &format!("/expand {QUESTION_REFERENCES}"),
+        0,
+        None,
+    );
+    assert_eq!(ran.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
+    let notice = || loop {
+        if let UiAction::Notice { text, .. } = notices.recv_timeout(HANG_GUARD).unwrap() {
+            break text;
+        }
+    };
+    assert_eq!(notice(), format!("{QUESTION_EXPANDED}|nil"));
+    let misspelled = notice();
+    assert!(misspelled.starts_with("nil|"), "{misspelled}");
+    assert!(misspelled.contains(UNKNOWN_FIELD), "{misspelled}");
+}
+
+#[test]
+fn misspelled_options_are_refused() {
+    let (host, _eh) = host_with_real_plugins();
+    host.load_source("misspelled", MISSPELLED_OPTIONS_PLUGIN)
+        .unwrap_or_else(|e| panic!("{e}"));
 }

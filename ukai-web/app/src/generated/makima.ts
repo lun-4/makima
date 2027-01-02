@@ -682,6 +682,8 @@ export const REFERENCES_LIST = "_makima/references/list";
 
 export const REFERENCES_EXPAND = "_makima/references/expand";
 
+export const REFERENCES_RENDER = "_makima/references/render";
+
 export const FILES_LIST = "_makima/files/list";
 
 export const FILES_CANCEL = "_makima/files/cancel";
@@ -809,15 +811,27 @@ export type QueueRemoveResult = { removed?: QueueEntry; images?: Array<ContentBl
 
 export const EXPANSION_REFUSED_CODE = -32017;
 
-export type ReferenceListParams = { mode: string; models: Array<ModelId> };
+export type InputSurface =
+  | "prompt"
+  | "question";
+
+export type ReferenceListParams = { mode: string; models: Array<ModelId>; surface: InputSurface };
 
 export type ReferenceList = { items: Array<ReferenceItem> };
 
 export type ReferenceItem = { label: string; kind: string; insertion: string; description?: string };
 
-export type ExpandParams = { text: string };
+export type ExpandParams = { text: string; surface: InputSurface };
 
 export type Expansion = { text: string };
+
+export type IntentToken = { prefix: string; value: string };
+
+export type RenderParams = { tokens: Array<IntentToken> };
+
+export type Renderings = { renderings: Array<Rendering | null> };
+
+export type Rendering = { text: string; spans: Array<Span>; chip?: boolean };
 
 export type RewindParams = { session_id: string; agent: AgentId };
 
@@ -1114,6 +1128,7 @@ export type UiAction =
   | { type: "notice"; text: string; level: NoticeLevel }
   | { type: "set_window_title"; title: string }
   | { type: "message_label_changed"; label: MessageLabel }
+  | { type: "renderers_changed" }
   | { type: "builtin"; asker?: Asker; action: BuiltinAction; anchor?: number }
   | { type: "focus_agent"; agent: AgentId }
   | { type: "win_rest_view"; scroll_top: number }
@@ -1363,6 +1378,7 @@ export type Requests = {
   "_makima/ui/label": LabelParams;
   "_makima/references/list": ReferenceListParams;
   "_makima/references/expand": ExpandParams;
+  "_makima/references/render": RenderParams;
   "_makima/files/list": FilesListParams;
   "_makima/files/complete": FilesCompleteParams;
   "_makima/files/exist": FilesExistParams;
@@ -1406,6 +1422,7 @@ export type Answers = {
   "_makima/ui/label": LabelResult;
   "_makima/references/list": ReferenceList;
   "_makima/references/expand": Expansion;
+  "_makima/references/render": Renderings;
   "_makima/files/list": FilesList;
   "_makima/files/complete": FilesCompletion;
   "_makima/files/exist": FilesExist;
