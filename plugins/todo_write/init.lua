@@ -92,7 +92,7 @@ end
 local function render_panel(items, visible)
   ensure_win(visible)
   buf:set_lines(build_lines(items))
-  win:set_config({ height = #items + 2 })
+  win:set_config({ height = #items + 2, footer = hide_footer() })
   if win:is_visible() then
     makima.ui.set_status_hint(nil)
   else

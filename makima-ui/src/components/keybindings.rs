@@ -473,6 +473,12 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
+        label: KeyLabel::Single("⌥⌫"),
+        description: "Delete word backward",
+        context: KeybindContext::Editing,
+        platform: Platform::MacOnly,
+    },
+    Keybind {
         label: KeyLabel::MacMulti(&["Alt+←", "Alt+→"], &["⌥←", "⌥→"]),
         description: "Move word left / right",
         context: KeybindContext::Editing,
@@ -494,7 +500,7 @@ pub const KEYBINDS: &[Keybind] = &[
         label: KeyLabel::Action(BuiltinAction::KillLine),
         description: "Delete to end of line",
         context: KeybindContext::Editing,
-        platform: Platform::MacOnly,
+        platform: Platform::All,
     },
     Keybind {
         label: KeyLabel::Action(BuiltinAction::LineStart),

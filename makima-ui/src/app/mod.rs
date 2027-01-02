@@ -1763,8 +1763,7 @@ impl App {
     fn dispatch_overlay(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
         // It is consumed also when nothing is asked.
         if bound == Some(Bound::Action(BuiltinAction::DeferInput)) {
-            self.toggle_put_off();
-            return Some(vec![]);
+            return Some(self.run_builtin(BuiltinAction::DeferInput));
         }
 
         let front = self.front();
@@ -1839,8 +1838,13 @@ impl App {
             self.queue.unfocus();
         }
 
-        let passes_queue = bound == Some(Bound::Action(BuiltinAction::MoveToBackground))
-            || key::BACKGROUND.matches(key);
+        // A plugin function on the default key of the background takes it
+        // past the queue too, as the key did before it could move.
+        let passes_queue = match bound {
+            Some(Bound::Action(action)) => action == BuiltinAction::MoveToBackground,
+            Some(Bound::Callback(_)) => key::BACKGROUND.matches(key),
+            None => false,
+        };
         if !passes_queue && self.queue.focus().is_some() {
             if let Some(removal) = removal_of(key) {
                 self.remove_focused_queued(removal);
@@ -2155,9 +2159,10 @@ impl App {
             BuiltinAction::ToggleMode if self.is_bash_input() => {}
             BuiltinAction::ToggleMode => return self.toggle_mode(),
             BuiltinAction::CopyPrompt => _ = self.copy_prompt(),
+            BuiltinAction::CutPrompt if self.input_wake_pending() => {}
             BuiltinAction::CutPrompt => {
                 if self.copy_prompt() {
-                    self.input_box.clear();
+                    self.input_box.clear_text();
                     self.file_completion.close();
                     self.close_command_palette();
                 }
@@ -2273,10 +2278,14 @@ impl App {
             return self.run_builtin(BuiltinAction::ResumeAutoScroll);
         }
 
-        if let Some(Bound::Callback(id)) = bound
-            && !(is_streaming_stop_key(key) && self.focused_can_cancel())
-        {
-            return vec![Action::RunKeybind(id)];
+        let stops = is_streaming_stop_key(key) && self.focused_can_cancel();
+        match bound {
+            Some(Bound::Callback(id)) if !stops => return vec![Action::RunKeybind(id)],
+            // Before what the key does when it is not an action.
+            Some(Bound::Action(action)) if !stops && key::QUIT.matches(key) => {
+                return self.run_builtin(action);
+            }
+            _ => {}
         }
 
         if let Some(actions) = self.handle_ctrl(key, bound) {
@@ -2307,9 +2316,12 @@ impl App {
             return vec![];
         }
         let released = keybindings::live().is_released_default(key.code, key.modifiers);
+        // On Tab the mode waits for the palette and the completion.
+        let on_tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
         match bound {
-            Some(Bound::Action(BuiltinAction::ToggleMode) | Bound::Callback(_)) | None => {}
+            Some(Bound::Action(BuiltinAction::ToggleMode)) if on_tab => {}
             Some(Bound::Action(action)) => return self.run_builtin(action),
+            Some(Bound::Callback(_)) | None => {}
         }
         if is_ctrl(&key) {
             if key.code == KeyCode::Char('v') && self.image_paste_rx.is_empty() {

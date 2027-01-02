@@ -8,8 +8,8 @@ use std::time::Instant;
 use crossterm::event::KeyEvent;
 use makima_agent::SharedBuf;
 use makima_lua::{
-    BarSnapshot, HintSnapshot, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand, WinEvent,
-    WinView, as_json, normalize_key,
+    BarSnapshot, HintSnapshot, KeymapRhs, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand,
+    WinEvent, WinView, as_json, normalize_key,
 };
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
@@ -316,7 +316,9 @@ impl Surfaces {
     pub(super) fn keymap(&self, key: KeyEvent) -> Option<SessionAction> {
         let pressed = normalize_key(key.code, key.modifiers);
         let mut entries = self.keymaps.entries.iter();
-        let found = entries.find(|entry| (entry.key, entry.modifiers) == pressed)?;
+        let found = entries.find(|entry| {
+            entry.rhs == KeymapRhs::Callback && (entry.key, entry.modifiers) == pressed
+        })?;
         Some(run_keymap(found.id))
     }
 

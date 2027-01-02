@@ -592,8 +592,19 @@ impl InputBox {
 
     /// Clears the input as one undo step, unlike [`Self::discard`].
     pub fn clear(&mut self) {
+        let images = mem::take(&mut self.pending_images);
+        self.empty_text(images);
+    }
+
+    /// Empties the text and leaves the images, which a copy does not take.
+    pub fn clear_text(&mut self) {
+        self.empty_text(Vec::new());
+    }
+
+    /// Undo gives back the text and {images}.
+    fn empty_text(&mut self, images: Vec<ImageSource>) {
         let cleared = Replaced::Cleared {
-            images: mem::take(&mut self.pending_images),
+            images,
             recalled: self.recalled.take(),
         };
         self.buffer.replace_undoable("", cleared);

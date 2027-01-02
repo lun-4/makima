@@ -161,7 +161,7 @@ Precedence, high to low:
 3. **The keymap**: plugin mappings over the built-in defaults.
 4. **`Ctrl+C`** copies a selection, clears the prompt, stops or quits. It is not a named action, so it cannot move, but a mapping on it shadows it.
 
-Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot. The keys inside pickers, lists and forms stay as they are.
+Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot. The keys inside pickers, lists and forms stay as they are. A thread in `makima ukai` and the web page keep the default keys of the actions.
 
 ### Actions
 

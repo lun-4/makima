@@ -245,7 +245,8 @@ fn write_overrides(out: &mut String) {
     out.push_str(
         "Only single-key bindings can be overridden. Multi-key combinations \
          and non-key rows (like `Type` to filter) cannot. The keys inside \
-         pickers, lists and forms stay as they are.\n\n",
+         pickers, lists and forms stay as they are. A thread in `makima ukai` \
+         and the web page keep the default keys of the actions.\n\n",
     );
     write_actions(out);
     out.push_str("### Recovering from a bad keymap\n\n");

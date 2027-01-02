@@ -29,7 +29,7 @@ pub const DEFAULT_KEYS: &[DefaultKey] = &[
     DefaultKey::new(BuiltinAction::Search, KeyCode::Char('f'), CTRL),
     DefaultKey::new(BuiltinAction::FilePicker, KeyCode::Char('s'), CTRL),
     DefaultKey::new(BuiltinAction::PlanEditor, KeyCode::Char('o'), CTRL),
-    DefaultKey::new(BuiltinAction::PlanToggle, KeyCode::Char('t'), CTRL),
+    DefaultKey::new(BuiltinAction::PlanToggle, KeyCode::Char('t'), CTRL).claiming_first(),
     DefaultKey::new(BuiltinAction::Tasks, KeyCode::Char('x'), CTRL),
     DefaultKey::new(BuiltinAction::ModelPicker, KeyCode::Char('m'), CTRL),
     DefaultKey::new(BuiltinAction::ShowAllThinking, KeyCode::Char('s'), ALT),
@@ -68,6 +68,9 @@ pub struct DefaultKey {
     pub action: BuiltinAction,
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
+    /// Takes its key before plugin keymaps while the screen wants it, so a
+    /// plugin function on the key does not take it away.
+    pub claims_first: bool,
 }
 
 impl DefaultKey {
@@ -76,6 +79,14 @@ impl DefaultKey {
             action,
             code,
             modifiers,
+            claims_first: false,
+        }
+    }
+
+    const fn claiming_first(self) -> Self {
+        Self {
+            claims_first: true,
+            ..self
         }
     }
 
@@ -141,9 +152,9 @@ impl KeymapSnapshot {
         }
     }
 
-    /// The key of {action}, or none when it has lost it. `plan_toggle` keeps
-    /// its key under a plugin keymap, as it takes it first while a plan waits
-    /// for review.
+    /// The key of {action}, or none when it has lost it. A default that
+    /// [claims its key first](DefaultKey::claims_first) keeps it under a
+    /// plugin function.
     pub fn chord(&self, action: BuiltinAction) -> Option<Chord> {
         if let Some(entry) = self
             .entries
@@ -158,7 +169,7 @@ impl KeymapSnapshot {
         let chord = default.chord();
         let kept = match self.entry_on(chord) {
             None => true,
-            Some(entry) => action == BuiltinAction::PlanToggle && entry.rhs == KeymapRhs::Callback,
+            Some(entry) => default.claims_first && entry.rhs == KeymapRhs::Callback,
         };
         kept.then_some(chord)
     }
@@ -276,6 +287,9 @@ impl KeymapWriter {
 pub(crate) enum StoredRhs {
     Callback(RegistryKey),
     Action(BuiltinAction),
+    /// Runs the function that a plugin bound under this `name`, which then
+    /// leaves its own key.
+    Named(String),
     Released,
 }
 
@@ -283,15 +297,16 @@ impl StoredRhs {
     pub(crate) fn into_callback(self) -> Option<RegistryKey> {
         match self {
             Self::Callback(key) => Some(key),
-            Self::Action(_) | Self::Released => None,
+            Self::Action(_) | Self::Named(_) | Self::Released => None,
         }
     }
 
-    fn public(&self) -> KeymapRhs {
-        match self {
-            Self::Callback(_) => KeymapRhs::Callback,
-            Self::Action(action) => KeymapRhs::Action(*action),
-            Self::Released => KeymapRhs::Released,
+    /// Whether binding this to a key takes it from every other key.
+    fn moves(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Action(one), Self::Action(other)) => one == other,
+            (Self::Named(one), Self::Named(other)) => one == other,
+            _ => false,
         }
     }
 }
@@ -352,14 +367,12 @@ impl PendingKeymaps {
     }
 
     /// A key that this load bound is only unbound. Any other is deleted in
-    /// the live store once the load commits.
+    /// the live store once the load commits, as often as it was here.
     fn del(&mut self, chord: Chord) -> Option<RegistryKey> {
         if let Some(index) = self.store.position(chord) {
             return self.store.bindings.remove(index).rhs.into_callback();
         }
-        if !self.deletions.contains(&chord) {
-            self.deletions.push(chord);
-        }
+        self.deletions.push(chord);
         None
     }
 
@@ -384,18 +397,11 @@ impl KeymapStore {
     /// that no binding holds any more.
     pub(crate) fn set(&mut self, binding: StoredKeymap) -> Vec<RegistryKey> {
         let chord = binding.chord();
-        let moved = match binding.rhs {
-            StoredRhs::Action(action) => Some(action),
-            StoredRhs::Callback(_) | StoredRhs::Released => None,
-        };
         let mut released = Vec::new();
         let mut index = 0;
         while index < self.bindings.len() {
             let old = &self.bindings[index];
-            let replaced = old.chord() == chord
-                || moved.is_some_and(
-                    |action| matches!(old.rhs, StoredRhs::Action(bound) if bound == action),
-                );
+            let replaced = old.chord() == chord || binding.rhs.moves(&old.rhs);
             if replaced {
                 released.extend(self.bindings.remove(index).rhs.into_callback());
             } else {
@@ -407,9 +413,10 @@ impl KeymapStore {
     }
 
     /// Unbinds a key. A key that no plugin bound loses its built-in default
-    /// instead, until {plugin} loads again.
+    /// instead, until {plugin} loads again. A released key stays released.
     pub(crate) fn del(&mut self, chord: Chord, plugin: &Arc<str>) -> Option<RegistryKey> {
         match self.position(chord) {
+            Some(index) if matches!(self.bindings[index].rhs, StoredRhs::Released) => None,
             Some(index) => self.bindings.remove(index).rhs.into_callback(),
             None => {
                 let released = StoredKeymap::new(
@@ -424,41 +431,93 @@ impl KeymapStore {
         }
     }
 
+    fn all(&self) -> Vec<&StoredKeymap> {
+        self.bindings.iter().collect()
+    }
+
     pub fn snapshot_entries(&self) -> Vec<KeymapEntry> {
-        self.bindings
-            .iter()
-            .map(|b| KeymapEntry {
-                key: b.key,
-                modifiers: b.modifiers,
-                desc: b.desc.clone(),
-                plugin: Arc::clone(&b.plugin),
-                id: b.id,
-                wakes_agent: b.wakes_agent,
-                rhs: b.rhs.public(),
-            })
-            .collect()
+        entries_of(&self.all())
     }
 
     pub fn callback_for_id(&self, id: u64) -> Option<&RegistryKey> {
-        self.bindings
-            .iter()
-            .find(|b| b.id == id)
-            .and_then(|b| match &b.rhs {
-                StoredRhs::Callback(key) => Some(key),
-                StoredRhs::Action(_) | StoredRhs::Released => None,
-            })
-    }
-
-    fn named(&self, name: &str) -> Option<Chord> {
-        self.bindings
-            .iter()
-            .find(|b| b.name.as_deref() == Some(name))
-            .map(StoredKeymap::chord)
+        let bindings = self.all();
+        let binding = bindings.iter().find(|b| b.id == id)?;
+        let binding = match &binding.rhs {
+            StoredRhs::Named(name) => named_function(&bindings, name)?,
+            _ => binding,
+        };
+        match &binding.rhs {
+            StoredRhs::Callback(key) => Some(key),
+            StoredRhs::Action(_) | StoredRhs::Named(_) | StoredRhs::Released => None,
+        }
     }
 
     pub(crate) fn drain(&mut self) -> Vec<StoredKeymap> {
         std::mem::take(&mut self.bindings)
     }
+}
+
+/// The function that a plugin bound under {name}.
+fn named_function<'a>(bindings: &[&'a StoredKeymap], name: &str) -> Option<&'a StoredKeymap> {
+    bindings.iter().copied().find(|binding| {
+        binding.name.as_deref() == Some(name) && matches!(binding.rhs, StoredRhs::Callback(_))
+    })
+}
+
+/// The keymap that names {name} and that runs it.
+fn runs_named<'a>(bindings: &[&'a StoredKeymap], name: &str) -> Option<&'a StoredKeymap> {
+    named_function(bindings, name)?;
+    bindings
+        .iter()
+        .copied()
+        .find(|binding| matches!(&binding.rhs, StoredRhs::Named(named) if named == name))
+}
+
+/// The key of the function a plugin bound under {name}, wherever it moved.
+fn chord_named(bindings: &[&StoredKeymap], name: &str) -> Option<Chord> {
+    runs_named(bindings, name)
+        .or_else(|| named_function(bindings, name))
+        .map(StoredKeymap::chord)
+}
+
+/// What is published of {bindings}. A keymap that runs a function by its
+/// name shows as that function, whose own key is then free.
+fn entries_of(bindings: &[&StoredKeymap]) -> Vec<KeymapEntry> {
+    bindings
+        .iter()
+        .filter_map(|binding| {
+            let rhs = match &binding.rhs {
+                StoredRhs::Callback(_) => KeymapRhs::Callback,
+                StoredRhs::Action(action) => KeymapRhs::Action(*action),
+                StoredRhs::Released => KeymapRhs::Released,
+                StoredRhs::Named(name) => {
+                    let function = named_function(bindings, name)?;
+                    return Some(KeymapEntry {
+                        key: binding.key,
+                        modifiers: binding.modifiers,
+                        desc: function.desc.clone(),
+                        plugin: Arc::clone(&function.plugin),
+                        id: binding.id,
+                        wakes_agent: function.wakes_agent,
+                        rhs: KeymapRhs::Callback,
+                    });
+                }
+            };
+            let moved = binding
+                .name
+                .as_deref()
+                .is_some_and(|name| runs_named(bindings, name).is_some());
+            (!moved).then(|| KeymapEntry {
+                key: binding.key,
+                modifiers: binding.modifiers,
+                desc: binding.desc.clone(),
+                plugin: Arc::clone(&binding.plugin),
+                id: binding.id,
+                wakes_agent: binding.wakes_agent,
+                rhs,
+            })
+        })
+        .collect()
 }
 
 impl PluginRegistry for KeymapStore {
@@ -669,6 +728,24 @@ fn parse_action(name: &str) -> Result<BuiltinAction, String> {
     })
 }
 
+/// Calls {f} with the keymap as it is for {plugin}: while it loads, with what
+/// it bound so far in place of what it bound before.
+fn with_bindings<R>(
+    lua: &Lua,
+    pending: &PendingKeymapStore,
+    plugin: &str,
+    f: impl FnOnce(&[&StoredKeymap]) -> R,
+) -> Option<R> {
+    let live = lua.app_data_ref::<KeymapStore>()?;
+    if !loading(lua, plugin) {
+        return Some(f(&live.all()));
+    }
+    let pending = pending.lock_unpoisoned();
+    let others = live.bindings.iter().filter(|b| b.plugin.as_ref() != plugin);
+    let bindings: Vec<_> = others.chain(&pending.store.bindings).collect();
+    Some(f(&bindings))
+}
+
 fn parse_chord(lhs: &str) -> LuaResult<Chord> {
     let (key, modifiers) = parse_key_notation(lhs).map_err(mlua::Error::runtime)?;
     Ok(canonical_key(key, modifiers))
@@ -682,7 +759,9 @@ fn parse_chord(lhs: &str) -> LuaResult<Chord> {
 /// With the name of an action of [`makima.ui.action`](#makima-ui-action) as
 /// {rhs}, the action moves to {lhs}: the key it had before does nothing
 /// anymore, and a text field does not get it either. An action has one key,
-/// so binding it again moves it again.
+/// so binding it again moves it again. The `name` that a plugin gave one of
+/// its keymaps works the same way: `makima.keymap.set("n", "<M-t>",
+/// "todo_toggle")` moves the todo panel to Alt+T.
 ///
 /// Without control, shift is part of the character it types: `"<S-a>"` is
 /// `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
@@ -699,7 +778,7 @@ fn parse_chord(lhs: &str) -> LuaResult<Chord> {
 ///   the context does not extend its authority beyond the callback.
 /// @param opts table? Options:
 ///   `desc` (string) short description, shown in the keybindings window.
-///   `name` (string) a name that `makima.keymap.chord` finds the key by, so a hint of the plugin shows the key the user left it.
+///   `name` (string) names the function as an action: the user can move it to another key by this name, and `makima.keymap.chord` finds its key by it. It may not be the name of a built-in action.
 ///   `wakes_agent` (boolean) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example
@@ -734,7 +813,22 @@ fn set(
                 StoredRhs::Callback(lua.create_registry_value(callback)?)
             }
             mlua::Value::String(name) => {
-                StoredRhs::Action(parse_action(&name.to_str()?).map_err(mlua::Error::runtime)?)
+                let name = name.to_str()?.to_owned();
+                match parse_action(&name) {
+                    Ok(action) => StoredRhs::Action(action),
+                    Err(_)
+                        if with_bindings(lua, &pending, &plugin, |bindings| {
+                            named_function(bindings, &name).is_some()
+                        }) == Some(true) =>
+                    {
+                        StoredRhs::Named(name)
+                    }
+                    Err(unknown) => {
+                        return Err(mlua::Error::runtime(format!(
+                            "{unknown}, and no plugin named a keymap so"
+                        )));
+                    }
+                }
             }
             other => {
                 return Err(mlua::Error::runtime(format!(
@@ -743,7 +837,17 @@ fn set(
                 )));
             }
         };
-        let binding = StoredKeymap::new(chord, rhs, Arc::clone(&plugin), opts.unwrap_or_default());
+        let opts = opts.unwrap_or_default();
+        if let Some(name) = opts
+            .name
+            .as_deref()
+            .filter(|name| parse_action(name).is_ok())
+        {
+            return Err(mlua::Error::runtime(format!(
+                "keymap name '{name}' is the name of a built-in action"
+            )));
+        }
+        let binding = StoredKeymap::new(chord, rhs, Arc::clone(&plugin), opts);
         if loading(lua, &plugin) {
             let released = pending.lock_unpoisoned().set(binding);
             release_keys(lua, released);
@@ -766,8 +870,9 @@ fn set(
 
 /// Remove the mapping for {lhs} in {mode}. A key that a plugin bound gets
 /// its built-in default back, if it has one. A key that no plugin bound
-/// loses its default, so `del` twice frees a key of both. The default comes
-/// back when the plugin that took it loads again.
+/// loses its default, so `del` twice frees a key of both, and more calls
+/// change nothing. The default comes back when the plugin that took it
+/// loads again.
 ///
 /// @param mode string Mode letter (reserved for future modes).
 /// @param lhs string Key to unmap, in Vim notation.
@@ -821,21 +926,23 @@ fn del(
 ///   print(key .. " to see tasks")
 /// end
 #[lua_fn]
-fn chord(lua: &Lua, action: String) -> LuaResult<Option<String>> {
-    let Some(store) = lua.app_data_ref::<KeymapStore>() else {
-        return Ok(None);
-    };
-    if let Some(chord) = store.named(&action) {
-        return Ok(Some(chord_label(chord)));
-    }
-    let Ok(action) = parse_action(&action) else {
-        return Ok(None);
-    };
-    let snapshot = KeymapSnapshot {
-        entries: store.snapshot_entries(),
-        generation: 0,
-    };
-    Ok(snapshot.chord(action).map(chord_label))
+fn chord(
+    lua: &Lua,
+    #[ctx] pending: PendingKeymapStore,
+    #[ctx] plugin: Arc<str>,
+    action: String,
+) -> LuaResult<Option<String>> {
+    let found = with_bindings(lua, &pending, &plugin, |bindings| {
+        match parse_action(&action) {
+            Ok(action) => KeymapSnapshot {
+                entries: entries_of(bindings),
+                generation: 0,
+            }
+            .chord(action),
+            Err(_) => chord_named(bindings, &action),
+        }
+    });
+    Ok(found.flatten().map(chord_label))
 }
 
 lua_table! {
@@ -852,7 +959,7 @@ lua_table! {
     /// end, { desc = "Say hello" })
     /// ```
     "makima.keymap" => pub(crate) fn create_keymap_table(pending: PendingKeymapStore, plugin: Arc<str>), DOCS [
-        set(pending, plugin), del(pending, plugin), chord,
+        set(pending, plugin), del(pending, plugin), chord(pending, plugin),
     ]
 }
 
@@ -982,6 +1089,7 @@ mod tests {
     const MOVED_KEY: Chord = (KeyCode::Char('c'), KeyModifiers::ALT);
     const PLAN_KEY: Chord = (KeyCode::Char('t'), KeyModifiers::CONTROL);
     const FREE_KEY: Chord = (KeyCode::F(5), KeyModifiers::NONE);
+    const TODO_NAME: &str = "todo_toggle";
 
     fn callback(lua: &Lua, chord: Chord, plugin: &str) -> StoredKeymap {
         let function = lua.create_function(|_, ()| Ok(())).unwrap();
@@ -1108,6 +1216,41 @@ mod tests {
         assert!(store.del(COPY_KEY, &plugin).is_none());
         assert_eq!(bound(&store, COPY_KEY), None);
         assert!(snapshot(&store).is_released_default(COPY_KEY.0, COPY_KEY.1));
+    }
+
+    #[test]
+    fn del_on_a_released_default_leaves_it_released() {
+        let mut store = KeymapStore::new();
+        store.del(COPY_KEY, &Arc::from(PLUGIN));
+        store.del(COPY_KEY, &Arc::from(OTHER_PLUGIN));
+        store.del(COPY_KEY, &Arc::from(PLUGIN));
+        assert_eq!(bound(&store, COPY_KEY), None);
+    }
+
+    #[test]
+    fn a_keymap_to_a_plugin_name_moves_that_function() {
+        let lua = Lua::new();
+        let mut store = KeymapStore::new();
+        let mut todo = callback(&lua, PLAN_KEY, OTHER_PLUGIN);
+        todo.name = Some(TODO_NAME.to_owned());
+        store.set(todo);
+        store.set(StoredKeymap::new(
+            MOVED_KEY,
+            StoredRhs::Named(TODO_NAME.to_owned()),
+            Arc::from(PLUGIN),
+            KeymapOpts::default(),
+        ));
+        let moved = store.bindings[1].id;
+        assert_eq!(bound(&store, MOVED_KEY), Some(Bound::Callback(moved)));
+        assert_eq!(
+            bound(&store, PLAN_KEY),
+            Some(Bound::Action(BuiltinAction::PlanToggle))
+        );
+        assert!(store.callback_for_id(moved).is_some());
+        assert_eq!(chord_named(&store.all(), TODO_NAME), Some(MOVED_KEY));
+        let entries = store.snapshot_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].plugin.as_ref(), OTHER_PLUGIN);
     }
 
     #[test]

@@ -1152,7 +1152,9 @@ impl Surfaces {
 
     fn pressed(&mut self, agent: &str, pressed: &Pressed) {
         let keymaps = self.keymaps.iter();
-        let mut keymaps = keymaps.filter_map(|keymap| from_str::<Keymap>(keymap.text()).ok());
+        let mut keymaps = keymaps
+            .filter_map(|keymap| from_str::<Keymap>(keymap.text()).ok())
+            .filter(Keymap::calls_back);
         let id = match &pressed.key {
             Maybe(Some(key)) => keymaps.find(|keymap| keymap.key == *key).map(|it| it.id),
             Maybe(None) => pressed.id,
@@ -2444,20 +2446,28 @@ mod tests {
     #[test_case(key(KeyCode::Esc, false, false), None ; "another_named_key")]
     #[test_case(key(KeyCode::F(5), false, false), Some(3) ; "a_function_key")]
     #[test_case(key(KeyCode::F(6), false, false), None ; "another_function_key")]
+    #[test_case(key(KeyCode::F(7), false, false), None ; "a_key_moved_to_an_action")]
+    #[test_case(key(KeyCode::F(8), false, false), None ; "a_released_key")]
     fn a_key_runs_what_a_plugin_bound_to_it(pressed: KeyEvent, expected: Option<u64>) {
-        let entry = |id, key| KeymapEntry {
+        let entry = |id, key, rhs| KeymapEntry {
             id,
             key,
             desc: "Says so".to_owned(),
             plugin: "mine".to_owned(),
             wakes_agent: false,
-            rhs: KeymapRhs::Callback,
+            rhs,
+        };
+        let callback = KeymapRhs::Callback;
+        let action = KeymapRhs::Action {
+            action: BuiltinAction::CopyPrompt,
         };
         let keymaps = KeymapSnapshot {
             entries: vec![
-                entry(1, key(KeyCode::Char('Y'), true, false)),
-                entry(2, key(KeyCode::Enter, false, false)),
-                entry(3, key(KeyCode::F(5), false, false)),
+                entry(1, key(KeyCode::Char('Y'), true, false), callback),
+                entry(2, key(KeyCode::Enter, false, false), callback),
+                entry(3, key(KeyCode::F(5), false, false), callback),
+                entry(4, key(KeyCode::F(7), false, false), action),
+                entry(5, key(KeyCode::F(8), false, false), KeymapRhs::Released),
             ],
             generation: 1,
         };

@@ -1618,6 +1618,62 @@ fn a_keymap_to_an_action_moves_it_off_its_default_key() {
     );
 }
 
+const TODO_PLUGIN: &str =
+    r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#;
+
+/// Loads {plugins} in order, then asserts in another plugin that
+/// `makima.keymap.chord(action)` is {expected}, or nil.
+fn chord_after_all(plugins: &[(&str, &str)], action: &str, expected: Option<&str>) {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    for (name, source) in plugins {
+        host.load_source(name, source).unwrap();
+    }
+    let expected = expected.map_or_else(|| "nil".to_owned(), |key| format!("{key:?}"));
+    host.load_source(
+        "probe",
+        &format!(
+            r#"local key = makima.keymap.chord("{action}")
+            assert(key == {expected}, tostring(key))"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn del_twice_in_one_load_frees_a_key_of_both() {
+    let user = r#"makima.keymap.del("n", "<C-t>")
+        makima.keymap.del("n", "<C-t>")"#;
+    chord_after_all(
+        &[("todo", TODO_PLUGIN), ("user", user)],
+        "plan_toggle",
+        None,
+    );
+}
+
+#[test]
+fn a_keymap_to_a_plugin_name_moves_its_function() {
+    let user = r#"makima.keymap.set("n", "<M-t>", "todo_toggle")"#;
+    chord_after_all(
+        &[("todo", TODO_PLUGIN), ("user", user)],
+        "todo_toggle",
+        Some("Alt+T"),
+    );
+}
+
+#[test]
+fn chord_sees_what_the_loading_plugin_bound() {
+    let user = r#"makima.keymap.set("n", "<M-c>", "copy_prompt")
+        assert(makima.keymap.chord("copy_prompt") == "Alt+C")"#;
+    chord_after_all(&[("user", user)], "copy_prompt", Some("Alt+C"));
+}
+
+#[test]
+fn a_keymap_may_not_take_the_name_of_a_built_in_action() {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = r#"makima.keymap.set("n", "<M-c>", function() end, { name = "copy_prompt" })"#;
+    assert!(host.load_source("user", source).is_err());
+}
+
 #[test]
 fn a_keymap_to_an_unknown_action_fails_to_load() {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();

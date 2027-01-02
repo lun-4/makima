@@ -9,6 +9,18 @@ const MOVED_TO: (KeyCode, KeyModifiers) = (KeyCode::Char('c'), KeyModifiers::ALT
 const MODE_MOVED_TO: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers::ALT);
 const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
 const PLAN_MODE: &str = "plan";
+const CTRL_G: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers::CONTROL);
+const CTRL_C: (KeyCode, KeyModifiers) = (KeyCode::Char('c'), KeyModifiers::CONTROL);
+const CUT_KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('y'), CTRL_SHIFT);
+const PLUGIN_DESC: &str = "Say hello";
+const PLUGIN_KEY: (KeyCode, KeyModifiers) = (KeyCode::F(5), KeyModifiers::NONE);
+const PLUGIN_LABEL: &str = "F5";
+const MOVED_LABEL: &str = "Alt+C";
+const BACKGROUND_HINT: &str = "to background";
+const COPY_ROW: &str = "Copy the whole prompt";
+const CUT_ROW: &str = "Cut the whole prompt";
+const HELP_WIDTH: u16 = 120;
+const HELP_HEIGHT: u16 = 300;
 
 fn app_with_prompt(copy_error: Option<&'static str>) -> App {
     let mut app = test_app();
@@ -22,17 +34,28 @@ fn press(app: &mut App, (code, modifiers): (KeyCode, KeyModifiers)) -> Vec<Actio
     app.update(Msg::Key(KeyEvent::new(code, modifiers)))
 }
 
-fn bind(app: &mut App, (key, modifiers): (KeyCode, KeyModifiers), rhs: KeymapRhs) {
-    app.keymap_reader =
-        makima_lua::test_support::keymap_reader_with(vec![makima_lua::KeymapEntry {
-            key,
-            modifiers,
-            desc: String::new(),
-            plugin: Arc::from("init"),
-            id: OVERRIDE_ID,
-            wakes_agent: false,
-            rhs,
-        }]);
+fn entry(
+    (key, modifiers): (KeyCode, KeyModifiers),
+    rhs: KeymapRhs,
+    desc: &str,
+) -> makima_lua::KeymapEntry {
+    makima_lua::KeymapEntry {
+        key,
+        modifiers,
+        desc: desc.to_owned(),
+        plugin: Arc::from("init"),
+        id: OVERRIDE_ID,
+        wakes_agent: false,
+        rhs,
+    }
+}
+
+fn bind_all(app: &mut App, entries: Vec<makima_lua::KeymapEntry>) {
+    app.keymap_reader = makima_lua::test_support::keymap_reader_with(entries);
+}
+
+fn bind(app: &mut App, key: (KeyCode, KeyModifiers), rhs: KeymapRhs) {
+    bind_all(app, vec![entry(key, rhs, "")]);
 }
 
 fn notices(app: &App) -> Vec<&str> {
@@ -150,4 +173,105 @@ fn an_editing_action_edits_the_prompt() {
     app.run_builtin(BuiltinAction::DeleteWord);
 
     assert_eq!(app.input_box.buffer.value(), "fix the flaky ");
+}
+
+#[test_case(CTRL_G ; "a_ctrl_key")]
+#[test_case(MODE_MOVED_TO ; "an_alt_key")]
+fn the_mode_toggle_runs_on_any_key_it_moves_to(moved_to: (KeyCode, KeyModifiers)) {
+    let mut app = test_app();
+    bind(
+        &mut app,
+        moved_to,
+        KeymapRhs::Action(BuiltinAction::ToggleMode),
+    );
+
+    let actions = press(&mut app, moved_to);
+
+    assert!(matches!(&actions[..], [Action::ChangeMode(id)] if id == PLAN_MODE));
+}
+
+#[test]
+fn an_action_on_ctrl_c_runs_in_its_place() {
+    let mut app = app_with_prompt(None);
+    bind(
+        &mut app,
+        CTRL_C,
+        KeymapRhs::Action(BuiltinAction::CopyPrompt),
+    );
+
+    press(&mut app, CTRL_C);
+
+    assert_eq!(app.clipboard.copied(), [PROMPT]);
+    assert_eq!(app.input_box.buffer.value(), PROMPT);
+}
+
+#[test]
+fn cut_leaves_the_images_it_did_not_copy() {
+    let mut app = app_with_prompt(None);
+    with_image(&mut app);
+
+    press(&mut app, CUT_KEY);
+
+    assert!(app.input_box.buffer.value().is_empty());
+    assert_eq!(app.input_box.take_pending_images().len(), 1);
+}
+
+#[test]
+fn cut_keeps_a_prompt_that_waits_for_its_agent() {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    app.clipboard = ClipboardState::stub(None);
+    app.input_box.handle_paste(PROMPT);
+    let agent = app.selected_agent_id().unwrap();
+    app.waking_agents.insert(agent);
+
+    app.run_builtin(BuiltinAction::CutPrompt);
+
+    assert_eq!(app.input_box.buffer.value(), PROMPT);
+}
+
+#[test]
+fn the_background_hint_follows_its_key() {
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start("call_hint", "bash")));
+    let moved = KeymapRhs::Action(BuiltinAction::MoveToBackground);
+    bind(&mut app, MOVED_TO, moved);
+    assert!(rendered(&mut app).contains(&format!("{MOVED_LABEL} {BACKGROUND_HINT}")));
+
+    bind(
+        &mut app,
+        (kb::BACKGROUND.code, kb::BACKGROUND.modifiers),
+        KeymapRhs::Released,
+    );
+    assert!(!rendered(&mut app).contains(BACKGROUND_HINT));
+}
+
+#[test]
+fn the_help_window_shows_the_keys_as_they_are_bound() {
+    let mut app = test_app();
+    bind_all(
+        &mut app,
+        vec![
+            entry(PLUGIN_KEY, KeymapRhs::Callback, PLUGIN_DESC),
+            entry(MOVED_TO, KeymapRhs::Action(BuiltinAction::CopyPrompt), ""),
+            entry(CUT_KEY, KeymapRhs::Released, ""),
+        ],
+    );
+    keybindings::follow(app.keymap_reader.load_full());
+    app.help_modal.toggle();
+
+    let backend = ratatui::backend::TestBackend::new(HELP_WIDTH, HELP_HEIGHT);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| _ = app.help_modal.view(frame, frame.area()))
+        .unwrap();
+    let text = buffer_text(terminal.backend().buffer());
+    let row_of = |needle: &str| {
+        text.lines()
+            .find(|line| line.contains(needle))
+            .map(str::to_owned)
+    };
+
+    assert!(row_of(PLUGIN_DESC).is_some_and(|row| row.contains(PLUGIN_LABEL)));
+    assert!(row_of(COPY_ROW).is_some_and(|row| row.contains(MOVED_LABEL)));
+    assert!(row_of(CUT_ROW).is_none(), "a released action has no row");
 }

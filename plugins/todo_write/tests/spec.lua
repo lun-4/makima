@@ -51,6 +51,7 @@ makima.ui.open_win = function(_, opts)
     end,
     set_config = function(_, config)
       panel.height = config.height
+      panel.footer = config.footer
     end,
   }
 end
@@ -113,6 +114,16 @@ case("the_hint_names_the_key_of_the_toggle_or_none", function()
   toggle()
   toggle()
   eq(#hint, 1, "a toggle without a key shows only the progress")
+  keys[TOGGLE_NAME] = MOVED_KEY
+end)
+
+case("an_open_panel_follows_a_moved_toggle", function()
+  end_turn()
+  write(TODOS)
+  eq(panel.footer[1][1], MOVED_KEY)
+  keys[TOGGLE_NAME] = "Ctrl+G"
+  write(UPDATED)
+  eq(panel.footer[1][1], "Ctrl+G")
   keys[TOGGLE_NAME] = MOVED_KEY
 end)
 

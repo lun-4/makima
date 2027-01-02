@@ -27,8 +27,8 @@ use crate::test_support::{
 };
 use crate::ui_sink::NO_UI_ERR;
 use crate::{
-    BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate, HintReader,
-    KeymapEntry, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec,
+    BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate, BuiltinAction,
+    HintReader, KeymapEntry, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec,
 };
 
 const PLUGIN: &str = "owner";
@@ -166,7 +166,11 @@ fn keymaps(desc: &str) -> Vec<KeymapEntry> {
         plugin: PLUGIN.into(),
         id,
         wakes_agent: id == 1,
-        rhs: KeymapRhs::Callback,
+        rhs: match id {
+            2 => KeymapRhs::Action(BuiltinAction::ToggleMode),
+            4 => KeymapRhs::Released,
+            _ => KeymapRhs::Callback,
+        },
     })
     .collect()
 }
