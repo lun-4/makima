@@ -31,7 +31,6 @@ use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
-use makima_protocol::reference::InputSurface;
 use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
@@ -51,6 +50,7 @@ use crate::{
     Bundle, CommandArgumentItem, EventHandle, HostEnd, KeymapReader, Loopback, LuaPort,
     NoticeLevel, PickerEvent, PluginError, PluginHost, SplashFrame, UiAction,
 };
+use makima_protocol::reference::InputSurface;
 
 pub use crate::api::fs::{
     ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow,
@@ -703,12 +703,13 @@ pub fn keymap_reader_with(entries: Vec<KeymapEntry>) -> KeymapReader {
 /// in place of the Lua-side stores.
 #[derive(Default)]
 pub struct TestCompletionBackend {
-    /// The items of each prefix, and the only surface where they are offered, if there is one.
-    sources: Mutex<HashMap<String, (Vec<ItemSpec>, Option<InputSurface>)>>,
+    sources: Mutex<HashMap<String, TestSource>>,
     expanders: Mutex<HashMap<String, ExpanderFn>>,
 }
 
 type ExpanderFn = Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// The items of a prefix, and the only surface where they are offered, if there is one.
+type TestSource = (Vec<ItemSpec>, Option<InputSurface>);
 
 impl TestCompletionBackend {
     pub fn register_source(&self, prefix: &str, items: Vec<ItemSpec>) {

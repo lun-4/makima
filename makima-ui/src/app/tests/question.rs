@@ -383,7 +383,15 @@ fn typing_a_reference() -> (TempDir, App, PendingAnswer) {
     backend.register_source("model", vec![reference(EVERYWHERE)]);
     backend.register_source_in("skill", vec![reference(PROMPT_ONLY)], InputSurface::Prompt);
     let pending = ask_colour(&mut app, false);
-    press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Char('@')]);
+    press(
+        &mut app,
+        &[
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char('@'),
+        ],
+    );
     wait_for(
         || {
             app.hear_lines();
@@ -429,7 +437,10 @@ fn a_click_on_the_popup_takes_the_reference() {
 fn the_popup_goes_with_the_form() {
     let (_tmp, mut app, pending) = typing_a_reference();
     press(&mut app, &[KeyCode::Esc]);
-    assert!(!app.file_completion.is_active(), "Esc closes the popup first");
+    assert!(
+        !app.file_completion.is_active(),
+        "Esc closes the popup first"
+    );
     assert_eq!(own_answer(&app), "@");
     press(&mut app, &[KeyCode::Char('m')]);
     assert!(app.file_completion.is_active());

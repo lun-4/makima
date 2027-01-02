@@ -106,9 +106,10 @@ use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
     BarSnapshot, Bound, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
-    FrontendRequest, HintReader, HintSnapshot, InputState, InputSurface, ItemSpec, KeymapReader, LuaPort,
-    NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
-    ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
+    FrontendRequest, HintReader, HintSnapshot, InputState, InputSurface, ItemSpec, KeymapReader,
+    LuaPort, NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry,
+    ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView,
+    activation,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -1754,7 +1755,8 @@ impl App {
             }
             Front::Question if self.question.is_some() => {
                 let completes = self.completing == AtField::Question;
-                if completes && self.file_completion.is_active() && self.handle_completion_key(key) {
+                if completes && self.file_completion.is_active() && self.handle_completion_key(key)
+                {
                     return Some(vec![]);
                 }
                 self.act_on_question(|form| form.handle_key(key));

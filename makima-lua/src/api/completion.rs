@@ -85,7 +85,10 @@ impl SurfaceSet {
         let Some(names) = names else {
             return Ok(Self(None));
         };
-        let surfaces = names.into_iter().map(surface_named).collect::<Result<_, _>>()?;
+        let surfaces = names
+            .into_iter()
+            .map(surface_named)
+            .collect::<Result<_, _>>()?;
         Ok(Self(Some(surfaces)))
     }
 
@@ -312,7 +315,10 @@ async fn expand_references(lua: Lua, text: String, opts: Option<Value>) -> LuaRe
         Some(opts) => try_pair!(from_lua::<ExpandOpts>(opts).map_err(|error| error_text(&error))),
         None => ExpandOpts::default(),
     };
-    let surface = try_pair!(opts.surface.map_or(Ok(InputSurface::default()), surface_named));
+    let surface = opts
+        .surface
+        .map_or(Ok(InputSurface::default()), surface_named);
+    let surface = try_pair!(surface);
     Ok(match expand_text(&lua, &text, surface).await {
         Ok(text) => (Some(text), None),
         Err(error) => (None, Some(error)),
