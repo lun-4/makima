@@ -306,7 +306,8 @@ pub(crate) async fn provider_messages_until<'a>(
 }
 
 /// {delivery} learns, while the stream still runs, the first time any
-/// attempt reaches the provider's server.
+/// attempt reaches the provider's server. {spending_cap} may refuse each
+/// attempt before it is sent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_with_retry<'a>(
     provider: &dyn Provider,
@@ -322,6 +323,7 @@ pub(crate) async fn stream_with_retry<'a>(
     session_id: Option<&SessionRef>,
     retry_policy: RetryPolicy,
     delivery: &RequestDeliveryTracker,
+    spending_cap: &(dyn Fn() -> Result<(), AgentError> + Sync),
 ) -> Result<StreamResponse, StreamError> {
     let opts = model.clamp(opts);
     let messages =
@@ -339,6 +341,7 @@ pub(crate) async fn stream_with_retry<'a>(
         output.begin_text_attempt();
     }
     loop {
+        spending_cap()?;
         let (ptx, prx) = flume::unbounded();
         let forwarder = smol::spawn({
             let event_tx = event_tx.clone();
@@ -729,6 +732,7 @@ mod tests {
                     None,
                     policy,
                     &RequestDeliveryTracker::new(),
+                    &|| Ok(()),
                 )
                 .await
                 .unwrap();
@@ -767,6 +771,7 @@ mod tests {
                     None,
                     instant_retry(),
                     &RequestDeliveryTracker::new(),
+                    &|| Ok(()),
                 )
                 .await
                 .unwrap();
@@ -859,6 +864,7 @@ mod tests {
             None,
             instant_retry(),
             &RequestDeliveryTracker::new(),
+            &|| Ok(()),
         ));
         let events: Vec<_> = rx
             .drain()
@@ -962,6 +968,7 @@ mod tests {
             None,
             no_budget(),
             &RequestDeliveryTracker::new(),
+            &|| Ok(()),
         )
         .await
     }
@@ -998,6 +1005,7 @@ mod tests {
                 None,
                 no_budget(),
                 &delivery,
+                &|| Ok(()),
             ));
             assert!(poll_once(request.as_mut()).await.is_none());
             trigger.cancel();
@@ -1114,6 +1122,7 @@ mod tests {
                 None,
                 instant_retry(),
                 &tracker,
+                &|| Ok(()),
             )
             .await;
             assert_eq!(tracker.is_delivered(), delivered);

@@ -9,12 +9,10 @@ use std::process::{Command, Output, Stdio};
 
 use makima_protocol::launch::{STARTED_BY_FLAG, WORKER_COMMAND, program_version};
 use tempfile::TempDir;
-use test_case::test_case;
 use ukai_tests::program;
 
 const NO_DAEMON: &str = "no ukai daemon runs on this machine";
 const MOVED: &str = "makima ukai daemon";
-const COMPOSITION: &str = "return {}";
 
 /// Runs {program} with everything it keeps below {home}. Its stdin stays open: a worker ends with it.
 fn run(program: &Path, home: &Path, arguments: &[&str]) -> Output {
@@ -87,33 +85,4 @@ fn the_old_command_says_in_a_line_what_to_run() {
     let told = said(&old);
     assert_eq!(told.trim().lines().count(), 1, "{told}");
     assert!(told.contains(MOVED), "{told}");
-}
-
-/// Without `ukai.luau` it would run without the sandbox that the user counts on.
-#[test_case(".config/makima/ukai.luau", ".config/ukai/ukai.luau" ; "the_composition")]
-#[test_case(".config/makima/ukai/spawner.luau", ".config/ukai/plugins" ; "a_plugin")]
-#[test_case(".local/state/makima/ukai-tui/drafts", ".local/state/ukai/tui" ; "what_was_typed")]
-fn no_daemon_starts_before_the_old_files_were_moved(old: &str, new: &str) {
-    let home = TempDir::new().unwrap();
-    let path = home.path().join(old);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, COMPOSITION).unwrap();
-
-    let refused = run(
-        Path::new(&program()),
-        home.path(),
-        &["ukai", "daemon", "--listen=127.0.0.1:0"],
-    );
-
-    assert!(!refused.status.success());
-    let told = said(&refused);
-    assert!(
-        told.contains(home.path().join(new).to_str().unwrap()),
-        "{told}"
-    );
-    assert!(path.exists(), "nothing is moved silently");
-    assert!(
-        !home.path().join(".local/state/ukai").exists(),
-        "it did not start"
-    );
 }

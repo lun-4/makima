@@ -165,6 +165,12 @@ fn bundled_commands_project_complete_metadata() {
             false,
         ),
         (
+            "/context".into(),
+            "Show what fills the context window".into(),
+            None,
+            true,
+        ),
+        (
             "/goal".into(),
             "Show, set, pause, resume, or clear the root session goal".into(),
             Some("[objective]".into()),

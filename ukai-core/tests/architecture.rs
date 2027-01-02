@@ -6,12 +6,14 @@ const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 /// Types and methods, and nothing that does I/O.
 const DEPENDENCIES: &[&str] = &[
+    "ed25519-dalek",
     "makima-client",
     "makima-domain",
     "makima-json",
     "makima-protocol",
     "serde",
     "serde_json",
+    "ukai-directory",
     "ukai-protocol",
 ];
 const TESTS: &str = "#[cfg(test)]";

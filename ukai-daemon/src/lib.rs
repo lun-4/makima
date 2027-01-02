@@ -26,11 +26,14 @@ pub use self::{
     launch::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },
-    mesh::{BAD_SECRET, MeshError, NO_MACHINE, NOT_ENROLLED, REVOKED, TICKET_LIFETIME, TOO_OLD},
+    mesh::{
+        BAD_SECRET, MACHINE_TICKET, MeshError, NO_KIND, NO_MACHINE, NOT_ENROLLED, PHONE_TICKET,
+        REVOKED, TICKET_LIFETIME, TOO_OLD,
+    },
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     projects::{NoAnswer, ProjectError},
     server::{Daemon, NOT_FROM_ELSEWHERE, Network, OWNER_ONLY, Options, StartError, Web},
-    state::Now,
+    state::{CUT_OFF, Now},
     threads::{
         Attachment, BUSY, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,
         RESTS, SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,

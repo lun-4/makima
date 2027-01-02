@@ -117,7 +117,11 @@ async fn project_root(_lua: Lua, dir: String) -> mlua::Result<Option<String>> {
 }
 
 /// Which shell `makima.fn.jobstart` and the `bash` tool run on Windows:
-/// `"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere.
+/// `"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere. When
+/// `agent.shell` is a path, it names how the program is called, not which
+/// language it reads: `cmd.exe` returns `"cmd"`, `powershell.exe` and
+/// `pwsh.exe` return `"powershell"`, and any other program returns `"bash"`
+/// and is called with `-c`.
 ///
 /// A plugin that builds command text should match this: quoting, syntax
 /// highlighting and command parsing all follow the shell that will run it.
@@ -141,7 +145,7 @@ pub(crate) fn resolved_shell(lua: &Lua) -> ResolvedShell {
         .map(|shell| shell.clone())
         .unwrap_or_else(|| {
             lua.app_data_ref::<Shell>()
-                .map(|shell| *shell)
+                .map(|shell| shell.clone())
                 .unwrap_or_default()
                 .into()
         })

@@ -28,7 +28,7 @@ use makima_protocol::hello::{
     WRONG_TOKEN_CODE, WorkerToken,
 };
 use makima_protocol::method::{
-    HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION, WIN_COMMAND, WIN_OPEN,
+    HELLO, JOURNAL_START, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION, WIN_COMMAND, WIN_OPEN,
 };
 use makima_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, Notification, PARSE_ERROR};
 use makima_protocol::session::{CloseReason, OpenParams, OpenReason, OpenSession};
@@ -67,6 +67,7 @@ const SLOW_LINK: usize = 128 << 10;
 const LONG_TEXT: usize = 200 << 10;
 const SLOW_SILENCE: Duration = Duration::from_millis(400);
 const CLOSED: &str = "nobody is at the other end";
+const POSTED: &str = "in the journal";
 const STILL_OPEN: &str = "the worker keeps the connection";
 
 /// A host that does nothing by itself, behind a socket.
@@ -297,6 +298,61 @@ impl Cable {
             token: worker.token.clone(),
         };
         Frontend::connect(address, name, None).unwrap()
+    }
+}
+
+/// Between a client and its worker. Holds back the first answer after a journal began, until the
+/// test passes or cuts it.
+struct Valve {
+    port: u16,
+    passes: flume::Sender<bool>,
+}
+
+impl Valve {
+    fn to(worker: u16) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (passes, passed) = flume::bounded(1);
+        thread::spawn(move || {
+            let (client, _) = listener.accept().unwrap();
+            // A client that dials again finds nobody.
+            thread::spawn(move || listener.incoming().for_each(drop));
+            let worker = TcpStream::connect((Ipv4Addr::LOCALHOST, worker)).unwrap();
+            let (mut sent, mut to_worker) =
+                (client.try_clone().unwrap(), worker.try_clone().unwrap());
+            thread::spawn(move || io::copy(&mut sent, &mut to_worker));
+            let mut to_client = client.try_clone().unwrap();
+            let mut told = BufReader::new(worker.try_clone().unwrap());
+            let (mut has_begun, mut line) = (false, String::new());
+            while told.read_line(&mut line).is_ok_and(|read| read > 0) {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if has_begun && message.get("method").is_none() {
+                    has_begun = false;
+                    if !passed.recv().unwrap_or(false) {
+                        break;
+                    }
+                }
+                has_begun |= message["method"] == JOURNAL_START;
+                to_client.write_all(line.as_bytes()).unwrap();
+                line.clear();
+            }
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = worker.shutdown(Shutdown::Both);
+        });
+        Self { port, passes }
+    }
+
+    fn connect(&self, worker: &WorkerAddress) -> Frontend {
+        let address = WorkerAddress {
+            port: self.port,
+            token: worker.token.clone(),
+        };
+        Frontend::connect(address, PHONE, None).unwrap()
+    }
+
+    /// With what the worker says from then on, or without the connection.
+    fn goes_on(&self, passes: bool) {
+        self.passes.send(passes).unwrap();
     }
 }
 
@@ -678,6 +734,8 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     let cable = Cable::to(address.port);
     let phone = cable.connect(&address, PHONE);
     let client = follow(&phone, SESSION);
+    let laptop = served.connect(LAPTOP);
+    let witness = follow(&laptop, SESSION);
     let pending = agents.ask();
     let asked = next_asked(&client);
     let withdrawn = agents.ask();
@@ -690,6 +748,9 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     }
     cable.cut();
     drop(withdrawn);
+    // The worker notices that in its own time. Before it does, it would ask the
+    // phone again, which then hears of the withdrawal only after it resumed.
+    while !matches!(next_ask(&witness), AskNews::Withdrawn(key) if key == gone.key) {}
     if !on_its_way {
         client.answer(asked.key, allow());
     }
@@ -2078,4 +2139,60 @@ fn a_client_gives_up_at_once_on_a_worker_whose_process_ended() {
     poll_until("the client gives up", || {
         port.is_disconnected().then_some(())
     });
+}
+
+/// Whatever the client hears until the answer, and the answer.
+fn replay(client: &SessionClient, replayed: &Replayed) -> (Vec<Passed>, Result<(), String>) {
+    let mut heard = Vec::new();
+    loop {
+        match client.replaying(replayed) {
+            Replaying::Line(passed) => heard.push(passed),
+            Replaying::Answered(answer) => return (heard, answer),
+        }
+    }
+}
+
+fn is_posted(passed: &Passed) -> bool {
+    matches!(passed, Passed::Line(line) if line.contains(POSTED))
+}
+
+/// The worker reads the journal out for a while, and the tab draws it meanwhile.
+#[test_case(true, Ok(()) ; "until_it_answers")]
+#[test_case(false, Err(WORKER_GONE.into()) ; "until_the_connection_is_lost")]
+fn a_journal_is_heard_before_its_answer(passes: bool, expected: Result<(), String>) {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let laptop = sessions.served.connect(LAPTOP);
+    let id = sessions.open(&laptop);
+    sessions.post(id, POSTED);
+    let valve = Valve::to(address.port);
+    let phone = valve.connect(&address);
+
+    let Following { client, replayed } =
+        block_on_bounded(phone.port().follow(id.to_string())).unwrap();
+    let mut heard = Vec::new();
+    while !heard.iter().any(is_posted) {
+        let Replaying::Line(passed) = client.replaying(&replayed) else {
+            panic!("the answer waits in the valve");
+        };
+        heard.push(passed);
+    }
+    valve.goes_on(passes);
+
+    let (_, answer) = replay(&client, &replayed);
+    assert_eq!(answer, expected);
+}
+
+#[test]
+fn a_journal_that_the_worker_refuses_says_why() {
+    let sessions = Sessions::new();
+    let phone = sessions.served.connect(PHONE);
+    let port = phone.port();
+    let follows = port.follow(MakimaId::generate().to_string());
+    let Following { client, replayed } = block_on_bounded(follows).unwrap();
+
+    let (heard, answer) = replay(&client, &replayed);
+
+    assert!(!heard.iter().any(|passed| matches!(passed, Passed::Line(_))));
+    assert_eq!(answer, Err(UNKNOWN_SESSION.into()));
 }

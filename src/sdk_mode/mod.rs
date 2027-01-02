@@ -44,7 +44,8 @@ use makima_agent::session::{
 use makima_agent::tools::ToolRegistry;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
-    AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
+    AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput,
+    TurnFailureKind, TurnId, TurnOutcome,
 };
 #[cfg(test)]
 use makima_agent::{
@@ -2096,6 +2097,10 @@ impl EventPump {
                 let hold = finish_sdk_turn(&self.shared, outcome.turn_id());
                 self.terminal_run_id = envelope.presentation();
                 let text = mem::take(&mut self.result_text);
+                // A hook or the spending cap stopped the turn: the reason is the
+                // answer, and the assistant event has the text before it.
+                let stopped = matches!(outcome, TurnOutcome::Failed { failure, .. }
+                    if failure.kind == TurnFailureKind::Aborted);
                 let result = TurnResult::from(outcome);
                 let (is_error, text) = match result.end {
                     // A turn that a restart continued after its answer was
@@ -2106,7 +2111,7 @@ impl EventPump {
                     }
                     TurnEnd::Completed(_) => (false, text),
                     TurnEnd::Cancelled => (true, text),
-                    TurnEnd::Failed(failure) if text.is_empty() => (true, failure),
+                    TurnEnd::Failed(failure) if text.is_empty() || stopped => (true, failure),
                     TurnEnd::Failed(_) => (true, text),
                 };
                 self.emit_turn_result(hold, is_error, text, result.num_turns, result.usage)?;

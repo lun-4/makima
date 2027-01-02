@@ -359,6 +359,8 @@ const FILES_WITH_THE_UKAI_FEATURE: &[&str] = &[
 const TOKIO_CRATES: &[&str] = &["tokio", "iroh"];
 const NET_CRATE: &str = "ukai-net";
 const UKAI_CRATE_PREFIX: &str = "ukai-";
+/// What `scripts/without-ukai.sh` deletes, besides the crates of ukai.
+const BESIDE_UKAI: &[&str] = &["cordis-", "luau-check"];
 const PROTOCOL_MANIFEST: &str = "makima-protocol/Cargo.toml";
 const DOMAIN_CRATE: &str = "makima-domain";
 const WORKSPACE_CRATE_PREFIX: &str = "makima-";
@@ -797,6 +799,7 @@ fn makima_ui_waits_for_no_worker_without_a_limit() {
     }
     let mut allowed: Vec<(String, String)> = ALLOWED_WAITS
         .iter()
+        .filter(|(path, _, _)| has_ukai() || !is_of_ukai(path))
         .map(|(path, call, _)| ((*path).to_owned(), (*call).to_owned()))
         .collect();
     waits.sort();
@@ -1096,6 +1099,9 @@ fn makima_protocol_depends_only_on_makima_domain() {
 /// These crates are shared with other Cordis hosts and move to their own repository later.
 #[test]
 fn shared_cordis_crates_depend_only_on_each_other() {
+    if !has_ukai() {
+        return;
+    }
     let workspace = fs::read_to_string(ROOT_MANIFEST).unwrap();
     for name in SHARED_CORDIS_CRATES {
         let manifest = fs::read_to_string(format!("{name}/Cargo.toml")).unwrap();
@@ -1137,6 +1143,9 @@ fn only_ukai_net_depends_on_tokio() {
 /// SQLite, curl, Luau and `fork` do not belong on a phone.
 #[test]
 fn the_phone_carries_nothing_of_a_machine() {
+    if !has_ukai() {
+        return;
+    }
     let manifests: BTreeMap<String, String> = workspace_manifests().into_iter().collect();
     let mut seen = BTreeSet::new();
     let mut left = vec![PHONE_CRATE.to_owned()];
@@ -1156,6 +1165,9 @@ fn the_phone_carries_nothing_of_a_machine() {
 
 #[test]
 fn cordis_knows_no_lua() {
+    if !has_ukai() {
+        return;
+    }
     for name in CORDIS_CRATES {
         let manifest = fs::read_to_string(format!("{name}/Cargo.toml")).unwrap();
         for dependency in production_dependencies(&manifest) {
@@ -1188,7 +1200,8 @@ fn nothing_of_makima_depends_on_ukai() {
         .into_iter()
         .filter(|dependency| dependency.starts_with(UKAI_CRATE_PREFIX))
         .collect();
-    assert_eq!(of_ukai, [UKAI_CLI_CRATE], "of the binary and its tests");
+    let expected: &[&str] = if has_ukai() { &[UKAI_CLI_CRATE] } else { &[] };
+    assert_eq!(of_ukai, expected, "of the binary and its tests");
 }
 
 /// A build without ukai leaves whole modules out. Where that is asked everywhere, nobody can tell any
@@ -1421,9 +1434,19 @@ struct Source {
     generic_types: Vec<String>,
 }
 
+/// Whether this tree has ukai, which a build of makima alone deletes (`scripts/without-ukai.sh`).
+fn has_ukai() -> bool {
+    Path::new(UKAI_CLI_CRATE).is_dir()
+}
+
+fn is_of_ukai(path: &str) -> bool {
+    let path = path.trim_start_matches("./");
+    path.starts_with(UKAI_CRATE_PREFIX) || BESIDE_UKAI.iter().any(|beside| path.starts_with(beside))
+}
+
 fn production_sources(roots: &[&str]) -> Result<Vec<Source>, String> {
     let mut sources = Vec::new();
-    for root in roots {
+    for root in roots.iter().filter(|root| has_ukai() || !is_of_ukai(root)) {
         for path in rust_files(Path::new(root))? {
             sources.push(parse_source(path)?);
         }

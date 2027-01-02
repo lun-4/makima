@@ -2,15 +2,15 @@
 //! thinks: each node's facts come from the history of what it did and heard, and the answers from
 //! the rules below. Only then are they compared.
 //!
-//! What a node can say is that it let somebody in, that it came in through somebody, and that
-//! somebody is out. Whoever hears something keeps it, and the last word of a node about another one
-//! replaces its earlier ones. "I" is the node whose directory it is.
+//! What a node can say is that it let somebody in, that it came in through somebody, that somebody
+//! is out, and what it is itself. Whoever hears something keeps it, and the last word of a node
+//! about another one replaces its earlier ones. "I" is the node whose directory it is.
 //!
 //! 1. *Trust.* A step leads from a node to whoever it let in or came in through. I trust whoever I
 //!    can get to by steps that never touch somebody who is out. A node may take a step because
-//!    another one asked it to, and I can go there only once I can get to whoever asked. Whoever lets
-//!    somebody in says whether that is a phone. From somebody that I get to only as a phone no step
-//!    leads on.
+//!    another one asked it to, and I can go there only once I can get to whoever asked. Every node
+//!    says itself whether it is a phone. A node that said both is a phone, and so is a node that said
+//!    nothing. From a phone no step leads on.
 //! 2. *Say.* "X is out" counts if its author has a say: nobody else's word that counts says the
 //!    author is out, and I can get to the author, not only as a phone, without touching anybody who is out by the word of
 //!    others than the author. What the author said itself is not in its own way. If somebody threw
@@ -29,24 +29,20 @@
 //!    keep it: if somebody would be back because of what I say, it stays out by my word as in 5. The
 //!    same goes for everybody who had thrown me out, if one of them would succeed now.
 //! 7. *Keeping.* I let those in that would leave and that I keep, and whomever those that leave had
-//!    let in, or had others let in, and who stays. Nobody asked me to. Whom I called no
-//!    phone before I call none now. Any other one I call a phone if anybody does that I get to
-//!    without those who are silent, or if everybody does that I get to with those who leave.
-//! 8. *Holding on.* If everybody I came in through is out by this, and was not already by the word of
-//!    those that are not silent, and those that leave had come in through exactly one other who
-//!    stays, I came in through that one from now on.
+//!    let in, or had others let in, and who stays. Nobody asked me to.
+//! 8. *Holding on.* I come in through nobody new by this. Whoever I get to only through those that
+//!    leave leaves with them, also whom they had come in through, unless I keep it.
 //! 9. *Memory.* What I declined about X once stays declined when I say again that X is out, and so
 //!    does that X threw me out.
 //! 10. *Refusal.* If what I say would put me out, nothing happens. That takes a choice of mine, or
 //!     somebody who threw me out and declined what I had said about it: then we decline each other,
 //!     and nobody else is left to say who of us is right.
-//! 11. *Finding back.* If I hear that everybody I came in through is out, I follow whom those came
-//!     in through, past whoever is out too, to those who are not. If there is nobody, it may be one
-//!     I trusted that threw them out and let me in. Of several only those are left that did one of
-//!     both. If that is exactly one, I came in through it from now on.
-//!
-//! In 8 and 11, it does not count that somebody came in through a node because one who is out asked,
-//! and nobody goes on with one that anybody calls a phone whom I could get to if nobody was out.
+//! 11. *Cut off.* What others say never has me come in through somebody new. If I came in through
+//!     somebody and trust none of those any more, and did not throw all of them out myself, I am
+//!     cut off: whoever threw them out and let me in may be a friend of the thief. Only the user
+//!     lets me in again.
+//! 12. *Ties.* Of two words with the same stamp that one node said about the same, the one whose
+//!     hash is larger counts. What a node says it is stays, whatever it says after it.
 //!
 //! The seeds are fixed, so a run that passes always passes. `UKAI_MODEL_SEEDS=5000..90000` tries
 //! others.
@@ -56,10 +52,12 @@ use std::env;
 use std::ops::Range;
 
 use ed25519_dalek::SigningKey;
-use ukai_directory::{Body, Choices, Directory, Entry, EntryError, Key, Node, NodeId, SignedEntry};
+use ukai_directory::{
+    Body, Choices, Directory, Entry, EntryError, EntryHash, Key, Node, NodeId, SignedEntry,
+};
 
 const SEEDS_ENV: &str = "UKAI_MODEL_SEEDS";
-const SEEDS: Range<u64> = 0..1500;
+const SEEDS: Range<u64> = 0..2500;
 const NOW: u64 = 1_000_000;
 
 type Nodes = BTreeSet<usize>;
@@ -96,6 +94,9 @@ enum Verb {
     LetIn,
     CameThrough,
     ThrewOut,
+    /// Of itself.
+    IsAPhone,
+    IsAMachine,
 }
 
 /// Who said it, what, and about whom.
@@ -106,11 +107,15 @@ struct Said {
     time: u64,
     /// Whose words are declined, or for a step who asked for it, if anybody did.
     with: Nodes,
-    /// Whoever was let in is a phone.
-    of_a_phone: bool,
+    /// Of a word that has a twin with the same time, as in rule 12.
+    hash: Option<EntryHash>,
 }
 
 impl Said {
+    fn rank(&self) -> (u64, Option<EntryHash>) {
+        (self.time, self.hash)
+    }
+
     fn with(nodes: Nodes) -> Self {
         Self {
             with: nodes,
@@ -162,6 +167,14 @@ fn decide<T: Copy + Ord>(
 }
 
 impl Facts {
+    /// Rule 12.
+    fn hear(&mut self, saying: Saying, said: Said) {
+        let known = self.0.get(&saying);
+        if known.is_none_or(|known| known.rank() < said.rank()) {
+            self.0.insert(saying, said);
+        }
+    }
+
     fn said(&self, verb: Verb) -> impl Iterator<Item = (usize, usize)> + '_ {
         let sayings = self.0.keys().filter(move |(_, said, _)| *said == verb);
         sayings.map(|(by, _, about)| (*by, *about))
@@ -176,23 +189,19 @@ impl Facts {
         self.0.contains_key(&(by, verb, about))
     }
 
-    /// Whom `node` came in through, unless somebody who is `out` asked for that.
-    fn came_through(&self, node: usize, out: &Nodes) -> Nodes {
-        let mut came = self.by(Verb::CameThrough, node);
-        came.retain(|about| {
-            self.0[&(node, Verb::CameThrough, *about)]
-                .with
-                .is_disjoint(out)
-        });
-        came
-    }
-
-    /// The steps that somebody whom I `met` took and that are open to me.
+    /// The steps that somebody whom I `met` took and that are open to me, and whether they lead to
+    /// a phone.
     fn steps<'a>(&'a self, met: &'a Met) -> impl Iterator<Item = (usize, bool)> + 'a {
         let steps = self.0.iter().filter(|((from, verb, _), said)| {
-            *verb != Verb::ThrewOut && met.machines.contains(from) && said.with.is_subset(&met.all)
+            matches!(verb, Verb::LetIn | Verb::CameThrough)
+                && met.machines.contains(from)
+                && said.with.is_subset(&met.all)
         });
-        steps.map(|((_, _, to), said)| (*to, said.of_a_phone))
+        steps.map(|((_, _, to), _)| (*to, self.is_phone(*to)))
+    }
+
+    fn is_phone(&self, node: usize) -> bool {
+        self.has(node, Verb::IsAPhone, node) || !self.has(node, Verb::IsAMachine, node)
     }
 
     /// Rule 1: whoever I can get to without touching those who are `out`.
@@ -214,10 +223,6 @@ impl Facts {
             }
             met = next;
         }
-    }
-
-    fn is_called(&self, met: &Met, node: usize, a_phone: bool) -> bool {
-        self.steps(met).any(|step| step == (node, a_phone))
     }
 
     /// Rule 2, if the `words` are those that count.
@@ -326,7 +331,7 @@ impl Facts {
         )
     }
 
-    /// Rule 5, and where rule 8 leads to, while the `held` stay out by my word anyway.
+    /// Rule 5, while the `held` stay out by my word anyway.
     fn leaving(
         &self,
         me: usize,
@@ -346,50 +351,18 @@ impl Facts {
             let silent = &leave | &stay_out;
 
             let quiet = self.without_words_of(&silent);
-            let cut_off = quiet.out(me);
-            let others = &quiet.with_words(me, &silent).0 - &leave;
-            let without = self.reach(me, &(&others | &silent));
-            let with = self.reach(me, &(&others | &(&stay_out - &leave)));
-            let mine_alone = Met {
-                machines: Nodes::from([me]),
-                all: without.all.clone(),
-            };
-            let as_what = |node: usize| {
-                let is_phone = self.is_called(&without, node, true)
-                    || self.is_called(&with, node, true) && !self.is_called(&with, node, false);
-                Said {
-                    of_a_phone: is_phone && !self.is_called(&mine_alone, node, false),
-                    ..Said::default()
-                }
-            };
             let mut then = quiet.clone();
             for node in keep {
-                then.0.insert((me, Verb::LetIn, *node), as_what(*node));
+                then.0.insert((me, Verb::LetIn, *node), Said::default());
             }
             let by_others = then.with_words(me, &silent).0;
 
-            let hold_on = |out: &Nodes| -> Option<usize> {
-                let came = self.came_through(me, out);
-                if !came.is_subset(out) || came.is_subset(&cut_off) {
-                    return None;
-                }
-                let above = leave.iter().flat_map(|node| self.came_through(*node, out));
-                let above: Nodes = above
-                    .filter(|node| *node != me && !out.contains(node))
-                    .filter(|node| !self.is_called(&self.reach(me, &Nodes::new()), *node, true))
-                    .collect();
-                above.first().copied().filter(|_| above.len() == 1)
-            };
             let lost = |out: &Nodes| -> Nodes {
                 let mut had = self.reach(me, &(&by_others - &leave)).all;
                 had.remove(&me);
                 let mut then = self.clone();
                 for node in keep.difference(&by_others) {
-                    then.0.insert((me, Verb::LetIn, *node), as_what(*node));
-                }
-                if let Some(node) = hold_on(out) {
-                    then.0
-                        .insert((me, Verb::CameThrough, node), Said::default());
+                    then.0.insert((me, Verb::LetIn, *node), Said::default());
                 }
                 &(&had - &then.reach(me, out).all) - out
             };
@@ -397,12 +370,7 @@ impl Facts {
             let all_out = &gone | &stay_out;
             let left_behind = &lost(&gone) | &lost(&all_out);
             if left_behind.is_empty() {
-                let phones = (0..=self.0.keys().map(|(_, _, about)| *about).max().unwrap_or(0))
-                    .filter(|node| as_what(*node).of_a_phone)
-                    .collect();
                 return Leaving {
-                    hold_on: hold_on(&all_out),
-                    phones,
                     leave,
                     thrown_out,
                     stay_out,
@@ -445,13 +413,7 @@ impl Facts {
             thrown_out,
             stay_out,
             by_others,
-            hold_on,
-            phones,
         } = leaving;
-        let let_in = |node: usize| Said {
-            of_a_phone: phones.contains(&node),
-            ..Said::default()
-        };
         let mut says = Says::new();
         let out = by_others | stay_out;
         let heard = self.reach(me, &out);
@@ -461,14 +423,11 @@ impl Facts {
             behind.insert(by);
             let is_heard = heard.machines.contains(&by) && behind.is_subset(&heard.all);
             if is_heard && !behind.is_disjoint(leave) && stays {
-                says.insert((Verb::LetIn, about), let_in(about));
+                says.insert((Verb::LetIn, about), Said::default());
             }
         }
         for node in keep - by_others {
-            says.insert((Verb::LetIn, node), let_in(node));
-        }
-        if let Some(node) = hold_on {
-            says.insert((Verb::CameThrough, *node), Said::default());
+            says.insert((Verb::LetIn, node), Said::default());
         }
         for target in leave | stay_out {
             let mut declined = match leave.contains(&target) {
@@ -508,41 +467,13 @@ impl Facts {
         }
     }
 
-    /// Rule 11, for a node that knew only what is in `before` a moment ago.
-    fn finds_back(&self, me: usize, before: &Self) -> Option<usize> {
-        let out = self.out(me);
-        let lost = self.came_through(me, &out);
-        if lost.is_empty() || !lost.is_subset(&out) || out.contains(&me) {
-            return None;
-        }
-        let known = self.reach(me, &Nodes::new());
-        let stands = |node: &usize| {
-            *node != me && !out.contains(node) && !self.is_called(&known, *node, true)
-        };
-        let let_me_in = |node: &usize| self.has(*node, Verb::LetIn, me);
-        let threw_them_out = |node: &usize| !self.by(Verb::ThrewOut, *node).is_disjoint(&lost);
-        let mut seen = lost.clone();
-        loop {
-            let past = seen.iter().filter(|node| !stands(node));
-            let next: Nodes = past
-                .flat_map(|node| before.came_through(*node, &out))
-                .collect();
-            if next.is_subset(&seen) {
-                break;
-            }
-            seen.extend(next);
-        }
-        let mut found: Nodes = seen.into_iter().filter(stands).collect();
-        if found.is_empty() {
-            let known = before.reach(me, &before.out(me)).machines.into_iter();
-            found = known
-                .filter(|node| stands(node) && threw_them_out(node) && let_me_in(node))
-                .collect();
-        }
-        if found.len() > 1 {
-            found.retain(|node| threw_them_out(node) || let_me_in(node));
-        }
-        found.first().copied().filter(|_| found.len() == 1)
+    /// Rule 11.
+    fn is_cut_off(&self, me: usize) -> bool {
+        let came = self.by(Verb::CameThrough, me);
+        !came.is_empty()
+            && !self.out(me).contains(&me)
+            && came.is_disjoint(&self.trusted(me))
+            && !came.is_subset(&self.by(Verb::ThrewOut, me))
     }
 }
 
@@ -554,9 +485,6 @@ struct Leaving {
     thrown_out: Nodes,
     stay_out: Nodes,
     by_others: Nodes,
-    hold_on: Option<usize>,
-    /// Whom I would call that.
-    phones: Nodes,
 }
 
 struct Revoking {
@@ -580,7 +508,7 @@ struct Group {
 }
 
 impl Group {
-    fn new(size: usize) -> Self {
+    fn new(size: usize, random: &mut Random) -> Self {
         let keys =
             (1..=size).map(|seed| SigningKey::from_bytes(&[u8::try_from(seed).unwrap(); 32]));
         let members: Vec<Member> = keys
@@ -600,9 +528,27 @@ impl Group {
             log: Vec::new(),
         };
         for node in 0..size {
-            group.say(node, Verb::LetIn, node, None, false);
+            group.say(node, Verb::LetIn, node, None);
+            if random.percent(80) {
+                group.say_kind(node, false);
+            }
         }
         group
+    }
+
+    /// What a node says it is. A changed program can say both.
+    fn say_kind(&mut self, node: usize, is_phone: bool) {
+        let Member { key, directory, .. } = &mut self.members[node];
+        let body = Body::Kind {
+            client_only: is_phone,
+        };
+        directory.write(Key::Kind, body, key, NOW).unwrap();
+        let verb = if is_phone {
+            Verb::IsAPhone
+        } else {
+            Verb::IsAMachine
+        };
+        self.note(node, verb, node, Said::default());
     }
 
     fn note(&mut self, by: usize, verb: Verb, about: usize, said: Said) {
@@ -613,7 +559,7 @@ impl Group {
     }
 
     /// Has a node say one thing, by itself or because another one asked.
-    fn say(&mut self, by: usize, verb: Verb, about: usize, asker: Option<usize>, of_a_phone: bool) {
+    fn say(&mut self, by: usize, verb: Verb, about: usize, asker: Option<usize>) -> SignedEntry {
         let node = self.ids[about];
         let asked_by = asker.map(|asker| self.ids[asker]);
         let (key, body) = match verb {
@@ -621,34 +567,70 @@ impl Group {
                 let body = Body::Node(Node {
                     name: format!("node {about}"),
                     introduced_by: self.ids[by],
-                    client_only: of_a_phone,
                     asked_by,
                 });
                 (Key::Node { node }, body)
             }
             Verb::CameThrough => (Key::Anchor { node }, Body::Anchor { asked_by }),
-            Verb::ThrewOut => unreachable!("it says more than that"),
+            Verb::ThrewOut | Verb::IsAPhone | Verb::IsAMachine => {
+                unreachable!("it says more than that")
+            }
         };
         let Member {
             key: author,
             directory,
             ..
         } = &mut self.members[by];
-        directory.write(key, body, author, NOW).unwrap();
-        let said = Said {
-            of_a_phone,
-            ..Said::with(asker.into_iter().collect())
+        let signed = directory.write(key, body, author, NOW).unwrap();
+        self.note(by, verb, about, Said::with(asker.into_iter().collect()));
+        signed
+    }
+
+    /// A changed program lets `about` in twice with one stamp, and gives the second word to `to`
+    /// alone.
+    fn say_twice(&mut self, by: usize, about: usize, to: usize, random: &mut Random) {
+        let size = self.ids.len();
+        let [first, second] = [(); 2].map(|()| random.percent(50).then(|| random.below(size)));
+        let mine = self.say(by, Verb::LetIn, about, first);
+        let Entry {
+            key, stamp, author, ..
+        } = mine.verify().unwrap();
+        let body = Body::Node(Node {
+            name: format!("node {about}"),
+            introduced_by: author,
+            asked_by: second.map(|asker| self.ids[asker]),
+        });
+        let entry = Entry {
+            key,
+            body,
+            stamp,
+            author,
         };
-        self.note(by, verb, about, said);
+        let theirs = SignedEntry::sign(&entry, &self.members[by].key).unwrap();
+        let saying = (by, Verb::LetIn, about);
+        let own = self.members[by].facts.0.get_mut(&saying).unwrap();
+        own.hash = Some(mine.hash());
+        let said = Said {
+            time: own.time,
+            with: second.into_iter().collect(),
+            hash: Some(theirs.hash()),
+        };
+        let member = &mut self.members[to];
+        member.directory.accept(theirs).unwrap();
+        member.facts.hear(saying, said);
     }
 
     fn saying(&self, entry: &SignedEntry) -> Saying {
-        let Entry { key, author, .. } = entry.verify().unwrap();
-        let (verb, about) = match key {
-            Key::Node { node } => (Verb::LetIn, node),
-            Key::Anchor { node } => (Verb::CameThrough, node),
-            Key::Revocation { node } => (Verb::ThrewOut, node),
-            Key::Project { .. } | Key::Copy { .. } => unreachable!("nobody has one"),
+        let Entry {
+            key, author, body, ..
+        } = entry.verify().unwrap();
+        let (verb, about) = match (key, body) {
+            (Key::Node { node }, _) => (Verb::LetIn, node),
+            (Key::Anchor { node }, _) => (Verb::CameThrough, node),
+            (Key::Revocation { node }, _) => (Verb::ThrewOut, node),
+            (Key::Kind, Body::Kind { client_only: true }) => (Verb::IsAPhone, author),
+            (Key::Kind, _) => (Verb::IsAMachine, author),
+            (Key::Project { .. } | Key::Copy { .. }, _) => unreachable!("nobody has one"),
         };
         (self.number(author), verb, self.number(about))
     }
@@ -677,7 +659,9 @@ impl Group {
         let (before, theirs) = (self.members[to].facts.clone(), &self.members[from].facts);
         let news = theirs.0.iter().filter(|(saying, said)| {
             let known = before.0.get(saying);
-            known.is_none_or(|known| known.time < said.time)
+            known.is_none_or(|known| {
+                known.time < said.time || known.time == said.time && known.hash != said.hash
+            })
         });
         let news: Vec<(Saying, Said)> =
             news.map(|(saying, said)| (*saying, said.clone())).collect();
@@ -691,19 +675,11 @@ impl Group {
         let mut heard: Vec<_> = entries.into_iter().zip(news).collect();
         random.shuffle(&mut heard);
         let member = &mut self.members[to];
-        let knew = member.directory.clone();
         for ((_, entry), (saying, said)) in heard {
             if !random.percent(lost) {
                 member.directory.accept(entry).unwrap();
-                member.facts.0.insert(saying, said);
+                member.facts.hear(saying, said);
             }
-        }
-        let found = member.facts.finds_back(to, &before);
-        let way_back = member.directory.way_back(&knew);
-        let way_back = way_back.map(|node| self.number(node));
-        assert_eq!(way_back, found, "finding back: {:#?}", self.log);
-        if let Some(node) = found {
-            self.say(to, Verb::CameThrough, node, None, false);
         }
     }
 
@@ -802,6 +778,12 @@ impl Group {
             "whom {by} trusts: {:#?}",
             self.log
         );
+        assert_eq!(
+            directory.is_cut_off(),
+            facts.is_cut_off(by),
+            "whether {by} is cut off: {:#?}",
+            self.log
+        );
         let phones = directory.trusted().filter(|node| directory.is_phone(*node));
         let met = facts.reach(by, &facts.out(by));
         assert_eq!(
@@ -854,7 +836,7 @@ fn a_directory_follows_the_rules_in_any_group_and_order() {
     for seed in seeds() {
         let mut random = Random(seed);
         let size = 3 + random.below(4);
-        let mut group = Group::new(size);
+        let mut group = Group::new(size, &mut random);
         group.log.push(format!("seed {seed}, {size} nodes"));
         for _ in 0..3 + random.below(14) {
             let one = random.below(size);
@@ -864,15 +846,32 @@ fn a_directory_follows_the_rules_in_any_group_and_order() {
                     let [for_one, for_other] =
                         [(); 2].map(|()| random.percent(30).then(|| random.below(size)));
                     let is_phone = random.percent(25);
+                    let facts = &group.members[other].facts;
+                    let said = [Verb::IsAPhone, Verb::IsAMachine]
+                        .map(|verb| facts.has(other, verb, other));
+                    let is_new = !said[usize::from(!is_phone)];
+                    if is_new && (said == [false; 2] || random.percent(10)) {
+                        group
+                            .log
+                            .push(format!("{other} says it is a phone: {is_phone}"));
+                        group.say_kind(other, is_phone);
+                    }
                     group.log.push(format!(
-                        "{one} lets {other} in, asked by {for_one:?} and {for_other:?}, as a phone: {is_phone}"
+                        "{one} lets {other} in, asked by {for_one:?} and {for_other:?}"
                     ));
-                    group.say(one, Verb::LetIn, other, for_one, is_phone);
-                    group.say(other, Verb::CameThrough, one, for_other, false);
+                    group.say(one, Verb::LetIn, other, for_one);
+                    group.say(other, Verb::CameThrough, one, for_other);
                     group.pull(other, one, 0, &mut random);
                     group.pull(one, other, 0, &mut random);
                 }
                 4..6 => group.revoke(one, other, &mut random),
+                6 => {
+                    let about = random.below(size);
+                    group.log.push(format!(
+                        "{one} lets {about} in twice at once, and tells {other} the second time"
+                    ));
+                    group.say_twice(one, about, other, &mut random);
+                }
                 _ => {
                     group.log.push(format!("{one} hears from {other}"));
                     let lost = 40 * random.below(2);

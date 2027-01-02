@@ -23,6 +23,8 @@ pub const LINE_END: char = '\n';
 /// The longest line either end sends or reads. Any record that the store
 /// protocol carries fits twice.
 pub const MAX_FRAME_BYTES: usize = 128 << 20;
+/// How a notification begins that this crate writes.
+const NOTIFICATION_START: &str = r#"{"jsonrpc":"2.0","method":""#;
 
 #[derive(Debug, Error)]
 #[error("malformed worker protocol message: {0}")]
@@ -203,6 +205,14 @@ impl Message {
     }
 }
 
+/// The method of a notification as this crate writes it, without reading the rest of the line. `None`
+/// for any other line, which [`Message::decode`] still reads.
+pub fn method_of(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix(NOTIFICATION_START)?;
+    let method = &rest[..rest.find('"')?];
+    (!method.contains('\\')).then_some(method)
+}
+
 /// What a line is about that is no [`Message`] for this end, as when it is nested too deeply to be read.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -294,7 +304,7 @@ mod tests {
 
     use super::{
         INVALID_REQUEST, LINE_END, Message, NOT_A_MESSAGE, Notification, Outline, RESULT_AND_ERROR,
-        Request, RequestId, Response, RpcError,
+        Request, RequestId, Response, RpcError, encode_notification, method_of,
     };
 
     const METHOD: &str = "_makima/test";
@@ -318,6 +328,19 @@ mod tests {
             None,
             RpcError::new(INVALID_REQUEST, METHOD),
         ))
+    }
+
+    #[test_case(notification().encode().unwrap() ; "a_message")]
+    #[test_case(encode_notification(METHOD, &json!({ "a": 1 })).unwrap() ; "one_encoded_at_once")]
+    fn the_method_of_a_notification_is_known_before_it_is_read(line: String) {
+        assert_eq!(method_of(&line), Some(METHOD));
+    }
+
+    #[test_case(&request().encode().unwrap() ; "a_request")]
+    #[test_case(r#"{"method":"_makima/test","jsonrpc":"2.0"}"# ; "another_order")]
+    #[test_case(r#"{"jsonrpc":"2.0","method":"_makima/\"test"}"# ; "an_escaped_method")]
+    fn any_other_line_is_left_to_be_read(line: &str) {
+        assert_eq!(method_of(line), None);
     }
 
     #[test]
