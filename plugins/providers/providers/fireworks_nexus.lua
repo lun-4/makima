@@ -18,6 +18,10 @@ local AUTO = "auto"
 local FULL = 100
 local FIVE_HOURS = 5
 local DIALECT = { supported = { "low", "medium", "high", "xhigh", "max" }, adaptive = "high", off = "none" }
+-- https://docs.fireworks.ai/api-reference/post-chatcompletions: these take
+-- three levels and refuse `none`.
+local THREE_LEVELS = { supported = { "low", "medium", "high" }, adaptive = "high", off = false }
+local THREE_LEVEL_PREFIXES = { "gpt-oss", "minimax-m2" }
 
 local function pricing(input, output, cache_read)
   return { input = input, output = output, cache_write = 0, cache_read = cache_read }
@@ -148,9 +152,18 @@ function M.list_models(ctx, client)
   return M.parse_models(body)
 end
 
+function M.dialect(model)
+  for _, prefix in ipairs(THREE_LEVEL_PREFIXES) do
+    if model.id and model.id:sub(1, #prefix) == prefix then
+      return THREE_LEVELS
+    end
+  end
+  return DIALECT
+end
+
 function M.encode(body, request, model)
   if model.supports_thinking then
-    body.reasoning_effort = thinking.effort(request.thinking, DIALECT, thinking.max_budget(request.model))
+    body.reasoning_effort = thinking.effort(request.thinking, M.dialect(model), thinking.max_budget(request.model))
   end
   body.prompt_cache_key = request.session_id
 end
@@ -291,7 +304,7 @@ M.def = {
       supports_vision = true,
     },
   },
-  thinking = DIALECT,
+  thinking = M.dialect,
   encode = M.encode,
   list_models = M.list_models,
   fetch_usage = M.fetch_usage,

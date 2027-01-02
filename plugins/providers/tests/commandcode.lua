@@ -27,7 +27,12 @@ local function catalog()
         inputModalities = { "text", "image" },
         pricing = { inputCost = 2, outputCost = 10, cacheWriteCost = 2.5, cacheReadCost = 0.1 },
         reasoningEfforts = { "low", "medium", "high", "xhigh", "max" },
-        aliases = { "claude-sonnet-5-6-alias" },
+        aliases = { "claude-sonnet-5-6-alias", "deepseek/deepseek-v4.1-flash-alias" },
+      },
+      {
+        id = "deepseek/deepseek-v4.1-flash-alias",
+        context_length = 1000000,
+        pricing = { inputCost = 0.15, outputCost = 0.6 },
       },
       {
         id = "hidden/model",
@@ -102,7 +107,7 @@ t.case("parse_model_reads_pricing_efforts_and_vision", function()
   t.eq(model.pricing.cache_read, 0.003)
   t.eq(model.pricing.cache_write, 0)
   t.same(model.provider_data, { efforts = { "low", "high", "max" }, off = true })
-  t.eq(commandcode.parse_model(catalog().data[3]), nil)
+  t.eq(commandcode.parse_model(catalog().data[4]), nil)
   local haiku = commandcode.parse_model({ id = "claude-haiku-4-5-20251001", context_length = 1000000 })
   t.eq(haiku.supports_thinking, true)
   t.eq(haiku.max_output_tokens, 64000)
@@ -155,6 +160,9 @@ t.case("list_models_adds_aliases_and_reads_client_catalog", function()
     end
     t.eq(table.find(ids, "claude-sonnet-5-6-alias") ~= nil, true)
     t.eq(table.find(ids, "hidden/model"), nil)
+    t.eq(models[table.find(ids, "claude-sonnet-5-6-alias")].provider_data.canonical, "claude-sonnet-5-6")
+    local own = models[table.find(ids, "deepseek/deepseek-v4.1-flash-alias")]
+    t.eq(own.provider_data.canonical, nil)
   end)
 end)
 
@@ -167,7 +175,7 @@ t.case("chat_models_send_session_and_reasoning_effort", function()
   t.eq(header(sent.headers, "CommandCode-Session-Id"), SESSION)
   t.eq(header(sent.headers, "Authorization"), "Bearer k")
   local body = makima.json.decode(sent.body)
-  t.eq(body.reasoning_effort, "none")
+  t.eq(body.reasoning_effort, "off")
   t.eq(body.max_tokens, 65536)
 end)
 
@@ -190,7 +198,7 @@ t.case("encode_maps_effort_and_skips_models_without_levels", function()
   local body = {}
   local headers = commandcode.encode(body, { thinking = { kind = "off" }, model = {}, session_id = SESSION }, model)
   t.same(headers, { ["CommandCode-Session-Id"] = SESSION })
-  t.eq(body.reasoning_effort, "none")
+  t.eq(body.reasoning_effort, "off")
   body = {}
   commandcode.encode(body, { thinking = { kind = "adaptive" }, model = {} }, model)
   t.eq(body.reasoning_effort, "high")

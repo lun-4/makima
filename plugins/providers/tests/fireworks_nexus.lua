@@ -130,6 +130,13 @@ t.case("encode_sets_effort_and_prompt_cache_key", function()
     { supports_thinking = true }
   )
   t.eq(body.reasoning_effort, "max")
+  local gpt_oss = { id = "gpt-oss-120b", supports_thinking = true }
+  body = {}
+  fireworks_nexus.encode(body, { thinking = { kind = "effort", level = "max" }, model = {} }, gpt_oss)
+  t.eq(body.reasoning_effort, "high")
+  body = {}
+  fireworks_nexus.encode(body, { thinking = { kind = "off" }, model = {} }, gpt_oss)
+  t.eq(body.reasoning_effort, nil)
   body = {}
   fireworks_nexus.encode(body, { thinking = { kind = "off" }, model = {} }, { supports_thinking = false })
   t.eq(body.reasoning_effort, nil)

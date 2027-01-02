@@ -82,7 +82,7 @@ function M.dialect(model)
   return {
     supported = supported,
     adaptive = "high",
-    off = data.off and thinking.OFF or false,
+    off = data.off and OFF_EFFORT or false,
   }
 end
 
@@ -116,21 +116,25 @@ function M.list_models(ctx, client)
   if err then
     return nil, err
   end
-  local models, seen = {}, {}
+  local models, seen, aliased = {}, {}, {}
   for _, row in ipairs(type(body) == "table" and type(body.data) == "table" and body.data or {}) do
     local model = type(row) == "table" and M.parse_model(row)
     if model and not seen[model.id] then
       seen[model.id] = true
       models[#models + 1] = model
-      for _, alias in ipairs(type(row.aliases) == "table" and row.aliases or {}) do
-        if type(alias) == "string" and alias ~= "" and not seen[alias] then
-          seen[alias] = true
-          local copy = table.clone(model)
-          copy.id = alias
-          copy.provider_data = table.clone(model.provider_data or {})
-          copy.provider_data.canonical = model.id
-          models[#models + 1] = copy
-        end
+      aliased[#aliased + 1] = { model = model, aliases = row.aliases }
+    end
+  end
+  -- After every row, so that an alias never hides a model of its own.
+  for _, entry in ipairs(aliased) do
+    for _, alias in ipairs(type(entry.aliases) == "table" and entry.aliases or {}) do
+      if type(alias) == "string" and alias ~= "" and not seen[alias] then
+        seen[alias] = true
+        local copy = table.clone(entry.model)
+        copy.id = alias
+        copy.provider_data = table.clone(entry.model.provider_data or {})
+        copy.provider_data.canonical = entry.model.id
+        models[#models + 1] = copy
       end
     end
   end
@@ -140,12 +144,12 @@ function M.list_models(ctx, client)
   return models
 end
 
+-- The efforts come from discovery, which may land after the model was
+-- prepared, so they decide and not `supports_thinking`.
 function M.encode(body, request, model)
-  if model.supports_thinking then
-    local d = M.dialect(model)
-    if d then
-      body.reasoning_effort = thinking.effort(request.thinking, d, thinking.max_budget(request.model))
-    end
+  local d = M.dialect(model)
+  if d then
+    body.reasoning_effort = thinking.effort(request.thinking, d, thinking.max_budget(request.model))
   end
   return { [M.SESSION_HEADER] = M.session(request) }
 end
