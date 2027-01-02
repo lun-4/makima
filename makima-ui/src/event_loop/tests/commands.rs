@@ -86,10 +86,14 @@ fn a_model_command_makes_one_change(arguments: String, expected: ModelSelectionP
             assert_eq!(after.config.fast, fast);
         }
         show_command_news(event_loop, 0);
-        let app = &event_loop.sessions[0].app;
-        assert!(!app.model_picker.is_open());
+        assert!(!event_loop.sessions[0].app.model_picker.is_open());
         if let Some(model) = model {
-            assert_eq!(app.model_picker.recents().first(), Some(&model));
+            let earlier = before.config.model.id.clone();
+            let ranked = event_loop
+                .ctx
+                .catalog
+                .rank(vec![earlier.clone(), model.clone()]);
+            assert_eq!(ranked, [model, earlier]);
         }
     });
 }
@@ -361,5 +365,66 @@ fn a_login_runs_in_the_worker_and_asks_its_client(wire: bool) {
             app.update(Msg::Key(crate::components::key(KeyCode::Enter)));
             shows(app, &format!("Error: {LOGIN_KEY}"));
         });
+    });
+}
+
+/// A plugin that switches the main agent's model as the user's choice
+/// records it, as `/model` does.
+#[test_case(true ; "saved_as_default")]
+#[test_case(false ; "not_the_users_choice")]
+fn a_plugin_switch_is_recent_when_it_is_the_users_choice(save_default: bool) {
+    const SWITCHED: &str = "plugin switch finished";
+    /// Only guards against hangs.
+    const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+    with_event_loop(|event_loop| {
+        capable(event_loop);
+        let earlier = event_loop.sessions[0].config().unwrap().model.id.clone();
+        let registry = event_loop.ctx.command_runtime.registry.clone();
+        let host = PluginHost::with_command_registry(
+            BUNDLE,
+            Arc::clone(ToolRegistry::global()),
+            registry.clone(),
+            false,
+            makima_lua::ui_sink::HostUi::Frontend,
+        )
+        .unwrap();
+        open_on(event_loop, 0, &host.event_handle().into());
+        host.load_source(
+            "plugin_switch",
+            &format!(
+                r#"
+                makima.api.register_command({{
+                    name = "/plugin-switch", tui_only = false,
+                    handler = function(_, ctx)
+                        local root = assert(ctx:agent())
+                        assert(root:set_model(ctx, "{MODEL}", {{ save_default = {save_default} }}))
+                        makima.notify("{SWITCHED}")
+                    end,
+                }})
+                "#
+            ),
+        )
+        .unwrap();
+        let actions = host.ui_action_rx();
+        event_loop.sync_orchestration();
+        let target = event_loop.sessions[0].commands.target_for_test().clone();
+
+        smol::block_on(registry.dispatch_input(&target, "/plugin-switch".into()));
+
+        assert!(matches!(
+            actions.recv_timeout(ACTION_TIMEOUT).unwrap(),
+            UiAction::Notice { text, .. } if text == SWITCHED
+        ));
+        let switched = model_id(MODEL);
+        let ranked = event_loop
+            .ctx
+            .catalog
+            .rank(vec![earlier.clone(), switched.clone()]);
+        let expected = if save_default {
+            [switched, earlier]
+        } else {
+            [earlier, switched]
+        };
+        assert_eq!(ranked, expected);
     });
 }

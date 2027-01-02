@@ -29,7 +29,7 @@ use makima_agent::headless::{
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::defaults as session_defaults;
-use makima_agent::session::options::{SessionOptionError, SessionOptionsSnapshot};
+use makima_agent::session::options::{MODEL_OPTION_ID, SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
@@ -50,7 +50,8 @@ use makima_lua::orchestration::{
     PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::provider::{BoxFuture, failing};
-use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
+use makima_providers::{Message, ModelId, PreparedProvider, ProviderRegistry, TokenUsage};
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::{StateDir, client_sessions};
@@ -76,6 +77,9 @@ const WRITER_THREAD: &str = "acp-output";
 /// How long a stop waits for what is still to be written. A client that no
 /// longer reads must not hold it up.
 const WRITE_LIMIT_ON_STOP: Duration = Duration::from_secs(3);
+/// How long an ending server waits for what it still has to save, such as
+/// the model the client switched to last.
+const SAVES_FLUSH_BOUND: Duration = Duration::from_secs(5);
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
 const INVALID_REQUEST_CODE: i32 = -32600;
 const INVALID_PARAMS_CODE: i32 = -32602;
@@ -350,10 +354,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let mut server = Server {
         out_tx,
-        catalog: ModelCatalog::new(
-            Arc::clone(&params.providers),
-            Arc::clone(&params.model_policy),
-        ),
+        catalog: acp_catalog(&params),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -369,6 +370,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     serve_input(&mut server, &in_rx, &params, output_ended(&output_closed)).await;
     drop(server);
     output_flushed(&output_closed, &params.stop).await;
+    flush_saves().await;
     Ok(())
 }
 
@@ -458,6 +460,22 @@ async fn serve_input(
         params.config.background_wait_limit(),
     )
     .await;
+}
+
+/// The models of the client's sessions, the ones it switched to first.
+fn acp_catalog(params: &AcpParams) -> ModelCatalog {
+    ModelCatalog::new(
+        Arc::clone(&params.providers),
+        Arc::clone(&params.model_policy),
+    )
+    .remembering(params.storage.clone())
+}
+
+/// Waits, off the executor, for the saves still queued.
+async fn flush_saves() {
+    if !smol::unblock(|| OrderedSaves::flush_all(SAVES_FLUSH_BOUND)).await {
+        warn!(bound = ?SAVES_FLUSH_BOUND, "some saves were still running when ACP ended");
+    }
 }
 
 /// The client closed its input: the prompt still dispatching and the work in
@@ -958,7 +976,11 @@ async fn open_acp_session(
     validated_project: Option<(ProjectConfig, PermissionsConfig)>,
 ) -> Result<(SessionOptionsSnapshot, String), AcpError> {
     // The server outlives logins and logouts made elsewhere.
-    srv.catalog.check_auth(AUTH_CHECK_BOUND).await;
+    smol::future::zip(
+        srv.catalog.check_auth(AUTH_CHECK_BOUND),
+        srv.catalog.recents_loaded(AUTH_CHECK_BOUND),
+    )
+    .await;
     let mut services = AcpServices {
         lua: HeadlessServices::new("ACP", &srv.catalog, srv.lua_event_handle.clone()),
         params,
@@ -984,7 +1006,7 @@ async fn open_acp_session(
                 skip_startup_if_children_continue: true,
             },
             options: srv.lua_event_handle.session_option_catalog(),
-            model_options: srv.catalog.listed(),
+            model_options: srv.catalog.ranked(),
             prepare: preparation,
             services: &mut services,
         },
@@ -1027,7 +1049,7 @@ async fn open_acp_session(
     // attached, and then no round publishes it here.
     if let Err(error) = handle
         .coordinator
-        .update_model_values(|| srv.catalog.listed())
+        .update_model_values(|| srv.catalog.ranked())
         .await
     {
         warn!(session = %id, %error, "failed to publish the listed models");
@@ -1658,12 +1680,25 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
         })?;
     let projection = session.option_projection.as_ref().ok_or_else(no_session)?;
     projection.apply(&snapshot);
+    if config_id == MODEL_OPTION_ID
+        && let Some(model) = current_model(&snapshot)
+    {
+        srv.catalog.record(&model);
+    }
     Ok(AgentResponse::SetSessionConfigOptionResponse(
         SetSessionConfigOptionResponse::new(methods::session_config_options(
             &snapshot,
             srv.supports_boolean,
         )),
     ))
+}
+
+fn current_model(snapshot: &SessionOptionsSnapshot) -> Option<ModelId> {
+    let option = snapshot
+        .options
+        .iter()
+        .find(|option| option.definition.id.as_ref() == MODEL_OPTION_ID)?;
+    option.current_value.parse().ok()
 }
 
 fn effective_session_cwd(

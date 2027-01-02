@@ -791,6 +791,7 @@ pub struct Live {
     pub text: String,
     pub thinking: String,
     pub writer: Option<String>,
+    pub thinker: Option<String>,
     pub coming: Vec<String>,
     pub retry: Option<String>,
 }

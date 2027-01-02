@@ -4,6 +4,7 @@
 //! through the UI only for a session that another worker has open.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use makima_agent::SessionMailbox;
 use makima_agent::session::writer::{StoredSession, store_new};
@@ -13,7 +14,6 @@ use makima_protocol::session::SessionNotify;
 use makima_providers::{Message, ModelId, ModelSettingsPatch, ThinkingConfig};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::model::read_recents;
 use makima_storage::sessions::SessionError;
 use mlua::{Lua, Result as LuaResult, Value};
 use serde::Deserialize;
@@ -26,6 +26,7 @@ use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::orchestration;
 use crate::session_snapshot::messages_json;
 
 /// Answers `makima.session.read` for a driver that has no UI to ask. Takes the
@@ -50,6 +51,9 @@ pub struct HeadlessSession {
 pub(crate) struct NoPreferences;
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
+/// How long an import waits for the stored recent models, whose latest it
+/// stamps on the session.
+const IMPORT_RECENTS_BOUND: Duration = Duration::from_secs(5);
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
 const MISSING_THINKING: &str = "settings must name a thinking setting";
 const NO_MESSAGES_ERR: &str = "no messages to import";
@@ -412,6 +416,10 @@ async fn set_title(
 /// deleted can be imported again, so remember what you imported if it should
 /// stay deleted.
 ///
+/// The session begins on the model the user switched to last. In print
+/// (`makima -p`), which keeps no recent models, and before any session runs,
+/// it begins on the placeholder model `unknown/unknown`.
+///
 /// @param messages table Array of messages in the shape `Agent:history` returns, oldest first.
 /// @param opts table Required fields:
 ///   `key` (string) names the conversation where it came from, such as its path.
@@ -435,7 +443,17 @@ async fn import(lua: Lua, messages: Value, opts: ImportOpts) -> LuaResult<Pair<S
         return Ok(err_pair(NO_MESSAGES_ERR));
     }
     let state_dir = try_pair!(host_state_dir(&lua));
-    let imported = smol::unblock(move || save_imported(&state_dir, messages, opts)).await;
+    let catalog =
+        orchestration::services(&lua).and_then(|services| services.model_catalog().cloned());
+    let model = match catalog {
+        Some(catalog) => {
+            catalog.recents_loaded(IMPORT_RECENTS_BOUND).await;
+            catalog.latest_recent()
+        }
+        None => None,
+    }
+    .unwrap_or_else(|| ModelId::new(UNKNOWN_MODEL.0, UNKNOWN_MODEL.1));
+    let imported = smol::unblock(move || save_imported(&state_dir, model, messages, opts)).await;
     match try_pair!(imported) {
         Some(id) => Ok((Some(id.to_string()), None)),
         None => Ok(err_pair(ALREADY_IMPORTED_ERR)),
@@ -445,14 +463,11 @@ async fn import(lua: Lua, messages: Value, opts: ImportOpts) -> LuaResult<Pair<S
 /// `None` when the session is there already. Blocks on the store.
 fn save_imported(
     state_dir: &StateDir,
+    model: ModelId,
     messages: Vec<Message>,
     opts: ImportOpts,
 ) -> Result<Option<MakimaId>, SessionError> {
     let id = imported_id(&opts.key);
-    let model = read_recents(state_dir)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| ModelId::new(UNKNOWN_MODEL.0, UNKNOWN_MODEL.1));
     let mut session = StoredSession::new(model, &opts.cwd);
     session.id = id;
     session.replace_messages(messages);

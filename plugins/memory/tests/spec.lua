@@ -649,6 +649,59 @@ case("handler_reports_an_unknown_command_without_a_directory", function()
   eq(memory.handler({ command = "list" }, ctx).llm_output, "error: " .. cwd_err)
 end)
 
+for _, c in ipairs({
+  { name = "notes.md", input = { command = "write", path = "notes.md", content = "**a**" }, want = 1 },
+  { name = "notes", input = { command = "write", path = "notes", content = "**a**" }, want = 1 },
+  { name = "notes.toml", input = { command = "write", path = "notes.toml", content = "a" }, want = 0 },
+  { name = "read", input = { command = "read", path = "notes.md" }, want = 1 },
+  { name = "error", input = { command = "read", path = "notes.md" }, is_error = true, want = 0 },
+  { name = "list", input = { command = "list" }, want = 0 },
+  { name = "read_by_tag", input = { command = "read", path = "", tags = { "a" } }, want = 0 },
+  { name = "read_by_tag_with_a_path", input = { command = "read", path = "notes.md", tags = { "a" } }, want = 0 },
+  { name = "delete", input = { command = "delete", path = "notes.md" }, want = 0 },
+}) do
+  case("restore_draws_markdown_of_" .. c.name, function()
+    local memory
+    local register_tool = makima.api.register_tool
+    makima.api.register_tool = function(spec)
+      memory = spec
+    end
+    load_plugin()
+    makima.api.register_tool = register_tool
+
+    local original = {
+      buf = makima.ui.buf,
+      markdown = makima.ui.markdown,
+      highlight = makima.ui.highlight,
+      run = makima.async.run,
+    }
+    local calls = 0
+    makima.ui.buf = function()
+      return { set_lines = function() end, on = function() end }
+    end
+    makima.ui.markdown = function()
+      calls = calls + 1
+      return {}
+    end
+    makima.ui.highlight = function()
+      return {}
+    end
+    makima.async.run = function(task)
+      task()
+    end
+    local ctx = {
+      tool_output_lines = function()
+        return nil
+      end,
+    }
+    local ok, err = pcall(memory.restore, c.input, "**out**", c.is_error or false, ctx)
+    makima.ui.buf, makima.ui.markdown = original.buf, original.markdown
+    makima.ui.highlight, makima.async.run = original.highlight, original.run
+    assert(ok, tostring(err))
+    eq(calls, c.want)
+  end)
+end
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

@@ -112,6 +112,8 @@ const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const NEXT_SESSION_REQUEST: i64 = 92;
+const MODEL_COMMAND_REQUEST: i64 = 93;
 const INJECTED_SERVER: &str = "injected";
 const BLOCKED_INJECTED_TOOL: &str = "injected.get";
 const CLAUDE_CODE_INJECTED_TOOL: &str = "mcp__injected__get";
@@ -6483,7 +6485,8 @@ struct AuthSession {
     out_rx: Receiver<Value>,
     /// What the `session/new` answer offered.
     offered: Vec<String>,
-    _cwd: TempDir,
+    params: AcpParams,
+    cwd: TempDir,
 }
 
 impl AuthSession {
@@ -6502,7 +6505,7 @@ impl AuthSession {
             cwd.path().to_path_buf(),
         );
         params.providers = Arc::clone(&providers);
-        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
+        srv.catalog = acp_catalog(&params);
         handle_request(
             &mut srv,
             "session/new",
@@ -6520,9 +6523,72 @@ impl AuthSession {
             providers,
             out_rx,
             offered,
-            _cwd: cwd,
+            params,
+            cwd,
         }
     }
+
+    /// What the answer to another `session/new` offers.
+    async fn offered_next(&mut self) -> Vec<String> {
+        handle_request(
+            &mut self.srv,
+            "session/new",
+            RequestId::Number(NEXT_SESSION_REQUEST),
+            &serde_json::json!({ "params": { "cwd": self.cwd.path(), "mcpServers": [] } }),
+            &self.params,
+        )
+        .await;
+        loop {
+            let message = within(self.out_rx.recv_async(), NO_OPTION_UPDATE)
+                .await
+                .unwrap();
+            if message["id"] == NEXT_SESSION_REQUEST {
+                return offered_models(&message["result"]["configOptions"])
+                    .unwrap()
+                    .1;
+            }
+        }
+    }
+}
+
+/// A switch over ACP puts the model first in the models of the next session,
+/// and of the next run once the server ended.
+#[test_case(true ; "config_option")]
+#[test_case(false ; "model_command")]
+fn a_switched_model_leads_the_models_of_the_next_session(by_option: bool) {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+        let id = session
+            .srv
+            .session
+            .as_ref()
+            .unwrap()
+            .handle
+            .session_id
+            .to_string();
+
+        if by_option {
+            let request = serde_json::json!({
+                "params": { "sessionId": id, "configId": MODEL_OPTION_ID, "value": OTHER_SPEC }
+            });
+            handle_set_config(&mut session.srv, &request).await.unwrap();
+        } else {
+            let command = format!("/model \"{OTHER_SPEC}\"");
+            let request = RequestId::Number(MODEL_COMMAND_REQUEST);
+            dispatch_prompt(&mut session.srv, &command, false, &request)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(session.offered_next().await, [OTHER_SPEC, CURRENT_SPEC]);
+        close_session(&mut session.srv).await;
+        flush_saves().await;
+        let next_run = acp_catalog(&session.params);
+        next_run.recents_loaded(HANG_GUARD).await;
+        assert_eq!(next_run.ranked(), [OTHER_SPEC, CURRENT_SPEC].map(model_id));
+    });
 }
 
 #[test]

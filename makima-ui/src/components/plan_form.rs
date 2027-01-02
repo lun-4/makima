@@ -1,6 +1,6 @@
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::hint_line;
-use crate::components::keybindings::key;
+use crate::components::keybindings::{self, key};
 use crate::components::modal::{framed_height, render_form};
 use crate::components::scrollbar::saturating_u16;
 use crate::theme::{self, Theme};
@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use makima_lua::{BuiltinAction, chord_label};
 use makima_providers::{ModelId, ModelIdPatch, ModelOption, ModelSelectionPatch};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -21,18 +22,36 @@ use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 const FORM_LABEL: &str = " Plan complete ";
 
-const DISMISS_KEYS: &str = if cfg!(target_os = "macos") {
-    "⌃T/Esc"
-} else {
-    "Ctrl+T/Esc"
-};
-const HINT_PAIRS: &[(&str, &str)] = &[
-    ("↑↓", "select"),
-    ("Space", "toggle parallel"),
-    ("Enter", "confirm"),
-    (key::OPEN_EDITOR.label, "edit plan"),
-    (DISMISS_KEYS, "dismiss"),
+const ESC: &str = "Esc";
+const FIXED_HINTS: &[(&str, &str, KeyCode)] = &[
+    ("↑↓", "select", KeyCode::Down),
+    ("Space", "toggle parallel", KeyCode::Char(' ')),
+    ("Enter", "confirm", KeyCode::Enter),
 ];
+const EDIT_DESC: &str = "edit plan";
+const DISMISS_DESC: &str = "dismiss";
+
+/// The keys at the foot of the form, with what a click on each presses.
+fn hints() -> Vec<(String, &'static str, KeyEvent)> {
+    let keymap = keybindings::live();
+    let press = |(code, modifiers)| KeyEvent::new(code, modifiers);
+    let fixed = FIXED_HINTS
+        .iter()
+        .map(|&(key, desc, code)| (key.to_owned(), desc, press((code, KeyModifiers::NONE))));
+    let edit = keymap
+        .chord(BuiltinAction::PlanEditor)
+        .map(|chord| (chord_label(chord), EDIT_DESC, press(chord)));
+    let dismiss_keys = match keymap.chord(BuiltinAction::PlanToggle) {
+        Some(chord) => format!("{}/{ESC}", chord_label(chord)),
+        None => ESC.to_owned(),
+    };
+    let dismiss = (
+        dismiss_keys,
+        DISMISS_DESC,
+        press((KeyCode::Esc, KeyModifiers::NONE)),
+    );
+    fixed.chain(edit).chain([dismiss]).collect()
+}
 
 struct MenuItem {
     label: &'static str,
@@ -270,16 +289,16 @@ impl PlanForm {
     }
 
     pub fn handle_key(&mut self, key_event: KeyEvent) -> PlanFormAction {
-        if key::MODEL_PICKER.matches(key_event) {
+        if keybindings::is_key_of(BuiltinAction::ModelPicker, key_event) {
             return PlanFormAction::OpenModelPicker;
         }
         if key::QUIT.matches(key_event)
             || key_event.code == KeyCode::Esc
-            || key::PLAN_TOGGLE.matches(key_event)
+            || keybindings::is_key_of(BuiltinAction::PlanToggle, key_event)
         {
             return PlanFormAction::Hide;
         }
-        if key::OPEN_EDITOR.matches(key_event) {
+        if keybindings::is_key_of(BuiltinAction::PlanEditor, key_event) {
             return PlanFormAction::OpenEditor;
         }
         match key_event.code {
@@ -350,18 +369,10 @@ impl PlanForm {
                     ));
                 }
             } else if index == lines.len() - 1 {
-                let events = [
-                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-                    KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                    KeyEvent::new(key::OPEN_EDITOR.code, key::OPEN_EDITOR.modifiers),
-                    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-                ];
                 let mut offset = 0;
-                let ranges: Vec<_> = HINT_PAIRS
-                    .iter()
-                    .zip(events)
-                    .map(|(&(key, desc), event)| {
+                let ranges: Vec<_> = hints()
+                    .into_iter()
+                    .map(|(key, desc, event)| {
                         let start = offset + 2;
                         offset = start + key.len() + 1 + desc.len();
                         (start..offset, event)
@@ -434,7 +445,9 @@ impl PlanForm {
             )));
         }
         lines.push(Line::default());
-        lines.push(hint_line(HINT_PAIRS));
+        let hints = hints();
+        let pairs: Vec<_> = hints.iter().map(|(key, desc, _)| (key, desc)).collect();
+        lines.push(hint_line(&pairs));
         lines
     }
 
@@ -457,11 +470,11 @@ impl PlanForm {
 /// Says how a plan that the user put away comes back.
 pub fn plan_hint() -> Line<'static> {
     let t = theme::current();
-    Line::from(vec![
-        Span::styled(" Plan ", Style::new().fg(t.foreground)),
-        Span::styled(key::PLAN_TOGGLE.label, t.keybind_key),
-        Span::raw(" "),
-    ])
+    let mut spans = vec![Span::styled(" Plan ", Style::new().fg(t.foreground))];
+    if let Some(key) = keybindings::key_of(BuiltinAction::PlanToggle) {
+        spans.extend([Span::styled(key, t.keybind_key), Span::raw(" ")]);
+    }
+    Line::from(spans)
 }
 
 pub(super) fn wrapped_key_hits(

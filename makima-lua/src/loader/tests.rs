@@ -1,12 +1,15 @@
 use super::*;
 use crate::BarSpanKind;
 use crate::api::agent::create_agent_table;
+use crate::api::keymap::Bound;
+use crate::api::util::command::BuiltinAction;
 use crate::api::util::command::WinCommand;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
 use crate::test_support::{PluginHostTestExt, on_worker, run_command};
+use crossterm::event::{KeyCode, KeyModifiers};
 use futures_lite::future::poll_once;
 use makima_agent::paths::home_path;
 use makima_agent::permissions::PermissionManager;
@@ -39,6 +42,12 @@ use std::time::Instant;
 use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
+const USER: &str = GLOBAL_INIT_OWNER;
+const PROJECT: &str = PROJECT_INIT_OWNER;
+const BUNDLED: &str = "bundled";
+const LUA_NIL: &str = "nil";
+const TODO_PLUGIN: &str =
+    r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#;
 const REJECTED_LOAD: &str = "reject tool";
 const OPTION_OWNER: &str = "option_invocation";
 const USAGE_PROVIDER: &str = "provider:1:0";
@@ -1568,6 +1577,156 @@ fn keymap_deletion_is_transactional_across_owners() {
     host.load_source("user", r#"makima.keymap.del("n", "<C-p>")"#)
         .unwrap();
     assert!(host.keymap_reader().load().entries.is_empty());
+}
+
+/// {key} as a Lua literal.
+fn lua_key(key: Option<&str>) -> String {
+    key.map_or_else(|| LUA_NIL.to_owned(), |key| format!("{key:?}"))
+}
+
+/// Loads {plugins} in order, then asserts in another plugin that
+/// `makima.keymap.chord(action)` is {expected}, or nil.
+fn chord_after_all(plugins: &[(&str, &str)], action: &str, expected: Option<&str>) -> PluginHost {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    for (name, source) in plugins {
+        host.load_source(name, source).unwrap();
+    }
+    let expected = lua_key(expected);
+    host.load_source(
+        "probe",
+        &format!(
+            r#"local key = makima.keymap.chord("{action}")
+            assert(key == {expected}, tostring(key))"#
+        ),
+    )
+    .unwrap();
+    host
+}
+
+/// Loads {init} as the user's `init.lua`, then asserts the key of {action}.
+fn chord_after(init: &str, action: &str, expected: Option<&str>) -> PluginHost {
+    chord_after_all(&[(USER, init)], action, expected)
+}
+
+#[test_case("", "copy_prompt", Some("Ctrl+Y") ; "default")]
+#[test_case(r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#, "copy_prompt", Some("Alt+C") ; "moved")]
+#[test_case(r#"makima.keymap.set("n", "<C-y>", function() end)"#, "copy_prompt", None ; "replaced")]
+#[test_case(r#"makima.keymap.del("n", "<C-S-y>")"#, "cut_prompt", None ; "released")]
+#[test_case(r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#, "todo_toggle", Some("Ctrl+T") ; "named_keymap")]
+#[test_case("", "no_such_action", None ; "unknown")]
+fn chord_names_the_key_of_an_action(init: &str, action: &str, expected: Option<&str>) {
+    chord_after(init, action, expected);
+}
+
+#[test]
+fn a_keymap_to_an_action_moves_it_off_its_default_key() {
+    let host = chord_after(
+        r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#,
+        "copy_prompt",
+        Some("Alt+C"),
+    );
+    let keymaps = host.keymap_reader().load();
+    assert_eq!(
+        keymaps.bound(KeyCode::Char('c'), KeyModifiers::ALT),
+        Some(Bound::Action(BuiltinAction::CopyPrompt))
+    );
+    assert_eq!(
+        keymaps.bound(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        None
+    );
+}
+
+#[test_case("plan_toggle", None ; "the_default")]
+#[test_case("todo_toggle", None ; "the_bundled_function")]
+fn del_once_from_init_lua_frees_a_key_of_both(action: &str, expected: Option<&str>) {
+    let user = r#"makima.keymap.del("n", "<C-t>")"#;
+    chord_after_all(&[(USER, user), (BUNDLED, TODO_PLUGIN)], action, expected);
+}
+
+#[test_case("plan_toggle", Some("Ctrl+T") ; "the_default")]
+#[test_case("todo_toggle", None ; "the_bundled_function")]
+fn init_lua_keeps_only_the_default_on_a_key(action: &str, expected: Option<&str>) {
+    let user = r#"makima.keymap.set("n", "<C-t>", "plan_toggle")"#;
+    chord_after_all(&[(USER, user), (BUNDLED, TODO_PLUGIN)], action, expected);
+}
+
+#[test_case(r#"makima.keymap.set("n", "<M-d>", "copy_prompt")"#, "copy_prompt", Some("Alt+D") ; "a_move_over_another_owner")]
+#[test_case(r#"makima.keymap.del("n", "<C-S-y>")"#, "cut_prompt", None ; "a_deletion")]
+fn chord_is_final_while_a_plugin_loads(project: &str, action: &str, expected: Option<&str>) {
+    let global = r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#;
+    let expected = lua_key(expected);
+    let project = format!(
+        r#"{project}
+        local key = makima.keymap.chord("{action}")
+        assert(key == {expected}, tostring(key))"#
+    );
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(USER, global).unwrap();
+    host.load_source(PROJECT, &project).unwrap();
+}
+
+#[test]
+fn init_lua_moves_a_plugin_function_that_loads_after_it() {
+    let user = r#"makima.keymap.set("n", "<M-j>", "todo_toggle")"#;
+    chord_after_all(
+        &[(USER, user), (BUNDLED, TODO_PLUGIN)],
+        "todo_toggle",
+        Some("Alt+J"),
+    );
+}
+
+#[test]
+fn a_bundled_key_does_not_take_back_what_init_lua_moved() {
+    let user = r#"makima.keymap.set("n", "<F5>", "copy_prompt")"#;
+    let bundled = r#"makima.keymap.set("n", "<F5>", function() end)"#;
+    chord_after_all(
+        &[(USER, user), (BUNDLED, bundled)],
+        "copy_prompt",
+        Some("F5"),
+    );
+}
+
+#[test]
+fn chord_sees_what_the_loading_plugin_bound() {
+    let user = r#"makima.keymap.set("n", "<M-c>", "copy_prompt")
+        assert(makima.keymap.chord("copy_prompt") == "Alt+C")"#;
+    chord_after_all(&[(USER, user)], "copy_prompt", Some("Alt+C"));
+}
+
+#[test]
+fn a_keymap_may_not_take_the_name_of_a_built_in_action() {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let source = r#"makima.keymap.set("n", "<M-c>", function() end, { name = "copy_prompt" })"#;
+    assert!(host.load_source(USER, source).is_err());
+}
+
+#[test]
+fn a_keymap_to_a_name_nobody_defined_loads_and_waits() {
+    let host = chord_after(
+        r#"makima.keymap.set("n", "<M-c>", "copy_everything")"#,
+        "copy_everything",
+        None,
+    );
+    assert!(host.keymap_reader().load().entries.is_empty());
+}
+
+#[test]
+fn a_name_nobody_defined_is_warned_of_once_plugins_loaded() {
+    const TYPO: &str = "todo_togle";
+    let host = chord_after(
+        &format!(r#"makima.keymap.set("n", "<M-j>", "{TYPO}")"#),
+        TYPO,
+        None,
+    );
+    let actions = host.ui_action_rx();
+    host.event_handle()
+        .fire_autocmd(PLUGINS_LOADED_EVENT, serde_json::json!({}));
+    loop {
+        if let UiAction::Notice { text, .. } = actions.recv_timeout(HANG_GUARD).expect("notice") {
+            assert!(text.contains(TYPO), "{text}");
+            break;
+        }
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@ use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
 use crate::components::bar::{self, BarRows};
 use crate::components::front::{Front, PAUSE_TO_ANSWER};
 use crate::components::input::Placeholder;
-use crate::components::keybindings::key;
+use crate::components::keybindings;
 use crate::components::pointer::OnScreen;
 use crate::components::queue_panel;
 use crate::components::session_layout::{Bottom, SessionLayout, Wanted};
@@ -10,7 +10,7 @@ use crate::components::session_screen::{AskOnScreen, SessionScreen};
 use crate::components::toasts;
 use crate::selection;
 use crate::theme;
-use makima_lua::Split;
+use makima_lua::{BuiltinAction, Split};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -26,6 +26,7 @@ pub(super) const QUESTION_WAITS: &str = "A question is waiting: close the window
 
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
+        keybindings::follow(self.keymap_reader.load_full());
         self.screen.begin_frame();
         self.sync_focused_queue();
         let layout = self.layout(frame.area());
@@ -358,11 +359,14 @@ impl App {
             frame.render_widget(Line::styled(hint, t.tool_dim), area);
             return;
         }
-        let line = Line::from(vec![
-            Span::styled("(", t.tool_dim),
-            Span::styled(key::DEFER_INPUT.label, t.keybind_key),
-            Span::styled(hint, t.tool_dim),
-        ]);
+        let line = match keybindings::key_of(BuiltinAction::DeferInput) {
+            Some(key) => Line::from(vec![
+                Span::styled("(", t.tool_dim),
+                Span::styled(key, t.keybind_key),
+                Span::styled(hint, t.tool_dim),
+            ]),
+            None => Line::styled(format!("({}", hint.trim_start()), t.tool_dim),
+        };
         let width = (line.width() as u16).min(area.width);
         self.screen.pointer.hits.push(
             Rect::new(area.x, area.y, width, area.height),

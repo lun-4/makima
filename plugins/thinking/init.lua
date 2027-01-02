@@ -231,4 +231,4 @@ makima.keymap.set("n", "<M-t>", function(_, ctx)
   if not ok then
     makima.notify(tostring(err))
   end
-end, { desc = "Thinking effort" })
+end, { desc = "Thinking effort", name = "thinking_effort" })

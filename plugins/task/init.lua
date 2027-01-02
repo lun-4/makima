@@ -1,7 +1,6 @@
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local plan_spec = require("makima.plan_spec")
-local tool_text = require("makima.tool_text")
 
 local TURN_UNAVAILABLE_ERR = "turn_result_unavailable"
 local GENERAL_SEND_IN_PLAN_ERR =
@@ -22,10 +21,6 @@ local RETENTION_LIMIT_ERR = "retention_limit:"
 local RETENTION_LIMIT_HINT =
   ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
 local DETAILS_HINT = "Details (click to expand)"
--- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
--- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
-local BODY_CHROME_COLS = 6
-local MIN_MD_WIDTH = 20
 local WAITING_TEXT = "Waiting for the subagent…"
 local ACTIVITY_EVENTS = { "ToolStart", "ToolDone" }
 local TOOL_START_EVENT = "ToolStart"
@@ -421,46 +416,15 @@ local function task_link(input, state)
   return state and input.task_id or nil
 end
 
--- Shows {text} as plain lines at once and swaps in its Markdown rendering
--- from a background task, then calls {on_rendered} so the caller redraws.
--- Rendering hops to the highlight thread, which a busy machine can make slow,
--- so a tool call must never wait on it. Unfinished so callers can append a
--- fallback line before `view:finish()`. A `prefix` span starts every line,
--- narrowing the wrap width to fit it.
+-- The Markdown of {text} in a view of its own (`ToolView:set_markdown`).
+-- Unfinished so callers can append a fallback line before `view:finish()`.
 local function markdown_preview(text, ctx, prefix, on_rendered)
   local preview = makima.ui.buf()
   local view = ToolView.new(
     preview,
     ToolView.tool_opts(ctx, "task_spawn", { max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES })
   )
-  if type(text) ~= "string" or text == "" then
-    return preview, view
-  end
-  local function append_lines(lines)
-    for _, line in ipairs(lines) do
-      if prefix then
-        table.insert(line, 1, { prefix, "dim" })
-      end
-      view:append(line)
-    end
-  end
-  local plain = {}
-  for _, line in ipairs(makima.split(text, "\n")) do
-    plain[#plain + 1] = { { line } }
-  end
-  append_lines(plain)
-  local prefix_cols = prefix and utf8.len(prefix) or 0
-  local width = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS - prefix_cols, MIN_MD_WIDTH)
-  makima.async.run(function()
-    local lines = tool_text.markdown(text, width)
-    if not lines then
-      return
-    end
-    view:clear()
-    append_lines(lines)
-    view:finish()
-    on_rendered()
-  end)
+  view:set_markdown(text, { prefix = prefix, on_rendered = on_rendered })
   return preview, view
 end
 
@@ -754,7 +718,7 @@ local activity_autocmd = makima.api.create_autocmd(ACTIVITY_EVENTS, {
 -- each, and returns the function that stops watching.
 local function activity_feed(agent_id, buf)
   local recent = {}
-  local max_bytes = math.max(makima.ui.terminal_size().cols - BODY_CHROME_COLS, MIN_MD_WIDTH)
+  local max_bytes = math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS, ToolView.MIN_BODY_COLS)
   local function render()
     local lines = { { { WAITING_TEXT, "dim" } } }
     for _, call in ipairs(recent) do

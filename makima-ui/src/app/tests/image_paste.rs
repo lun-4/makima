@@ -124,6 +124,7 @@ fn image_paste_in_a_dormant_chat_checks_the_model_it_wakes_with(child_vision: bo
         tier: None,
         free: false,
         vision: child_vision,
+        recent: false,
     }]);
     app.models = models;
     app.chats[1].model_id = Some(model);

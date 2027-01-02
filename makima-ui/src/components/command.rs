@@ -13,7 +13,6 @@ use makima_lua::{
     CommandMenuReader, CompleteParams, CompletionEvent, CompletionItem, CompletionUpdate,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
-use makima_providers::ModelId;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Nucleo, Utf32String};
 use ratatui::Frame;
@@ -797,7 +796,7 @@ impl CommandPalette {
         }
     }
 
-    fn poll_argument_response(&mut self, recent_models: &[ModelId]) -> Dirty {
+    fn poll_argument_response(&mut self) -> Dirty {
         let Some(mut pending) = self.pending_arguments.take() else {
             return Dirty::NO;
         };
@@ -825,7 +824,6 @@ impl CommandPalette {
                 &pending.key.query,
                 pending.key.range,
                 update.items,
-                recent_models,
                 pending.shown,
                 &mut pending.last_highlighted_item,
             );
@@ -857,15 +855,9 @@ impl CommandPalette {
         query: &str,
         range: (usize, usize),
         items: Vec<CompletionItem>,
-        recent_models: &[ModelId],
         preserve_selection: bool,
         last_highlighted_item: &mut Option<CompletionItem>,
     ) -> Dirty {
-        let recents: Vec<String> = if self.argument_kind == Some(ArgumentKind::Model) {
-            recent_models.iter().map(ModelId::to_string).collect()
-        } else {
-            Vec::new()
-        };
         let mut matches = Vec::new();
         for (order, item) in items.into_iter().enumerate() {
             let Some(matched) = completion_match(
@@ -878,10 +870,6 @@ impl CommandPalette {
             ) else {
                 continue;
             };
-            let order = recents
-                .iter()
-                .position(|model| **model == *item.insertion)
-                .unwrap_or(recents.len() + order);
             matches.push(ArgumentMatch {
                 item,
                 indices: matched.indices,
@@ -1229,9 +1217,8 @@ impl CommandPalette {
         self.tick_commands()
     }
 
-    /// {recent_models}, newest first, rank the rows of a `model` argument.
-    pub fn tick(&mut self, recent_models: &[ModelId]) -> Dirty {
-        self.follow_menu() | self.tick_commands() | self.poll_argument_response(recent_models)
+    pub fn tick(&mut self) -> Dirty {
+        self.follow_menu() | self.tick_commands() | self.poll_argument_response()
     }
 
     /// Commands come and go while the user types one, as MCP prompts do when
@@ -1250,7 +1237,7 @@ impl CommandPalette {
 
     #[cfg(test)]
     pub fn poll_arguments(&mut self) -> Dirty {
-        self.tick(&[])
+        self.tick()
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -1938,8 +1925,8 @@ mod tests {
     use super::{
         ArgumentMatch, CaseMatching, CommandAction, CommandPalette, CommandRequest,
         CompletionMatchOptions, MATCHER_SETTLE_POLL, MATCHER_SETTLE_TIMEOUT,
-        MAX_COMPLETION_CANDIDATES, ModelId, Normalization, argument_at_cursor,
-        argument_visible_rows, command_args, completion_match, typed_argument_at_cursor,
+        MAX_COMPLETION_CANDIDATES, Normalization, argument_at_cursor, argument_visible_rows,
+        command_args, completion_match, typed_argument_at_cursor,
     };
 
     const COMMAND_WIDTH: u16 = 20;
@@ -2044,17 +2031,13 @@ mod tests {
     }
 
     fn settle_arguments(palette: &mut CommandPalette) {
-        settle_ranked_arguments(palette, &[]);
-    }
-
-    fn settle_ranked_arguments(palette: &mut CommandPalette, recent_models: &[ModelId]) {
         let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
         while palette.pending_arguments.is_some() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "argument completion did not settle"
             );
-            if palette.tick(recent_models) == Dirty::NO {
+            if palette.tick() == Dirty::NO {
                 std::thread::sleep(MATCHER_SETTLE_POLL);
             }
         }
@@ -2063,7 +2046,7 @@ mod tests {
     fn settle(palette: &mut CommandPalette) {
         let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
         while palette.command_publication.is_pending() {
-            let _ = palette.tick(&[]);
+            let _ = palette.tick();
             assert!(
                 std::time::Instant::now() < deadline,
                 "command matcher did not settle"
@@ -2949,7 +2932,7 @@ mod tests {
             || palette.nucleo.snapshot().pattern().column_pattern(0).atoms
                 != palette.nucleo.pattern.column_pattern(0).atoms
         {
-            let _ = palette.tick(&[]);
+            let _ = palette.tick();
             assert!(
                 std::time::Instant::now() < deadline,
                 "command matcher did not settle"
@@ -3259,7 +3242,7 @@ mod tests {
         let selected_after = |palette: &mut CommandPalette, commands: &[&str]| {
             let commands = commands.iter().map(|name| registration(name, "")).collect();
             producer.replace(commands).unwrap();
-            let _ = palette.tick(&[]);
+            let _ = palette.tick();
             settle(palette);
             palette
                 .selected_command()
@@ -3529,21 +3512,17 @@ mod tests {
         assert_eq!(palette.argument_items[0].item.label.as_str(), "special");
     }
 
-    const NEWEST_RECENT: &str = "openai/gpt-5.5";
-    const OLDER_RECENT: &str = "openai/gpt-5.4";
-    const UNLISTED_RECENT: &str = "openai/gpt-5.3";
+    const FIRST_LISTED: &str = "openai/gpt-5.5";
+    const SECOND_LISTED: &str = "openai/gpt-5.4";
+    const CLOSEST: &str = "openai/gpt-5";
 
     /// A palette on {input} of a `/pick` command whose one argument is of
     /// {kind} and offers {values}.
-    fn ranked_palette(
-        kind: ArgumentKind,
-        values: impl IntoIterator<Item: Into<Arc<str>>>,
-        input: &str,
-    ) -> CommandPalette {
+    fn listing_palette(kind: ArgumentKind, values: &[&str], input: &str) -> CommandPalette {
         let items = values
-            .into_iter()
+            .iter()
             .map(|value| {
-                let value = value.into();
+                let value: Arc<str> = Arc::from(*value);
                 CompletionItem {
                     label: Arc::clone(&value),
                     insertion: value,
@@ -3562,45 +3541,22 @@ mod tests {
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let mut palette = registry_palette(registry, target, CompletionProviders::default());
         palette.sync_arguments(input, input.len(), "insert");
-        settle_ranked_arguments(
-            &mut palette,
-            &[NEWEST_RECENT, UNLISTED_RECENT, OLDER_RECENT].map(crate::model_id),
-        );
+        settle_arguments(&mut palette);
         palette
     }
 
-    #[test_case(ArgumentKind::Model, "/pick ", &[NEWEST_RECENT, OLDER_RECENT, "openai/gpt-5", "zai/glm-5", "fast=true"]; "unfiltered_models_begin_with_the_newest")]
-    #[test_case(ArgumentKind::Model, "/pick gpt-5", &["openai/gpt-5", NEWEST_RECENT, OLDER_RECENT]; "filtered_models_break_ties_by_recency")]
-    #[test_case(ArgumentKind::String, "/pick ", &[OLDER_RECENT, NEWEST_RECENT, "openai/gpt-5", "zai/glm-5", "fast=true"]; "other_arguments_keep_their_order")]
-    fn recent_models_rank_model_arguments(kind: ArgumentKind, input: &str, expected: &[&str]) {
-        let values = [
-            OLDER_RECENT,
-            NEWEST_RECENT,
-            "openai/gpt-5",
-            "zai/glm-5",
-            "fast=true",
-        ];
+    /// The worker ranks models, so the palette keeps the order it gets and
+    /// only puts a closer match first.
+    #[test_case(ArgumentKind::Model, "/pick ", &[FIRST_LISTED, SECOND_LISTED, CLOSEST, "zai/glm-5"]; "unfiltered_models_keep_their_order")]
+    #[test_case(ArgumentKind::Model, "/pick gpt-5", &[CLOSEST, FIRST_LISTED, SECOND_LISTED]; "a_closer_match_comes_first_and_order_breaks_ties")]
+    #[test_case(ArgumentKind::String, "/pick gpt-5", &[CLOSEST, FIRST_LISTED, SECOND_LISTED]; "other_arguments_rank_alike")]
+    fn arguments_keep_the_order_they_came_in(kind: ArgumentKind, input: &str, expected: &[&str]) {
+        let values = [FIRST_LISTED, SECOND_LISTED, CLOSEST, "zai/glm-5"];
 
-        let items = ranked_palette(kind, values, input).argument_match_items();
+        let items = listing_palette(kind, &values, input).argument_match_items();
 
         let ranked: Vec<&str> = items.iter().map(|item| &*item.insertion).collect();
         assert_eq!(ranked, expected);
-    }
-
-    #[test]
-    fn the_newest_model_comes_first_in_a_capped_list() {
-        const INPUT: &str = "/pick ";
-        let values = (0..MAX_COMPLETION_CANDIDATES)
-            .map(|index| format!("openai/model-{index}"))
-            .chain([NEWEST_RECENT.into()]);
-        let mut palette = ranked_palette(ArgumentKind::Model, values, INPUT);
-
-        let action = palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), INPUT);
-
-        let CommandAction::AcceptArgument { text, .. } = action else {
-            panic!("expected argument completion");
-        };
-        assert_eq!(text, format!("{INPUT}{NEWEST_RECENT}"));
     }
 
     #[test]

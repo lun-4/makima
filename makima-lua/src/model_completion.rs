@@ -51,8 +51,8 @@ impl CommandCompletion for ModelArgSource {
         };
         let unconstrained = matches!(self.scope, Scope::Any);
         let allowed: Vec<ModelId> = match &target {
-            Some(target) => target.template.listed_models(),
-            None if unconstrained => self.catalog.listed(),
+            Some(target) => self.catalog.rank(target.template.listed_models()),
+            None if unconstrained => self.catalog.ranked(),
             None => Vec::new(),
         };
         let own_argument = context.preceding_arguments.iter().find(|argument| {
@@ -272,6 +272,28 @@ mod tests {
             },
             required_capabilities: TargetCapabilities::default(),
         }
+    }
+
+    /// `/model` lists the recent models first, as every surface does.
+    #[test]
+    fn the_recorded_model_leads_the_candidates() {
+        const OTHER_MODEL: &str = "openai/gpt-5";
+        let catalog = catalog(&[OTHER_MODEL, THINKING_ONLY_MODEL], &[]);
+        catalog.record(&THINKING_ONLY_MODEL.parse().unwrap());
+        let session = session(model_command(), ModelArgSource::new(catalog));
+
+        let CompletionResult::Items(items) =
+            smol::block_on(session.complete(Arc::from(""), Arc::from(""), 0, Arc::from("insert")))
+        else {
+            panic!("expected model completions");
+        };
+
+        let models: Vec<&str> = items
+            .iter()
+            .map(|item| item.item().insertion.as_ref())
+            .filter(|insertion| !insertion.contains('='))
+            .collect();
+        assert_eq!(models, [THINKING_ONLY_MODEL, OTHER_MODEL]);
     }
 
     #[test_case("", "", true, true, true ; "empty")]

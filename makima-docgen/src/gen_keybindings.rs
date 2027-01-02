@@ -1,4 +1,7 @@
-use makima_ui::keybindings::{ALT_SEP, KEYBINDS, KeyLabel, KeybindContext, Platform, all_contexts};
+use makima_lua::{DEFAULT_KEYS, chord_label};
+use makima_ui::keybindings::{
+    ALT_SEP, KEYBINDS, KeyLabel, KeybindContext, Platform, all_contexts, default_key_of,
+};
 
 const FRONTMATTER: &str = "\
 +++
@@ -17,12 +20,22 @@ const LUA_CONTEXT_BINDS: &[(&str, &str, &str)] = &[
 ];
 
 // Built-in plugins own these globally, so they never reach `KEYBINDS`.
-const PLUGIN_BINDS: &[(&str, &str)] = &[
-    ("`Ctrl+P`", "Browse sessions"),
-    ("`Ctrl+R`", "Browse prompt history"),
-    ("`Alt+P`", "Previous prompt, however many lines it has"),
-    ("`Alt+N`", "Next prompt, or back to your draft"),
-    ("`Alt+R`", "Send the last request again"),
+const PLUGIN_BINDS: &[(&str, &str, &str)] = &[
+    ("`Ctrl+P`", "`sessions`", "Browse sessions"),
+    ("`Ctrl+R`", "`prompt_history`", "Browse prompt history"),
+    (
+        "`Alt+P`",
+        "`previous_prompt`",
+        "Previous prompt, however many lines it has",
+    ),
+    (
+        "`Alt+N`",
+        "`next_prompt`",
+        "Next prompt, or back to your draft",
+    ),
+    ("`Alt+R`", "`resend`", "Send the last request again"),
+    ("`Alt+T`", "`thinking_effort`", "Thinking effort"),
+    ("`Ctrl+T`", "`todo_toggle`", "Show or hide the todo panel"),
 ];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.
@@ -57,6 +70,11 @@ const MAIN_CONTEXTS: &[KeybindContext] = &[
 
 fn label_str(label: KeyLabel) -> String {
     match label {
+        KeyLabel::Action(action) => {
+            let key =
+                default_key_of(action).expect("a row of an action names one with a default key");
+            format!("`{key}`")
+        }
         KeyLabel::Single(s) => format!("`{s}`"),
         KeyLabel::Alt(a, b) => format!("`{a}`{ALT_SEP}`{b}`"),
         KeyLabel::MacAlt(a, _) => format!("`{a}`"),
@@ -142,10 +160,10 @@ fn write_mouse_binds(out: &mut String) {
 
 fn write_plugin_binds(out: &mut String) {
     out.push_str("\n## Plugins\n\n");
-    out.push_str("Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`:\n\n");
-    out.push_str("| Key | Action |\n|-----|--------|\n");
-    for (key, desc) in PLUGIN_BINDS {
-        out.push_str(&format!("| {key} | {desc} |\n"));
+    out.push_str("Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`. Move one by its name, as `makima.keymap.set(\"n\", \"<M-j>\", \"todo_toggle\")` does:\n\n");
+    out.push_str("| Key | Name | Action |\n|-----|------|--------|\n");
+    for (key, name, desc) in PLUGIN_BINDS {
+        out.push_str(&format!("| {key} | {name} | {desc} |\n"));
     }
 }
 
@@ -202,31 +220,57 @@ pub fn generate() -> String {
 fn write_overrides(out: &mut String) {
     out.push_str("\n## Overriding Keybindings\n\n");
     out.push_str(
-        "Plugins and `init.lua` can rebind keys at runtime with \
-         `makima.keymap.set` and `makima.keymap.del`. The tables above are the \
-         built-in defaults. An override on the same key wins, unless a \
-         modal or overlay is open (help, plan form, permission prompt).\n\n",
+        "The keys of the chat screen are named actions, and their defaults live \
+         in the same keymap that `makima.keymap.set` writes to. A mapping on the \
+         key of a default replaces it. A mapping to the name of an action moves \
+         the action there, and its old key does nothing anymore:\n\n",
+    );
+    out.push_str(
+        "```lua\n\
+         -- Copy the prompt with Alt+C. Ctrl+Y then does nothing.\n\
+         makima.keymap.set(\"n\", \"<M-c>\", \"copy_prompt\")\n\
+         -- Switch the mode with Ctrl+G instead of Shift+Tab.\n\
+         makima.keymap.set(\"n\", \"<C-g>\", \"toggle_mode\")\n\
+         -- Ctrl+Shift+Y does nothing at all.\n\
+         makima.keymap.del(\"n\", \"<C-S-y>\")\n\
+         ```\n\n",
+    );
+    out.push_str(
+        "`makima.keymap.del` on a key that a plugin bound gives the default \
+         back. On a key that no plugin bound, it takes the default away. The \
+         help window, the hints and `makima.keymap.chord` show the keys as they \
+         are bound now, and a hint whose action has no key is left out.\n\n",
+    );
+    out.push_str(
+        "What `init.lua` binds, moves or deletes stays so, although the \
+         bundled plugins load after it and bind keys of their own. So one \
+         `del` in `init.lua` frees a key of both the default and the bundled \
+         plugin. To take `Ctrl+T` from the todo panel and keep the plan on \
+         it, bind the action instead: \
+         `makima.keymap.set(\"n\", \"<C-t>\", \"plan_toggle\")`. A name \
+         that no plugin defined once all plugins loaded is most likely \
+         mistyped, and Makima warns of it.\n\n",
     );
     out.push_str("Precedence, high to low:\n\n");
     out.push_str(
         "1. **Suspend** (`Ctrl+Z`, Unix). Always wins, non-remappable.\n\
          2. **Modal and overlay keys.** An open modal or picker consumes \
-         its keys first, so they cannot be shadowed while open.\n\
-         3. **Lua overrides** from `makima.keymap.set`. Last set wins; \
-         binding the same key twice warns.\n\
-         4. **Built-in defaults.** An override on the same key shadows \
-         them; `makima.keymap.del` lifts the override so the default returns. \
-         Suspend is the only binding outside this layer, so every key is \
-         remappable except `Ctrl+Z`.\n\n",
+         its keys first, so they cannot be shadowed while open. While a plan \
+         waits for review, `plan_toggle` takes its key before plugin keymaps.\n\
+         3. **The keymap**: plugin mappings over the built-in defaults.\n\
+         4. **`Ctrl+C`** copies a selection, clears the prompt, stops or \
+         quits. It is not a named action, so it cannot move, but a mapping \
+         on it shadows it.\n\n",
     );
     out.push_str(
         "Only single-key bindings can be overridden. Multi-key combinations \
-         and non-key rows (like `Type` to filter) cannot.\n\n",
+         and non-key rows (like `Type` to filter) cannot. The keys inside \
+         pickers, lists, forms and the windows of plugins stay as they are, \
+         and so do the keys that their footers name. A thread in \
+         `makima ukai` and the web page keep the default keys of the \
+         actions.\n\n",
     );
-    out.push_str(
-        "The `/help` modal and the splash show default labels, not live \
-         overrides, but pressing the key still runs the override.\n\n",
-    );
+    write_actions(out);
     out.push_str("### Recovering from a bad keymap\n\n");
     out.push_str(
         "If an override leaves Makima stuck (a rebound `Ctrl+C`, a modal \
@@ -241,16 +285,33 @@ fn write_overrides(out: &mut String) {
          usual.\n\n",
     );
     out.push_str(
-        "The default keymap lives in Rust, not Lua, so `--no-plugins` \
+        "The default keymap lives in Rust, not in a plugin, so `--no-plugins` \
          never drops it.\n\n",
     );
     out.push_str("## Shell and images\n\n");
     out.push_str(
-        "These are input conventions, not remappable key rows:\n\n\
-         - Prefix a line with `!` to run a shell command yourself (5 minute \
+        "- Prefix a line with `!` to run a shell command yourself (5 minute \
          timeout). The selected agent receives the result with its next user turn, \
-         even after reopening the session. Use `!!` to hide the command and its output from the agent.\n\
-         - `Ctrl+V` pastes an image from the clipboard into the prompt when the \
-         model supports vision. You can also paste image file paths.\n",
+         even after reopening the session. Use `!!` to hide the command and its output from the agent. \
+         This is an input convention, not a key.\n\
+         - `Ctrl+V` (the action `paste_image`) pastes an image from the clipboard \
+         into the prompt when the model supports vision. You can also paste \
+         image file paths.\n",
     );
+}
+
+fn write_actions(out: &mut String) {
+    out.push_str("### Actions\n\n");
+    out.push_str(
+        "The names that `makima.keymap.set`, `makima.keymap.chord` and \
+         `makima.ui.action` take, with their default keys. The actions that \
+         have no default key are listed on `makima.ui.action`.\n\n",
+    );
+    out.push_str("| Action | Default key |\n|--------|-------------|\n");
+    for default in DEFAULT_KEYS {
+        let name: &str = default.action.into();
+        let key = chord_label((default.code, default.modifiers));
+        out.push_str(&format!("| `{name}` | `{key}` |\n"));
+    }
+    out.push('\n');
 }

@@ -374,10 +374,11 @@ mod tests {
     use makima_config::UiConfig;
     use makima_lua::LuaPort;
     use makima_lua::test_support::EventHandleTestExt;
+    use makima_markdown::render::CODE_BAR;
     use makima_providers::{ImageMediaType, ImageSource};
     use ratatui::layout::Rect;
     use ratatui::style::Style;
-    use ratatui::text::Line;
+    use ratatui::text::{Line, Span};
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -425,12 +426,32 @@ mod tests {
     #[test_case("> - a\n>   ```\n>   bcdefghijklmn\n>   ```", "• a\n\nbcdefghijklmn"; "code_block_in_quoted_list")]
     #[test_case("- a\n  │\n  └ b", "• a\n  │\n  └ b"; "drawing_in_list")]
     #[test_case("> a\n> │\n> └ b", "a\n│\n└ b"; "drawing_in_quote")]
+    #[test_case("```\nabcdefghij klm\n```", "abcdefghij klm"; "code_wrapped_before_a_space")]
+    #[test_case("```md\none two three four\n```", "one two three four"; "nested_document")]
+    #[test_case("```md\nabcdefghijklmn\n```", "abcdefghijklmn"; "nested_document_cut_through_word")]
+    #[test_case("```md\n- one two three\n```", "• one two three"; "list_in_nested_document")]
+    #[test_case("```md\n```\nabcdefghij k\n```\n```", "abcdefghij k"; "code_in_nested_document")]
     fn copying_drops_bars(text: &str, expected: &str) {
         const WIDTH: u16 = 12;
         let _guard = theme::theme_test_guard();
         let style = Style::default();
         let lines = text_to_lines(text, "", style, style, WIDTH, None);
         assert_eq!(copy_whole_segment(lines, WIDTH), expected);
+    }
+
+    /// In some themes code is drawn in the colour of the gutter, and only the bold of
+    /// the bar tells a drawing in the code apart from it.
+    #[test_case("│   └── a"; "drawing")]
+    #[test_case("│"; "bar_alone")]
+    #[test_case("│   │"; "bars_alone")]
+    fn code_that_starts_with_a_bar_keeps_it(code: &str) {
+        let _guard = theme::theme_test_guard();
+        let theme = theme::current();
+        let line = Line::from(vec![
+            Span::styled(CODE_BAR, theme.code_bar()),
+            Span::styled(code.to_owned(), theme.code_gutter),
+        ]);
+        assert_eq!(copy_whole_segment(vec![line], 40), code);
     }
 
     /// A resize leaves segments off screen wrapped for the old width.

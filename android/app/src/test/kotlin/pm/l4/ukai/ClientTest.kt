@@ -117,7 +117,7 @@ class ClientTest {
     fun nothing_stays_of_a_core_that_ended() {
         val opened = client.open(THREAD)
         fun tell(vararg parts: ThreadPart) = show(*parts.map { View.Thread(THREAD, it) }.toTypedArray())
-        fun live(text: String) = ThreadPart.Live(Live(false, text, "", null, emptyList(), null))
+        fun live(text: String) = ThreadPart.Live(Live(false, text, "", null, null, emptyList(), null))
         val ask = Ask.Other("a", null, "look there")
         show(View.NewThread(EMPTY), View.Warning("update it"), View.Contact(Contact.Connected("m", true)))
         tell(ThreadPart.Link(ThreadLink.Ready), live("half an "), ThreadPart.Asks(listOf(ask)))

@@ -20,6 +20,7 @@ use event_listener::Event;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
+use futures_lite::future::zip;
 use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
@@ -68,6 +69,7 @@ use makima_lua::session_snapshot::HeadlessObserver;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, ModelId, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::sessions::Session;
 use serde_json::Value;
@@ -89,6 +91,9 @@ use wire::{
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
+/// How long an ending session waits for what it still has to save, such as
+/// the model the client switched to last.
+const SAVES_FLUSH_BOUND: Duration = Duration::from_secs(5);
 const OUTPUT_CLOSED: &str = "the SDK output is closed";
 const SESSION_ID_CONFLICT: &str =
     "--session-id must match the resumed session; use --fork-session to copy it to a new session";
@@ -495,8 +500,13 @@ impl SdkRuntime {
         // An explicit mode supersedes ambient YOLO but must not seed the policy checked on resume.
         permissions_config.yolo = cli.permission_mode.is_none() && yolo;
         let providers = &params.providers;
-        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy));
-        catalog.check_auth(AUTH_CHECK_BOUND).await;
+        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy))
+            .remembering(storage.clone());
+        zip(
+            catalog.check_auth(AUTH_CHECK_BOUND),
+            catalog.recents_loaded(AUTH_CHECK_BOUND),
+        )
+        .await;
         let mut services = SdkServices {
             lua: HeadlessServices::new("SDK", &catalog, params.lua_handle.clone())
                 .ignore_stream_closed(),
@@ -538,7 +548,7 @@ impl SdkRuntime {
                     skip_startup_if_children_continue: false,
                 },
                 options: params.session_options.clone(),
-                model_options: catalog.listed(),
+                model_options: catalog.ranked(),
                 prepare: headless::default_preparation(Arc::clone(providers)),
                 services: &mut services,
             },
@@ -1040,6 +1050,9 @@ fn end_session(
     session.params.lua_handle.clear_orchestration_services();
     let drained = smol::block_on(session.drain_retired());
     let closed = smol::block_on(runtime.close());
+    if !OrderedSaves::flush_all(SAVES_FLUSH_BOUND) {
+        warn!(bound = ?SAVES_FLUSH_BOUND, "some saves were still running when the SDK session ended");
+    }
     dispatched.and(finished).and(drained).and(closed)
 }
 
@@ -1775,9 +1788,14 @@ fn handle_control_request(
         InboundControlRequestType::SetModel => {
             let requested = cr.request.extra.get("model");
             let current = coordinator.read().model();
-            match smol::block_on(requested_model(requested, current, catalog)) {
-                Some(model) => match smol::block_on(coordinator.set_model(model.into())) {
-                    Ok(_) => writer.emit_control_response(&cr.request_id, ok, None),
+            match smol::block_on(requested_model(requested, current.clone(), catalog)) {
+                Some(model) => match smol::block_on(coordinator.set_model(model.clone().into())) {
+                    Ok(_) => {
+                        if current.as_ref() != Some(&model) {
+                            catalog.record(&model);
+                        }
+                        writer.emit_control_response(&cr.request_id, ok, None)
+                    }
                     Err(error) => {
                         writer.emit_control_response(&cr.request_id, None, Some(error.to_string()))
                     }

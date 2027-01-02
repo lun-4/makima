@@ -27,6 +27,58 @@ fn at_completion_works_while_streaming() {
     assert_eq!(app.input_box.buffer.value(), "@skill:review");
 }
 
+const TEXT_WITH_SKILL: &str = "@skill:review now";
+const SKILL_LABEL: &str = "skill:review";
+
+/// A reference that comes with the text at once is checked too, not only one that is typed.
+#[test_case(|app| { app.update(Msg::Paste(TEXT_WITH_SKILL.into())); } ; "paste")]
+#[test_case(|app| {
+    app.input_box.record_and_discard(TEXT_WITH_SKILL.into());
+    app.update(Msg::Key(key(KeyCode::Up)));
+} ; "history")]
+fn a_reference_that_came_at_once_is_known(put: fn(&mut App)) {
+    let (_tmp, mut app, backend) = completion_app();
+    seed_skill(&backend, "review");
+    put(&mut app);
+    assert_eq!(app.input_box.buffer.value(), TEXT_WITH_SKILL);
+    assert!(!app.file_completion.is_active());
+    wait_for_label(&mut app);
+}
+
+/// An answer for the mode that was is no answer, so the labels are asked for again.
+#[test]
+fn labels_asked_before_a_mode_change_are_asked_again() {
+    let (_tmp, mut app, backend) = completion_app();
+    bind_root(&mut app, parked_root());
+    app.update(Msg::Paste(TEXT_WITH_SKILL.into()));
+    wait_for(
+        || {
+            app.hear_lines();
+            app.asked_at_ref_labels
+                .as_ref()
+                .is_some_and(|(_, answer)| !answer.is_empty())
+        },
+        "the worker never answered",
+    );
+    set_root_mode(&mut app, Mode::from_key("plan"));
+    seed_skill(&backend, "review");
+    wait_for_label(&mut app);
+}
+
+fn wait_for_label(app: &mut App) {
+    wait_for(
+        || {
+            app.hear_lines();
+            let _ = app.poll_at_ref_labels();
+            app.input_box
+                .at_ref_labels
+                .iter()
+                .any(|label| label == SKILL_LABEL)
+        },
+        "the labels of the references never came",
+    );
+}
+
 #[test]
 fn no_token_no_popup() {
     let (_tmp, mut app, _backend) = completion_app();

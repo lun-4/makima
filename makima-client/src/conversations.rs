@@ -88,8 +88,8 @@ impl Conversations {
             let id = it.items.agent(journal).to_owned();
             let mut parts = Vec::new();
             let news = it.items.show_all(journal, calls, &changed, &mut parts);
-            let writer = it.items.live_writer(journal);
-            lives.tell(&id, writer, &mut it.live, &mut parts);
+            let writers = it.items.live_writers(journal);
+            lives.tell(&id, writers, &mut it.live, &mut parts);
             let news = news.into_iter().map(Shown::Call);
             let shown = news.chain(parts.into_iter().map(Shown::Part));
             all.extend(shown.map(|shown| (id.clone(), shown)));

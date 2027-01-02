@@ -57,17 +57,18 @@ local function option_desc(options, label)
 end
 
 -- Only the picked answers get a row: every row here is permanent scrollback,
--- and the options passed over are spent information. A nil {answers} means the
--- form was dismissed. Returns the lines, plus a row -> option key map covering
--- the rows that toggle a description.
-local function card_lines(questions, answers, feedback, width, expanded)
+-- and the options passed over are spent information. A dismissed form shows
+-- what was entered before, and a nil {answers} of older sessions means one
+-- too. Returns the lines, plus a row -> option key map covering the rows that
+-- toggle a description.
+local function card_lines(questions, answers, feedback, width, expanded, dismissed)
   local lines, keys = {}, {}
   local function emit(line)
     lines[#lines + 1] = line
     return #lines
   end
 
-  if not answers then
+  if dismissed or not answers then
     emit({ { DISMISSED, "dim" } })
     emit({})
   end
@@ -115,7 +116,7 @@ local function card_lines(questions, answers, feedback, width, expanded)
   return lines, keys
 end
 
-function QuestionHelpers.render_card(questions, answers, opts, feedback)
+function QuestionHelpers.render_card(questions, answers, opts, feedback, dismissed)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, opts)
   local expanded = {}
@@ -123,7 +124,7 @@ function QuestionHelpers.render_card(questions, answers, opts, feedback)
 
   local function render()
     local lines
-    lines, keys = card_lines(questions, answers, feedback, opts.width, expanded)
+    lines, keys = card_lines(questions, answers, feedback, opts.width, expanded, dismissed)
     view:clear()
     for _, line in ipairs(lines) do
       view:append(line)
