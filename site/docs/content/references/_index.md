@@ -72,7 +72,9 @@ A `<model:spec>` reference without a subagent has no effect. The `/model` comman
 
 ## Where references work
 
-References work in the input box and in the form of the `question` tool, when you type an answer of your own or feedback. The form offers the same popup, and the model gets your answer with its references replaced, while the card keeps what you typed. Skills and subagents stay in the input box: in an answer, `@skill:pdf` is sent as you typed it. Models work in both places.
+References work in the input box and in the form of the `question` tool, when you type an answer of your own or feedback. The model gets your answer with its references replaced, while the card keeps what you typed. Skills and subagents stay in the input box: in an answer, `@skill:pdf` is sent as you typed it. Models work in both places.
+
+The popup in the question form is only in Makima's own terminal UI. In the terminal UI of ukai and on its page you type references in an answer by hand, and they are replaced all the same. The guidance you give with a permission answer has no popup and no references.
 
 ## What passes through
 
