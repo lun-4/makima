@@ -5338,6 +5338,55 @@ fn a_rebuild_point_records_the_prefix_anew(compaction: bool) {
     });
 }
 
+/// A tool that left the session stays in the recorded tool list, and a
+/// call to it is refused with a reason before it runs. The user hears
+/// once that `/reload-context` brings the new list.
+#[test]
+fn a_call_to_a_retired_tool_is_refused() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_use_response(GONE_TOOL, serde_json::json!({})),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let mut posted = 0;
+        for tools in [&[KEPT_TOOL, GONE_TOOL][..], &[KEPT_TOOL], &[KEPT_TOOL]] {
+            let setup = TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools,
+            };
+            let events = framed_turn(&provider, &mut history, &slot, &model, setup).await;
+            posted += events
+                .iter()
+                .filter(|envelope| {
+                    matches!(&envelope.event, AgentEvent::Post(post) if post.text == TOOLS_CHANGED_NOTICE)
+                })
+                .count();
+        }
+        assert_eq!(posted, 1);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let listed = tool_schemas(&[KEPT_TOOL, GONE_TOOL]);
+        assert!(requests.iter().all(|request| request.tools == listed));
+        let refused = requests[2]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((content.as_str(), *is_error)),
+                _ => None,
+            });
+        assert_eq!(refused, Some((tool_dispatch::RETIRED_TOOL_REJECTION, true)));
+    });
+}
+
 /// An MCP server that connects after the tools were recorded brings its
 /// tools after them, with the system prompt and recorded tools kept.
 #[test]

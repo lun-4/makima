@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -160,6 +160,8 @@ pub struct Agent<'h> {
     /// turns.
     prefix: Option<PrefixSlot>,
     frames: PromptFrames,
+    /// Tools the prefix still names that the agent no longer has.
+    retired_tools: Arc<BTreeSet<String>>,
     tool_abort: ToolAbort,
     /// The strategy the agent selected; `None` uses the configured default.
     compaction: Option<String>,
@@ -333,6 +335,7 @@ impl<'h> Agent<'h> {
             frozen_inputs: None,
             prefix: None,
             frames: PromptFrames::default(),
+            retired_tools: Arc::default(),
             tool_abort: ToolAbort::default(),
             compaction: None,
             compactions: None,
@@ -914,6 +917,7 @@ impl<'h> Agent<'h> {
                 prefix
             }
         };
+        self.retired_tools = Arc::new(prefix.retired(&fresh));
         if let Some(note) = prefix.note(self.history.as_slice(), &self.framed(&self.frames.current))
         {
             self.history.push(note).await?;
@@ -1651,6 +1655,7 @@ impl<'h> Agent<'h> {
             tool_claim: None,
             pre_tool_call: self.registry.pre_tool_call_hook(),
             tool_abort: Arc::clone(&self.tool_abort),
+            retired_tools: Arc::clone(&self.retired_tools),
         }
     }
 

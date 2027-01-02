@@ -43,7 +43,7 @@ pub use truncation::{
 };
 
 use makima_domain::LockExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -644,6 +644,9 @@ pub struct ToolContext {
     pub(crate) tool_claim: Option<ToolClaim>,
     pub pre_tool_call: Option<hook::InstalledPreToolCallHook>,
     pub tool_abort: ToolAbort,
+    /// Tools the agent's recorded tool list still names that it no longer
+    /// has. A call to one is refused before it runs.
+    pub retired_tools: Arc<BTreeSet<String>>,
 }
 
 impl ToolContext {
@@ -872,6 +875,7 @@ fn modelless_ctx(
         tool_claim: None,
         pre_tool_call: None,
         tool_abort: ToolAbort::default(),
+        retired_tools: Arc::default(),
     }
 }
 
