@@ -33,7 +33,7 @@ use makima_protocol::{
         TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
-    reference::{ExpandParams, IntentToken},
+    reference::{ExpandParams, InputSurface, IntentToken},
     rpc::NO_CLIENT_ATTACHED_CODE,
     session::{HoldParams, SESSION_REFUSED_CODE},
     subscribe::{SessionParams, SubscribeParams},
@@ -2248,7 +2248,13 @@ impl Session {
             agent: agent.clone(),
         };
         let text = text.to_owned();
-        let expand = Call::new(REFERENCES_EXPAND, &ExpandParams { text });
+        let expand = Call::new(
+            REFERENCES_EXPAND,
+            &ExpandParams {
+                text,
+                surface: InputSurface::Prompt,
+            },
+        );
         if let Some(request) = self.ask(turn, &expand, about) {
             self.queue.sends(request, agent, message, Way::Expanding);
         }

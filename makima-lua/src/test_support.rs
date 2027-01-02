@@ -52,6 +52,7 @@ use crate::{
     Bundle, CommandArgumentItem, EventHandle, HostEnd, KeymapReader, Loopback, LuaPort,
     NoticeLevel, PickerEvent, PluginError, PluginHost, RenderedToken, SplashFrame, UiAction,
 };
+use makima_protocol::reference::InputSurface;
 
 pub use crate::api::fs::{
     ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow,
@@ -704,17 +705,26 @@ pub fn keymap_reader_with(entries: Vec<KeymapEntry>) -> KeymapReader {
 /// in place of the Lua-side stores.
 #[derive(Default)]
 pub struct TestCompletionBackend {
-    sources: Mutex<HashMap<String, Vec<ItemSpec>>>,
+    sources: Mutex<HashMap<String, TestSource>>,
     expanders: Mutex<HashMap<String, ExpanderFn>>,
 }
 
 type ExpanderFn = Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// The items of a prefix, and the only surface where they are offered, if there is one.
+type TestSource = (Vec<ItemSpec>, Option<InputSurface>);
 
 impl TestCompletionBackend {
     pub fn register_source(&self, prefix: &str, items: Vec<ItemSpec>) {
         self.sources
             .lock_unpoisoned()
-            .insert(prefix.to_string(), items);
+            .insert(prefix.to_string(), (items, None));
+    }
+
+    /// As [`Self::register_source`], offered only in {surface}.
+    pub fn register_source_in(&self, prefix: &str, items: Vec<ItemSpec>, surface: InputSurface) {
+        self.sources
+            .lock_unpoisoned()
+            .insert(prefix.to_string(), (items, Some(surface)));
     }
 
     pub fn register_expander<F>(&self, prefix: &str, f: F)
@@ -726,13 +736,12 @@ impl TestCompletionBackend {
             .insert(prefix.to_string(), Box::new(f));
     }
 
-    fn collect(&self, _ctx: &CompletionCtx) -> Vec<ItemSpec> {
-        self.sources
-            .lock_unpoisoned()
+    fn collect(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
+        let sources = self.sources.lock_unpoisoned();
+        let served = sources
             .values()
-            .flatten()
-            .cloned()
-            .collect()
+            .filter(|(_, only)| only.is_none_or(|surface| surface == ctx.surface));
+        served.flat_map(|(items, _)| items).cloned().collect()
     }
 
     fn expand(&self, text: &str) -> Result<String, String> {
@@ -766,7 +775,7 @@ pub fn event_handle_with_completion() -> (EventHandle, Arc<TestCompletionBackend
                 Request::CollectCompletionItems { ctx, reply } => {
                     reply(served.collect(&ctx));
                 }
-                Request::ExpandReferences { text, reply } => {
+                Request::ExpandReferences { text, reply, .. } => {
                     reply(served.expand(&text));
                 }
                 Request::RestoreComplete { on_idle } => on_idle(),

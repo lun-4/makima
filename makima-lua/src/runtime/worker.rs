@@ -1110,10 +1110,13 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             }
                             work.finish(drop);
                         }
-                        Request::ExpandReferences { text, reply } => {
-                            let res =
-                                run_detached(&rt.lua, completion::expand_references(&rt.lua, &text))
-                                    .await;
+                        Request::ExpandReferences {
+                            text,
+                            surface,
+                            reply,
+                        } => {
+                            let expansion = completion::expand_text(&rt.lua, &text, surface);
+                            let res = run_detached(&rt.lua, expansion).await;
                             reply(res);
                         }
                         Request::SetSessionOption {

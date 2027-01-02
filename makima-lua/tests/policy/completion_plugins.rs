@@ -9,7 +9,7 @@ use std::sync::Arc;
 use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::tools::ToolRegistry;
 use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_for_tests};
-use makima_lua::{CompletionCtx, EventHandle, ItemSpec, PluginHost};
+use makima_lua::{CompletionCtx, EventHandle, InputSurface, ItemSpec, PluginHost};
 use makima_providers::ModelId;
 
 const SKILL_SRC: &str = include_str!("../../../plugins/skill/init.lua");
@@ -36,6 +36,7 @@ fn ctx(mode: &str) -> CompletionCtx {
     CompletionCtx {
         mode: mode.into(),
         models: Vec::new(),
+        surface: InputSurface::Prompt,
     }
 }
 
@@ -106,6 +107,7 @@ fn ctx_models_flow_into_model_items() {
     let c = CompletionCtx {
         mode: BUILD_MODE.into(),
         models: vec![ModelId::parse(MODEL_SPEC).unwrap()],
+        surface: InputSurface::Prompt,
     };
     let items = eh.collect_completion_items(&c);
     let models = labels(&items, "model");
@@ -152,7 +154,7 @@ fn project_skill_from_cwd_is_offered_and_expands() {
     );
 
     let expanded = handle
-        .expand_references(&format!("use @skill:{PROJECT_SKILL}"))
+        .expand_references(&format!("use @skill:{PROJECT_SKILL}"), InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("project skill must expand: {e}"));
     assert_eq!(expanded, format!("use <skill:{PROJECT_SKILL}>"));
 }
@@ -161,7 +163,10 @@ fn project_skill_from_cwd_is_offered_and_expands() {
 fn expands_all_three_token_kinds_in_place() {
     let (_host, eh) = host_with_real_plugins();
     let out = eh
-        .expand_references("go @subagent:research @skill:makima-plugin-dev @model:zai/glm-5 now")
+        .expand_references(
+            "go @subagent:research @skill:makima-plugin-dev @model:zai/glm-5 now",
+            InputSurface::Prompt,
+        )
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(
         out,
@@ -173,7 +178,10 @@ fn expands_all_three_token_kinds_in_place() {
 fn expands_short_form_aliases() {
     let (_host, eh) = host_with_real_plugins();
     let out = eh
-        .expand_references("@a:general @s:makima-plugin-dev @m:zai/glm-5")
+        .expand_references(
+            "@a:general @s:makima-plugin-dev @m:zai/glm-5",
+            InputSurface::Prompt,
+        )
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(
         out,
@@ -185,7 +193,7 @@ fn expands_short_form_aliases() {
 fn unknown_skill_rejects_submit() {
     let (_host, eh) = host_with_real_plugins();
     let err = eh
-        .expand_references("use @skill:does-not-exist")
+        .expand_references("use @skill:does-not-exist", InputSurface::Prompt)
         .expect_err("unknown skill must reject");
     assert!(err.contains(ERR_UNKNOWN_SKILL), "{err}");
 }
@@ -194,7 +202,7 @@ fn unknown_skill_rejects_submit() {
 fn unknown_subagent_type_rejects_submit() {
     let (_host, eh) = host_with_real_plugins();
     let err = eh
-        .expand_references("@subagent:alien")
+        .expand_references("@subagent:alien", InputSurface::Prompt)
         .expect_err("unknown subagent type must reject");
     assert!(err.contains(ERR_UNKNOWN_SUBAGENT), "{err}");
 }
@@ -255,7 +263,7 @@ fn unknown_prefix_passes_through() {
     let (_host, eh) = host_with_real_plugins();
     let src = "mail foo@bar:baz? and @nothing:whatever";
     let out = eh
-        .expand_references(src)
+        .expand_references(src, InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(out, src);
 }
@@ -265,7 +273,7 @@ fn plain_text_is_untouched() {
     let (_host, eh) = host_with_real_plugins();
     let src = "no references here, just prose.";
     let out = eh
-        .expand_references(src)
+        .expand_references(src, InputSurface::Prompt)
         .unwrap_or_else(|e| panic!("expand failed: {e}"));
     assert_eq!(out, src);
 }

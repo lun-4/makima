@@ -12,10 +12,24 @@ use crate::key::is_false;
 /// A plugin refused the text; the error message is for the user.
 pub const EXPANSION_REFUSED_CODE: i64 = -32017;
 
+/// Where the user types the text that holds the references. A plugin may
+/// offer or expand its references in some of them only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSurface {
+    /// The field where messages are written.
+    #[default]
+    Prompt,
+    /// An answer of the user's own, or the feedback, in a form that the question tool shows.
+    Question,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceListParams {
     pub mode: String,
     pub models: Vec<ModelId>,
+    #[serde(default)]
+    pub surface: InputSurface,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +51,8 @@ pub struct ReferenceItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandParams {
     pub text: String,
+    #[serde(default)]
+    pub surface: InputSurface,
 }
 
 /// A refusal is an error response with [`EXPANSION_REFUSED_CODE`].

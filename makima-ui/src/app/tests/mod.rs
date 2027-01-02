@@ -2756,7 +2756,7 @@ fn seed_models(backend: &makima_lua::test_support::TestCompletionBackend, models
 /// starting a run.
 fn expand_for_test(app: &App, text: &str) -> String {
     app.lua_event_handle
-        .expand_references(text)
+        .expand_references(text, InputSurface::Prompt)
         .expect("expander rejected a recognized token")
 }
 

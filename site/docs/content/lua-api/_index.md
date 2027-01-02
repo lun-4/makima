@@ -972,17 +972,23 @@ makima.api.register_completion_source({prefix}, {spec})
 ```
 
 Register a completion source for `prefix`. The source's `get_items(ctx)` is
-called once when the `@` popup opens; `ctx` is `{ mode = "...", models = {...} }`.
+called once when the `@` popup opens; `ctx` is
+`{ mode = "...", models = {...}, surface = "prompt" | "question" }`.
 Returns candidates as `{ label, kind, insertion, description? }`. `insertion`
 is a logical `@` reference. The UI adds quotes when its value contains
 whitespace or trailing sentence punctuation.
 
+`surfaces` names the input surfaces where the source is offered: `"prompt"`
+(the message field) and `"question"` (an answer of the user's own, or the
+feedback, in the question tool's form). Without it the source is offered
+in every surface.
+
 **Parameters:**
 
 - `{prefix}` (`string`) The prefix this source owns (e.g. "skill"); labels typically carry the prefix (`skill:review`) so the fuzzy filter narrows by kind as the user types.
-- `{spec}` (`table`) `{ get_items = function(ctx) -> { {label, kind, insertion, description?} } }`.
+- `{spec}` (`table`) `{ get_items = function(ctx) -> { {label, kind, insertion, description?} }, surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -991,6 +997,7 @@ makima.api.register_completion_source("skill", {
   get_items = function(ctx)
     return { { label = "skill:review", kind = "skill", insertion = "@skill:review" } }
   end,
+  surfaces = { "prompt" },
 })
 ```
 
@@ -999,7 +1006,7 @@ makima.api.register_completion_source("skill", {
 ### `makima.api.register_expander()` {#makima-api-register_expander}
 
 ```lua
-makima.api.register_expander({prefix}, {f})
+makima.api.register_expander({prefix}, {f}, {opts?})
 ```
 
 Register a submit-time expander for `prefix`. Called with `{ value = "..." }`
@@ -1009,12 +1016,17 @@ splice that string in place of the token, or `(nil, err)` to flash `err` and
 abort the run. Unknown prefixes pass through verbatim, so register an
 expander under every alias you accept (e.g. both `"skill"` and `"s"`).
 
+`opts.surfaces` names the input surfaces where the expander applies, as on
+`register_completion_source`. Without it the expander applies in every
+surface; elsewhere its tokens stay as they were typed.
+
 **Parameters:**
 
 - `{prefix}` (`string`) The prefix this expander owns (e.g. "skill" or "s").
 - `{f}` (`function`) `{ value = string } -> (string, string|nil)`.
+- `{opts?}` (`table?`) `{ surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -1024,7 +1036,34 @@ makima.api.register_expander("skill", function(ref)
 end)
 makima.api.register_expander("s", function(ref)
   return "<skill:" .. ref.value .. ">", nil
-end)
+end, { surfaces = { "prompt" } })
+```
+
+---
+
+### `makima.api.expand_references()` {#makima-api-expand_references}
+
+```lua
+makima.api.expand_references({text}, {opts?})
+```
+
+Rewrites the `@prefix:value` references in `text` with the expanders that
+apply in `opts.surface` (`"prompt"` when not given), as a message is
+rewritten when it is sent. A plugin that reads text the user typed
+somewhere else calls it to give references the same meaning there.
+
+**Parameters:**
+
+- `{text}` (`string`) The text as the user typed it.
+- `{opts?}` (`table?`) `{ surface = string? }`.
+
+**Returns:** (`string|nil`, `string|nil`) The rewritten text, or nil and the error of the expander that refused it, or of an unknown surface.
+
+**Example:**
+
+```lua
+local text, err = makima.api.expand_references(answer, { surface = "question" })
+if err then makima.notify(err, "error") end
 ```
 
 ---

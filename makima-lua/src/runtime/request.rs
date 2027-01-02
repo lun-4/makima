@@ -33,7 +33,7 @@ use makima_config::RawConfig;
 use makima_domain::Timeouts;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_protocol::hello::ClientId;
-use makima_protocol::reference::IntentToken;
+use makima_protocol::reference::{InputSurface, IntentToken};
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 #[cfg(debug_assertions)]
@@ -297,6 +297,7 @@ pub(crate) enum Request {
     CommandArgumentLifecycle(CoalescedWork<CommandArgumentLifecycleRequest>),
     ExpandReferences {
         text: String,
+        surface: InputSurface,
         reply: Reply<Result<String, String>>,
     },
     /// One for each token, in its order: `None` draws it as it is.
