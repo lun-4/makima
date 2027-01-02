@@ -458,6 +458,9 @@ and expanders (submit-time token replacement) keyed by prefix. The
 built-in `skill`, `task`, and `model` plugins provide the defaults; you
 can add your own kinds the same way.
 
+How intent tokens such as `<skill:rev>` are drawn in messages. The built-in `skill`,
+`task`, and `model` plugins draw theirs as chips.
+
 ---
 
 ### `makima.api.register_tool()` {#makima-api-register_tool}
@@ -1064,6 +1067,42 @@ somewhere else calls it to give references the same meaning there.
 ```lua
 local text, err = makima.api.expand_references(answer, { surface = "question" })
 if err then makima.notify(err, "error") end
+```
+
+---
+
+### `makima.api.register_reference_renderer()` {#makima-api-register_reference_renderer}
+
+```lua
+makima.api.register_reference_renderer({prefix}, {f?})
+```
+
+Register how tokens of `prefix` are drawn in messages. An expander that returns the canonical
+form `<prefix:value>` gets them. `f` is called with `{ prefix, value }` for each token a client
+shows, and returns `{ text = string, spans = line?, chip = boolean? }`: `text` stands in for the
+token where there is only text (the session title, the search, the queue), and `spans` is a line
+as `buf:line` takes it. With `chip = true` each span is a part of a chip, filled with the color of
+its style, as the chips before messages are. Without `spans` the token shows as `text`. A token
+without a renderer, or whose renderer fails or runs too long, shows as it is. The last
+registration for a prefix wins; pass nil to withdraw your own.
+
+**Parameters:**
+
+- `{prefix}` (`string`) The prefix of the tokens (e.g. "skill").
+- `{f?}` (`function|nil`) `{ prefix = string, value = string } -> { text = string, spans = table?, chip = boolean? }`.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+
+**Example:**
+
+```lua
+makima.api.register_reference_renderer("skill", function(ref)
+  return {
+    text = "skill " .. ref.value,
+    spans = { { "skill", "keyword" }, { ref.value, "path" } },
+    chip = true,
+  }
+end)
 ```
 
 ---
@@ -10309,6 +10348,33 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
 --
 -- Ported from polytoken's default plan specification (plan_spec_default.md);
 -- keep in sync with upstream.
+```
+
+### `require("makima.reference_chip")`
+
+```lua
+-- ReferenceChip: draws an intent token such as `<skill:rev>` as a chip of two
+-- parts, its prefix in the color that the completion popup gives its kind and
+-- its value beside it. The text that stands in for it is what the user types.
+
+local ReferenceChip = {}
+
+local VALUE_STYLE = "item_desc"
+
+-- A renderer for `makima.api.register_reference_renderer` that colors the
+-- prefix as completion items of `kind`.
+function ReferenceChip.renderer(kind)
+  local prefix_style = "completion." .. kind
+  return function(ref)
+    return {
+      text = "@" .. ref.prefix .. ":" .. ref.value,
+      spans = { { ref.prefix, prefix_style }, { ref.value, VALUE_STYLE } },
+      chip = true,
+    }
+  end
+end
+
+return ReferenceChip
 ```
 
 ### `require("makima.regular_file")`
