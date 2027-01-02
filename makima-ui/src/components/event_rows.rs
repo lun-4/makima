@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use makima_agent::{AgentId, CompactionStatus, Post, ToolOutput};
+use makima_lua::BuiltinAction;
 use makima_providers::format_tokens;
 
-use super::keybindings::key;
+use super::keybindings;
 use super::messages::COMPACTION_TOOL;
 use super::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 
@@ -56,13 +57,10 @@ pub fn format_child_result_notice(
     let lookup = reference.map_or_else(String::new, |value| {
         format!("\n[Full result lookup: {value}]")
     });
-    let action = if agent_id.is_some() {
-        "[View child transcript]".to_owned()
-    } else {
-        format!(
-            "[Child transcript unavailable; {} for Tasks]",
-            key::TASKS.label
-        )
+    let action = match (agent_id, keybindings::key_of(BuiltinAction::Tasks)) {
+        (Some(_), _) => "[View child transcript]".to_owned(),
+        (None, Some(key)) => format!("[Child transcript unavailable; {key} for Tasks]"),
+        (None, None) => "[Child transcript unavailable]".to_owned(),
     };
     let full_marker = if reference.is_some() {
         COMPLETION_TRUNCATED

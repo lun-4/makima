@@ -7,7 +7,8 @@ use std::{
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
 use makima_lua::{
-    Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent, WindowSize,
+    Anchor, Axis, Border, BuiltinAction, FloatConfig, Split, TitlePos, WinCommand, WinEvent,
+    WindowSize,
 };
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -24,12 +25,12 @@ use crate::components::scrollbar::{
 };
 use crate::components::split_layout::SplitReq;
 use crate::components::tool_display::{SPINNER_STYLE, SPINNER_STYLE_PREFIX, resolve_span_style};
-use crate::keybindings::key::DEFER_INPUT;
-use crate::keybindings::key_event_to_string;
+use crate::keybindings::{self, key_event_to_string};
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
 use unicode_width::UnicodeWidthStr;
 
+const DEFER_DESC: &str = "defer";
 /// Blank rows kept between two windows of the same stack.
 /// How long the cursor of a window waits for its plugin to hear of a scroll.
 const HEARD_LIMIT: Duration = Duration::from_secs(2);
@@ -714,10 +715,12 @@ impl FloatManager {
             if !win.config.footer.is_empty() {
                 b = b.title_bottom(hint_footer(&win.config.footer).right_aligned());
             }
-            if win.is_form() {
-                // The active input window is the one surface that can be
-                // deferred, so advertise the Alt+M affordance on it.
-                b = b.title_bottom(hint_footer(&[(DEFER_INPUT.label, "defer")]).left_aligned());
+            // The active input window is the one surface that can be
+            // deferred, so advertise the key that does it on it.
+            if win.is_form()
+                && let Some(key) = keybindings::key_of(BuiltinAction::DeferInput)
+            {
+                b = b.title_bottom(hint_footer(&[(key, DEFER_DESC)]).left_aligned());
             }
             b
         } else {
@@ -846,8 +849,9 @@ impl FloatManager {
             && win.config.split == Split::Below
             && win.config.needs_input
             && border_type.is_some()
+            && let Some(key) = keybindings::key_of(BuiltinAction::DeferInput)
         {
-            let line = hint_footer(&[(DEFER_INPUT.label, "defer")]);
+            let line = hint_footer(&[(key, DEFER_DESC)]);
             let rect = Rect::new(
                 popup.x + 1,
                 popup.bottom().saturating_sub(1),
@@ -1065,6 +1069,7 @@ impl Overlay for FloatManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keybindings::key;
     use crate::{
         click::HitRegistry,
         repaint::expect::{OWED, QUIET},
@@ -1237,7 +1242,7 @@ mod tests {
             ..footer_config()
         };
         let (mut mgr, buffer, _event_rx) = render_footer(config, width, true);
-        let defer = footer_text_rect(&buffer, &format!("{} defer", DEFER_INPUT.label));
+        let defer = footer_text_rect(&buffer, &format!("{} {DEFER_DESC}", key::DEFER_INPUT.label));
         let registry = footer_registry(&mut mgr);
         for x in defer.x..defer.right() {
             assert_eq!(

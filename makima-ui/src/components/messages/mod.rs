@@ -23,7 +23,7 @@ use super::{
 };
 use crate::animation::spinner_str;
 use crate::call_rows::is_drawn_by_tool;
-use crate::components::keybindings::key;
+use crate::components::keybindings;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::Selection;
@@ -56,8 +56,8 @@ use makima_agent::{
 };
 use makima_lua::SplashLines;
 use makima_lua::{
-    BodySink, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP,
-    WinView,
+    BodySink, BuiltinAction, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
+    WARM_TOOL_CAP, WinView,
 };
 
 use ratatui::Frame;
@@ -2814,13 +2814,12 @@ fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
             pp.to_owned(),
             theme::current().plan_path,
         )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} to open in editor ($VISUAL / $EDITOR)",
-                key::OPEN_EDITOR.label
-            ),
-            theme::current().tool_dim,
-        )));
+        if let Some(key) = keybindings::key_of(BuiltinAction::PlanEditor) {
+            lines.push(Line::from(Span::styled(
+                format!("{key} to open in editor ($VISUAL / $EDITOR)"),
+                theme::current().tool_dim,
+            )));
+        }
     }
     lines
 }

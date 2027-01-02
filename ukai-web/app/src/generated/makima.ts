@@ -431,7 +431,12 @@ export type KeyCode =
 
 export type KeyEvent = { code: KeyCode; ctrl?: boolean; alt?: boolean; shift?: boolean };
 
-export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string; wakes_agent?: boolean };
+export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string; wakes_agent?: boolean; rhs?: KeymapRhs };
+
+export type KeymapRhs =
+  | { type: "callback" }
+  | { type: "action"; action: BuiltinAction }
+  | { type: "released" };
 
 export type KeymapSnapshot = { entries: Array<KeymapEntry>; generation: number };
 
@@ -1108,7 +1113,20 @@ export type BuiltinAction =
   | "permission_menu"
   | "resume_auto_scroll"
   | "history_prev"
-  | "history_next";
+  | "history_next"
+  | "move_to_background"
+  | "scroll_half_up"
+  | "scroll_half_down"
+  | "scroll_top"
+  | "defer_input"
+  | "toggle_mode"
+  | "copy_prompt"
+  | "cut_prompt"
+  | "delete_word"
+  | "kill_line"
+  | "line_start"
+  | "line_end"
+  | "undo";
 
 export type Asker = { session_id?: MakimaId; agent: AgentId };
 

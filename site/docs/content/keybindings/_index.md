@@ -38,7 +38,10 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Shift+motion` | Select text |
 | `Ctrl+A` | Jump to start of line |
 | `Home` / `End` | Jump to start/end of line |
-| `Ctrl+U` / `Ctrl+D` | Scroll half page up / down |
+| `Ctrl+U` | Scroll half page up |
+| `Ctrl+D` | Scroll half page down |
+| `Ctrl+Y` | Copy the whole prompt |
+| `Ctrl+Shift+Y` | Cut the whole prompt |
 | `Ctrl+E` | Jump to end of line |
 | `Ctrl+G` | Scroll to top |
 | `Ctrl+Alt+G` | Scroll to bottom |
@@ -138,18 +141,59 @@ Child contexts inherit their parent's bindings and add their own.
 
 ## Overriding Keybindings
 
-Plugins and `init.lua` can rebind keys at runtime with `makima.keymap.set` and `makima.keymap.del`. The tables above are the built-in defaults. An override on the same key wins, unless a modal or overlay is open (help, plan form, permission prompt).
+The keys of the chat screen are named actions, and their defaults live in the same keymap that `makima.keymap.set` writes to. A mapping on the key of a default replaces it. A mapping to the name of an action moves the action there, and its old key does nothing anymore:
+
+```lua
+-- Copy the prompt with Alt+C. Ctrl+Y is free again.
+makima.keymap.set("n", "<M-c>", "copy_prompt")
+-- Switch the mode with Ctrl+G instead of Shift+Tab.
+makima.keymap.set("n", "<C-g>", "toggle_mode")
+-- Ctrl+Shift+Y does nothing at all.
+makima.keymap.del("n", "<C-S-y>")
+```
+
+`makima.keymap.del` on a key that a plugin bound gives the default back. On a key that no plugin bound, it takes the default away. The help window, the hints and `makima.keymap.chord` show the keys as they are bound now, and a hint whose action has no key is left out.
 
 Precedence, high to low:
 
 1. **Suspend** (`Ctrl+Z`, Unix). Always wins, non-remappable.
-2. **Modal and overlay keys.** An open modal or picker consumes its keys first, so they cannot be shadowed while open.
-3. **Lua overrides** from `makima.keymap.set`. Last set wins; binding the same key twice warns.
-4. **Built-in defaults.** An override on the same key shadows them; `makima.keymap.del` lifts the override so the default returns. Suspend is the only binding outside this layer, so every key is remappable except `Ctrl+Z`.
+2. **Modal and overlay keys.** An open modal or picker consumes its keys first, so they cannot be shadowed while open. While a plan waits for review, `plan_toggle` takes its key before plugin keymaps.
+3. **The keymap**: plugin mappings over the built-in defaults.
+4. **`Ctrl+C`** copies a selection, clears the prompt, stops or quits. It is not a named action, so it cannot move, but a mapping on it shadows it.
 
-Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot.
+Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot. The keys inside pickers, lists and forms stay as they are.
 
-The `/help` modal and the splash show default labels, not live overrides, but pressing the key still runs the override.
+### Actions
+
+The names that `makima.keymap.set`, `makima.keymap.chord` and `makima.ui.action` take, with their default keys. The actions that have no default key are listed on `makima.ui.action`.
+
+| Action | Default key |
+|--------|-------------|
+| `help` | `Ctrl+H` |
+| `search` | `Ctrl+F` |
+| `file_picker` | `Ctrl+S` |
+| `plan_editor` | `Ctrl+O` |
+| `plan_toggle` | `Ctrl+T` |
+| `tasks` | `Ctrl+X` |
+| `model_picker` | `Ctrl+M` |
+| `show_all_thinking` | `Alt+S` |
+| `collapse_all_thinking` | `Alt+H` |
+| `toggle_mode` | `Shift+Tab` |
+| `delete_word` | `Ctrl+W` |
+| `kill_line` | `Ctrl+K` |
+| `line_start` | `Ctrl+A` |
+| `line_end` | `Ctrl+E` |
+| `scroll_half_up` | `Ctrl+U` |
+| `scroll_half_down` | `Ctrl+D` |
+| `scroll_top` | `Ctrl+G` |
+| `resume_auto_scroll` | `Ctrl+Alt+G` |
+| `move_to_background` | `Ctrl+B` |
+| `pop_queue` | `Ctrl+Q` |
+| `edit_input` | `Alt+O` |
+| `undo` | `Alt+Z` |
+| `defer_input` | `Alt+M` |
+| `copy_prompt` | `Ctrl+Y` |
+| `cut_prompt` | `Ctrl+Shift+Y` |
 
 ### Recovering from a bad keymap
 
@@ -161,7 +205,7 @@ makima --no-plugins
 
 Skips user `init.lua` files (global and project) but keeps the Lua host and builtin plugins running, so tools still work. `permissions.toml`, custom commands, and env files load as usual.
 
-The default keymap lives in Rust, not Lua, so `--no-plugins` never drops it.
+The default keymap lives in Rust, not in a plugin, so `--no-plugins` never drops it.
 
 ## Shell and images
 

@@ -11,7 +11,7 @@ use crossterm::event::{
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
-use makima_lua::Split;
+use makima_lua::{KeymapRhs, Split};
 use makima_providers::ImageSource;
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -673,6 +673,7 @@ impl Open {
             }
             _ => {
                 let entries = self.surfaces.keymaps.entries.iter();
+                let entries = entries.filter(|entry| entry.rhs == KeymapRhs::Callback);
                 let entries = entries.map(|entry| {
                     let name = key_display(&KeyEvent::new(entry.key, entry.modifiers));
                     let label = if entry.desc.is_empty() {
@@ -683,17 +684,17 @@ impl Open {
                     choice(label, Some(name), entry.id.to_string())
                 });
                 let own = KEYBINDS.iter().filter(|own| own.platform.is_visible());
-                let own = own.map(|own| {
-                    let keys = match own.label.resolve() {
-                        ResolvedLabel::Single(key) => key.to_owned(),
+                let own = own.filter_map(|own| {
+                    let keys = match own.label.resolve()? {
+                        ResolvedLabel::Single(key) => key.into_owned(),
                         ResolvedLabel::Alt(one, other) => format!("{one} / {other}"),
                         ResolvedLabel::Multi(keys) => keys.join(" / "),
                     };
-                    Choice {
+                    Some(Choice {
                         label: own.description.to_owned(),
                         detail: Some(keys),
                         value: None,
-                    }
+                    })
                 });
                 (entries.chain(own).collect(), String::new())
             }

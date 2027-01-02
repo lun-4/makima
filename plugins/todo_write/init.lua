@@ -10,6 +10,10 @@ local STATUS_MARKERS = {
   cancelled = { "[x]", "todo_cancelled" },
 }
 
+local TOGGLE_KEY = "<C-t>"
+local TOGGLE_NAME = "todo_toggle"
+local HIDE_DESC = "to hide"
+
 local DESCRIPTION = [[Create or update a structured todo list to track tasks.
 
 **Use after EACH completed step!**
@@ -37,11 +41,21 @@ local function count_done(items)
 end
 
 local function update_hint(items)
-  makima.ui.set_status_hint({
-    { string.format(" %d/%d ", count_done(items), #items), "foreground" },
-    { "Ctrl+T", "keybind_key" },
-    { " ", "" },
-  })
+  local hint = { { string.format(" %d/%d ", count_done(items), #items), "foreground" } }
+  local key = makima.keymap.chord(TOGGLE_NAME)
+  if key then
+    hint[#hint + 1] = { key, "keybind_key" }
+    hint[#hint + 1] = { " ", "" }
+  end
+  makima.ui.set_status_hint(hint)
+end
+
+local function hide_footer()
+  local key = makima.keymap.chord(TOGGLE_NAME)
+  if key then
+    return { { key, HIDE_DESC } }
+  end
+  return {}
 end
 
 local function ensure_win(visible)
@@ -60,9 +74,7 @@ local function ensure_win(visible)
     border = "rounded",
     focus = false,
     visible = visible,
-    footer = {
-      { "Ctrl+T", "to hide" },
-    },
+    footer = hide_footer(),
   })
 end
 
@@ -185,7 +197,7 @@ local function toggle()
   end
 end
 
-makima.keymap.set("n", "<C-t>", toggle, { desc = "Toggle todo panel" })
+makima.keymap.set("n", TOGGLE_KEY, toggle, { desc = "Toggle todo panel", name = TOGGLE_NAME })
 
 makima.api.create_autocmd({ "TurnEnd", "SessionReset" }, {
   callback = function(ev)

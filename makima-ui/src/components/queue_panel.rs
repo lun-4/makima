@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 
 use crate::click::{ClickTarget, HitTarget};
-use crate::components::keybindings::key;
+use crate::components::keybindings;
 use crate::components::truncate;
 use crate::theme;
 
+use makima_lua::BuiltinAction;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -43,6 +44,7 @@ pub fn view(
         return Vec::new();
     }
     let content_width = area.width.saturating_sub(2) as usize;
+    let pop_key = keybindings::key_of(BuiltinAction::PopQueue);
     let lines: Vec<Line> = entries
         .iter()
         .enumerate()
@@ -57,8 +59,10 @@ pub fn view(
                 theme::current().queue_delete
             } else {
                 // The key takes the newest one.
-                if i + 1 == entries.len() {
-                    hint.extend([SEPARATOR, key::POP_QUEUE.label, POP_HINT]);
+                if i + 1 == entries.len()
+                    && let Some(pop_key) = pop_key.as_deref()
+                {
+                    hint.extend([SEPARATOR, pop_key, POP_HINT]);
                 }
                 Style::new().fg(entry.color)
             };

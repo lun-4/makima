@@ -5017,6 +5017,10 @@ end
 Key mappings, modeled after `vim.keymap`. If you have written a
 Neovim keymap plugin before, this will feel familiar.
 
+The built-in keys of the chat screen are in the same keymap: a
+mapping on one of their keys replaces it, and a mapping to the name of
+an action moves that action.
+
 ```lua
 makima.keymap.set("n", "<C-t>", function()
   print("hello")
@@ -5031,20 +5035,27 @@ end, { desc = "Say hello" })
 makima.keymap.set({mode}, {lhs}, {rhs}, {opts?})
 ```
 
-Bind a key to a Lua function, just like `vim.keymap.set`. Only
-normal mode (`"n"`) is supported right now. If {lhs} is already
-mapped, the old binding is replaced and a warning is logged.
+Bind a key to a Lua function or to a built-in action, just like
+`vim.keymap.set`. Only normal mode (`"n"`) is supported right now. If
+{lhs} is already mapped, the old binding is replaced and a warning is
+logged. A binding on the key of a built-in default replaces that default.
+
+With the name of an action of [`makima.ui.action`](#makima-ui-action) as
+{rhs}, the action moves to {lhs}: the key it had before does nothing
+anymore, and a text field does not get it either. An action has one key,
+so binding it again moves it again.
 
 Without control, shift is part of the character it types: `"<S-a>"` is
 `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
 `"!"` for Shift+1 on a US layout. With alt, only letters work this way:
-terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
+terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`. With
+control, `"<C-S-y>"` and `"<C-Y>"` are the same key.
 
 **Parameters:**
 
 - `{mode}` (`string`) Mode letter. Currently only `"n"` is accepted.
 - `{lhs}` (`string`) Key in Vim notation, e.g. `"<C-t>"`, `"<Space>"`, `"a"`.
-- `{rhs}` (`function`) Called as `rhs(nil, ctx)` when the key is pressed.
+- `{rhs}` (`function|string`) A function, called as `rhs(nil, ctx)` when the key is pressed, or the name of a built-in action.
 
   `ctx` is a trusted invocation-scoped LuaCtx, or nil if the host has no
 
@@ -5058,7 +5069,8 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
   the context does not extend its authority beyond the callback.
 
 - `{opts?}` (`table?`) Options:
-  - `desc` (`string`) short description shown in the keymap list.
+  - `desc` (`string`) short description, shown in the keybindings window.
+  - `name` (`string`) a name that `makima.keymap.chord` finds the key by, so a hint of the plugin shows the key the user left it.
   - `wakes_agent` (`boolean`) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
@@ -5069,6 +5081,8 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
 makima.keymap.set("n", "<C-t>", function()
   print("toggle!")
 end, { desc = "Toggle panel" })
+-- Copy the prompt with Alt+C, and leave Ctrl+Y to the terminal:
+makima.keymap.set("n", "<M-c>", "copy_prompt")
 ```
 
 ---
@@ -5079,8 +5093,10 @@ end, { desc = "Toggle panel" })
 makima.keymap.del({mode}, {lhs})
 ```
 
-Remove the mapping for {lhs} in {mode}. Does nothing if no mapping
-exists for that key.
+Remove the mapping for {lhs} in {mode}. A key that a plugin bound gets
+its built-in default back, if it has one. A key that no plugin bound
+loses its default, so `del` twice frees a key of both. The default comes
+back when the plugin that took it loads again.
 
 **Parameters:**
 
@@ -5092,7 +5108,36 @@ exists for that key.
 **Example:**
 
 ```lua
-makima.keymap.del("n", "<C-t>")
+-- Shift+Tab no longer switches the mode:
+makima.keymap.del("n", "<S-Tab>")
+```
+
+---
+
+### `makima.keymap.chord()` {#makima-keymap-chord}
+
+```lua
+makima.keymap.chord({action})
+```
+
+The key that runs {action} now, as a user reads it, such as `"Ctrl+X"`.
+{action} is the name of a built-in action (see
+[`makima.ui.action`](#makima-ui-action)) or the `name` a plugin gave its
+keymap. Use it for hints, so they follow what the user bound.
+
+**Parameters:**
+
+- `{action}` (`string`) Action name, e.g. `"tasks"`.
+
+**Returns:** string|nil The key, or nil when nothing runs the action.
+
+**Example:**
+
+```lua
+local key = makima.keymap.chord("tasks")
+if key then
+  print(key .. " to see tasks")
+end
 ```
 
 
@@ -8695,10 +8740,23 @@ Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
 `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
-`"history_prev"`, `"history_next"`. The thinking actions affect the
-focused chat's transcript. The history actions replace the input with the
-prompt sent before or after the one it shows, like the up and down arrows
-from the first and last line.
+`"history_prev"`, `"history_next"`, `"move_to_background"`,
+`"scroll_half_up"`, `"scroll_half_down"`, `"scroll_top"`,
+`"defer_input"`, `"toggle_mode"`, `"copy_prompt"`, `"cut_prompt"`,
+`"delete_word"`, `"kill_line"`, `"line_start"`, `"line_end"`, `"undo"`.
+The thinking actions affect the focused chat's transcript. The history
+actions replace the input with the prompt sent before or after the one it
+shows, like the up and down arrows from the first and last line.
+
+`copy_prompt` puts the whole prompt on the clipboard, wherever the cursor
+is. `cut_prompt` does the same and then empties the prompt, but only when
+the copy worked, so nothing is lost. Both do nothing on an empty prompt.
+`toggle_mode` switches between the modes, as Shift+Tab does. The editing
+actions (`delete_word` to `undo`) act on the prompt.
+
+Most actions have a default key. To move one to another key, bind its
+name with `makima.keymap.set`, and read its key with
+`makima.keymap.chord`.
 
 The menu actions open the menu next to `opts.anchor`, one of your
 `makima.ui.bar` items. When that item is not on screen, or you name

@@ -1,12 +1,15 @@
 use super::*;
 use crate::BarSpanKind;
 use crate::api::agent::create_agent_table;
+use crate::api::keymap::Bound;
+use crate::api::util::command::BuiltinAction;
 use crate::api::util::command::WinCommand;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
 use crate::test_support::{PluginHostTestExt, on_worker, run_command};
+use crossterm::event::{KeyCode, KeyModifiers};
 use futures_lite::future::poll_once;
 use makima_agent::paths::home_path;
 use makima_agent::permissions::PermissionManager;
@@ -1567,6 +1570,62 @@ fn keymap_deletion_is_transactional_across_owners() {
 
     host.load_source("user", r#"makima.keymap.del("n", "<C-p>")"#)
         .unwrap();
+    assert!(host.keymap_reader().load().entries.is_empty());
+}
+
+/// Loads {init} as the user's plugin, then asserts in another plugin that
+/// `makima.keymap.chord(action)` is {expected}, or nil.
+fn chord_after(init: &str, action: &str, expected: Option<&str>) -> PluginHost {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source("user", init).unwrap();
+    let expected = expected.map_or_else(|| "nil".to_owned(), |key| format!("{key:?}"));
+    host.load_source(
+        "probe",
+        &format!(
+            r#"local key = makima.keymap.chord("{action}")
+            assert(key == {expected}, tostring(key))"#
+        ),
+    )
+    .unwrap();
+    host
+}
+
+#[test_case("", "copy_prompt", Some("Ctrl+Y") ; "default")]
+#[test_case(r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#, "copy_prompt", Some("Alt+C") ; "moved")]
+#[test_case(r#"makima.keymap.set("n", "<C-y>", function() end)"#, "copy_prompt", None ; "replaced")]
+#[test_case(r#"makima.keymap.del("n", "<C-S-y>")"#, "cut_prompt", None ; "released")]
+#[test_case(r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#, "todo_toggle", Some("Ctrl+T") ; "named_keymap")]
+#[test_case("", "no_such_action", None ; "unknown")]
+fn chord_names_the_key_of_an_action(init: &str, action: &str, expected: Option<&str>) {
+    chord_after(init, action, expected);
+}
+
+#[test]
+fn a_keymap_to_an_action_moves_it_off_its_default_key() {
+    let host = chord_after(
+        r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#,
+        "copy_prompt",
+        Some("Alt+C"),
+    );
+    let keymaps = host.keymap_reader().load();
+    assert_eq!(
+        keymaps.bound(KeyCode::Char('c'), KeyModifiers::ALT),
+        Some(Bound::Action(BuiltinAction::CopyPrompt))
+    );
+    assert_eq!(
+        keymaps.bound(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        None
+    );
+}
+
+#[test]
+fn a_keymap_to_an_unknown_action_fails_to_load() {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let loaded = host.load_source(
+        "user",
+        r#"makima.keymap.set("n", "<M-c>", "copy_everything")"#,
+    );
+    assert!(loaded.is_err());
     assert!(host.keymap_reader().load().entries.is_empty());
 }
 

@@ -45,6 +45,19 @@ pub enum BuiltinAction {
     ResumeAutoScroll,
     HistoryPrev,
     HistoryNext,
+    MoveToBackground,
+    ScrollHalfUp,
+    ScrollHalfDown,
+    ScrollTop,
+    DeferInput,
+    ToggleMode,
+    CopyPrompt,
+    CutPrompt,
+    DeleteWord,
+    KillLine,
+    LineStart,
+    LineEnd,
+    Undo,
 }
 
 /// The agent that a plugin asked for, when one did. What it opens belongs to

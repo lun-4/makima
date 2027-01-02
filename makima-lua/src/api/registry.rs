@@ -205,7 +205,12 @@ impl PluginRegistrations {
             commands.into_values().flat_map(CommandEntry::into_keys),
         );
         let (bindings, _) = self.keymaps.lock_unpoisoned().drain();
-        release_keys(lua, bindings.into_iter().map(|binding| binding.callback));
+        release_keys(
+            lua,
+            bindings
+                .into_iter()
+                .filter_map(|binding| binding.rhs.into_callback()),
+        );
         release_keys(lua, self.timers.lock_unpoisoned().discard_candidate());
         let prompts = std::mem::take(&mut *self.prompts.lock_unpoisoned());
         release_keys(
@@ -266,19 +271,17 @@ impl PluginRegistrations {
         }
     }
 
-    fn commit_keymaps(&self, lua: &Lua, plugin: &str) {
+    fn commit_keymaps(&self, lua: &Lua, plugin: &Arc<str>) {
         let (candidate, deletions) = self.keymaps.lock_unpoisoned().drain();
         let mut old_callbacks = Vec::new();
         if let Some(mut live) = lua.app_data_mut::<KeymapStore>() {
             old_callbacks.extend(live.clear_plugin(plugin));
-            for (key, modifiers) in deletions {
-                old_callbacks.extend(live.del(key, modifiers));
+            for chord in deletions {
+                old_callbacks.extend(live.del(chord, plugin));
             }
-            old_callbacks.extend(
-                candidate
-                    .into_iter()
-                    .filter_map(|binding| live.insert_stored(binding)),
-            );
+            for binding in candidate {
+                old_callbacks.extend(live.set(binding));
+            }
         }
         crate::api::keymap::publish_keymap_snapshot(lua);
         release_keys(lua, old_callbacks);

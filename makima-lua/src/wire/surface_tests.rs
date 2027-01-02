@@ -15,7 +15,7 @@ use makima_protocol::method::{BAR, COMMANDS_LIST, HINTS, KEYMAPS, MODES_LIST, TO
 use test_case::test_case;
 
 use super::*;
-use crate::api::keymap::KeymapWriter;
+use crate::api::keymap::{KeymapRhs, KeymapWriter};
 use crate::api::ui::bar::BarWriter;
 use crate::api::ui::toast::ToastWriter;
 use crate::api::util::command::{HintEntries, HintWriter};
@@ -166,6 +166,7 @@ fn keymaps(desc: &str) -> Vec<KeymapEntry> {
         plugin: PLUGIN.into(),
         id,
         wakes_agent: id == 1,
+        rhs: KeymapRhs::Callback,
     })
     .collect()
 }

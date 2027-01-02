@@ -19,8 +19,12 @@ local TOOL_CTX = {
   end,
 }
 
+local TOGGLE_NAME = "todo_toggle"
+local MOVED_KEY = "Alt+T"
+
 local panel = {}
 local hint, tool, toggle
+local keys = { [TOGGLE_NAME] = MOVED_KEY }
 local autocmds = {}
 
 makima.ui.buf = function()
@@ -59,6 +63,9 @@ end
 makima.keymap.set = function(_, _, fn)
   toggle = fn
 end
+makima.keymap.chord = function(name)
+  return keys[name]
+end
 makima.api.create_autocmd = function(events, spec)
   for _, event in ipairs(type(events) == "table" and events or { events }) do
     autocmds[event] = spec.callback
@@ -95,6 +102,18 @@ case("first_write_pops_the_panel_and_later_writes_update_it_in_place", function(
   eq(panel.visible, false, "only the first write of a turn pops the panel")
   same(panel.lines[3], { { "[x] ship", "todo_cancelled" } })
   eq(hint[1][1], " 2/3 ")
+end)
+
+case("the_hint_names_the_key_of_the_toggle_or_none", function()
+  end_turn()
+  write(TODOS)
+  toggle()
+  eq(hint[2][1], MOVED_KEY)
+  keys[TOGGLE_NAME] = nil
+  toggle()
+  toggle()
+  eq(#hint, 1, "a toggle without a key shows only the progress")
+  keys[TOGGLE_NAME] = MOVED_KEY
 end)
 
 case("an_empty_list_clears_and_hides_the_panel", function()

@@ -1,7 +1,13 @@
+use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use makima_lua::{Bound, BuiltinAction, KeymapSnapshot, canonical_key, chord_label};
+use std::borrow::Cow;
 use std::fmt::Write;
+use std::sync::{Arc, LazyLock};
 use strum::EnumIter;
 use unicode_width::UnicodeWidthStr;
+
+static LIVE: LazyLock<ArcSwap<KeymapSnapshot>> = LazyLock::new(ArcSwap::default);
 
 macro_rules! mod_key {
     ($suffix:expr) => {
@@ -112,7 +118,6 @@ impl Bind {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub const fn to_key_event(self) -> KeyEvent {
         KeyEvent {
             code: self.code,
@@ -150,7 +155,6 @@ pub mod key {
     pub const MODEL_PICKER: Bind = ctrl_bind!('m');
     pub const REFRESH: Bind = ctrl_bind!('r');
     pub const SUSPEND: Bind = ctrl_bind!('z');
-    pub const DELETE: Bind = ctrl_bind!('d');
     pub const KILL_LINE: Bind = ctrl_bind!('k');
     pub const LINE_START: Bind = ctrl_bind!('a');
     pub const LINE_END: Bind = ctrl_bind!('e');
@@ -186,6 +190,40 @@ pub mod key {
         modifiers: KeyModifiers::ALT,
         label: "Alt+Z",
     };
+}
+
+/// Follows the keymap of the session on screen, which hints and the keys of
+/// forms read, like [`crate::theme::current`].
+pub fn follow(keymap: Arc<KeymapSnapshot>) {
+    LIVE.store(keymap);
+}
+
+pub fn live() -> Arc<KeymapSnapshot> {
+    LIVE.load_full()
+}
+
+/// What {key} runs on the chat screen.
+pub fn bound(key: KeyEvent) -> Option<Bound> {
+    LIVE.load().bound(key.code, key.modifiers)
+}
+
+/// What {key} runs when no plugin can run anything.
+pub fn default_bound(key: KeyEvent) -> Option<Bound> {
+    KeymapSnapshot::default().bound(key.code, key.modifiers)
+}
+
+pub fn is_key_of(action: BuiltinAction, key: KeyEvent) -> bool {
+    LIVE.load().chord(action) == Some(canonical_key(key.code, key.modifiers))
+}
+
+/// The key of {action} as a hint names it, or none when it has none.
+pub fn key_of(action: BuiltinAction) -> Option<String> {
+    LIVE.load().chord(action).map(chord_label)
+}
+
+/// The default key of {action}, whatever a plugin bound.
+pub fn default_key_of(action: BuiltinAction) -> Option<String> {
+    KeymapSnapshot::default().chord(action).map(chord_label)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
@@ -255,6 +293,8 @@ impl Platform {
 
 #[derive(Debug, Clone, Copy)]
 pub enum KeyLabel {
+    /// The key that runs the action now.
+    Action(BuiltinAction),
     Single(&'static str),
     Alt(&'static str, &'static str),
     /// Alt on Mac, Single (first) on other platforms
@@ -265,20 +305,20 @@ pub enum KeyLabel {
 
 pub const ALT_SEP: &str = " / ";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ResolvedLabel {
-    Single(&'static str),
+    Single(Cow<'static, str>),
     Alt(&'static str, &'static str),
     Multi(&'static [&'static str]),
 }
 
 impl ResolvedLabel {
-    pub fn display_width(self) -> usize {
+    pub fn display_width(&self) -> usize {
         match self {
-            Self::Single(s) => UnicodeWidthStr::width(s),
+            Self::Single(s) => UnicodeWidthStr::width(s.as_ref()),
             Self::Alt(a, b) => {
                 let sep_w = UnicodeWidthStr::width(ALT_SEP);
-                UnicodeWidthStr::width(a) + sep_w + UnicodeWidthStr::width(b)
+                UnicodeWidthStr::width(*a) + sep_w + UnicodeWidthStr::width(*b)
             }
             Self::Multi(keys) => {
                 let sep_w = UnicodeWidthStr::width(ALT_SEP);
@@ -292,15 +332,17 @@ impl ResolvedLabel {
 }
 
 impl KeyLabel {
-    pub fn resolve(self) -> ResolvedLabel {
-        match self {
-            Self::Single(s) => ResolvedLabel::Single(s),
+    /// None for an action that has no key.
+    pub fn resolve(self) -> Option<ResolvedLabel> {
+        Some(match self {
+            Self::Action(action) => ResolvedLabel::Single(key_of(action)?.into()),
+            Self::Single(s) => ResolvedLabel::Single(s.into()),
             Self::Alt(a, b) => ResolvedLabel::Alt(a, b),
             Self::MacAlt(a, b) => {
                 if cfg!(target_os = "macos") {
                     ResolvedLabel::Alt(a, b)
                 } else {
-                    ResolvedLabel::Single(a)
+                    ResolvedLabel::Single(a.into())
                 }
             }
             Self::MacMulti(normal, mac) => {
@@ -310,13 +352,13 @@ impl KeyLabel {
                     ResolvedLabel::Multi(normal)
                 }
             }
-        }
+        })
     }
 
     #[cfg(test)]
     fn flat_str(&self) -> String {
-        match self.resolve() {
-            ResolvedLabel::Single(s) => s.to_string(),
+        match self.resolve().expect("every default has a key") {
+            ResolvedLabel::Single(s) => s.into_owned(),
             ResolvedLabel::Alt(a, b) => format!("{a}/{b}"),
             ResolvedLabel::Multi(keys) => keys.join("/"),
         }
@@ -338,55 +380,55 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::HELP.label),
+        label: KeyLabel::Action(BuiltinAction::Help),
         description: "Show keybindings",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::SEARCH.label),
+        label: KeyLabel::Action(BuiltinAction::Search),
         description: "Search messages",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::FILE_PICKER.label),
+        label: KeyLabel::Action(BuiltinAction::FilePicker),
         description: "File picker",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::OPEN_EDITOR.label),
+        label: KeyLabel::Action(BuiltinAction::PlanEditor),
         description: "Open plan in editor",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::PLAN_TOGGLE.label),
+        label: KeyLabel::Action(BuiltinAction::PlanToggle),
         description: "Toggle plan panel",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::TASKS.label),
+        label: KeyLabel::Action(BuiltinAction::Tasks),
         description: "Open tasks",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::MODEL_PICKER.label),
+        label: KeyLabel::Action(BuiltinAction::ModelPicker),
         description: "Model picker",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::SHOW_ALL_THINKING.label),
+        label: KeyLabel::Action(BuiltinAction::ShowAllThinking),
         description: "Show all thinking",
         context: KeybindContext::General,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::COLLAPSE_ALL_THINKING.label),
+        label: KeyLabel::Action(BuiltinAction::CollapseAllThinking),
         description: "Collapse all thinking",
         context: KeybindContext::General,
         platform: Platform::All,
@@ -413,7 +455,7 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single("Shift+Tab"),
+        label: KeyLabel::Action(BuiltinAction::ToggleMode),
         description: "Toggle mode",
         context: KeybindContext::Editing,
         platform: Platform::All,
@@ -425,7 +467,7 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::MacAlt(key::DELETE_WORD.label, "⌥⌫"),
+        label: KeyLabel::Action(BuiltinAction::DeleteWord),
         description: "Delete word backward",
         context: KeybindContext::Editing,
         platform: Platform::All,
@@ -449,13 +491,13 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::MacOnly,
     },
     Keybind {
-        label: KeyLabel::Single(key::KILL_LINE.label),
+        label: KeyLabel::Action(BuiltinAction::KillLine),
         description: "Delete to end of line",
         context: KeybindContext::Editing,
         platform: Platform::MacOnly,
     },
     Keybind {
-        label: KeyLabel::Single(key::LINE_START.label),
+        label: KeyLabel::Action(BuiltinAction::LineStart),
         description: "Jump to start of line",
         context: KeybindContext::Editing,
         platform: Platform::All,
@@ -467,55 +509,73 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Alt(key::SCROLL_HALF_UP.label, key::SCROLL_HALF_DOWN.label),
-        description: "Scroll half page up / down",
+        label: KeyLabel::Action(BuiltinAction::ScrollHalfUp),
+        description: "Scroll half page up",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::LINE_END.label),
+        label: KeyLabel::Action(BuiltinAction::ScrollHalfDown),
+        description: "Scroll half page down",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Action(BuiltinAction::CopyPrompt),
+        description: "Copy the whole prompt",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Action(BuiltinAction::CutPrompt),
+        description: "Cut the whole prompt",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Action(BuiltinAction::LineEnd),
         description: "Jump to end of line",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::SCROLL_TOP.label),
+        label: KeyLabel::Action(BuiltinAction::ScrollTop),
         description: "Scroll to top",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::SCROLL_BOTTOM.label),
+        label: KeyLabel::Action(BuiltinAction::ResumeAutoScroll),
         description: "Scroll to bottom",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::BACKGROUND.label),
+        label: KeyLabel::Action(BuiltinAction::MoveToBackground),
         description: "Move the running tool call to the background",
         context: KeybindContext::Streaming,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::POP_QUEUE.label),
+        label: KeyLabel::Action(BuiltinAction::PopQueue),
         description: "Pop queue",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::EDIT_INPUT.label),
+        label: KeyLabel::Action(BuiltinAction::EditInput),
         description: "Edit input in external editor",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::UNDO.label),
+        label: KeyLabel::Action(BuiltinAction::Undo),
         description: "Undo the last edit, clear or recall",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::DEFER_INPUT.label),
+        label: KeyLabel::Action(BuiltinAction::DeferInput),
         description: "Defer an input prompt, press again to restore",
         context: KeybindContext::General,
         platform: Platform::All,
@@ -551,13 +611,13 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::OPEN_EDITOR.label),
+        label: KeyLabel::Action(BuiltinAction::PlanEditor),
         description: "Edit plan",
         context: KeybindContext::FormInput,
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single(key::MODEL_PICKER.label),
+        label: KeyLabel::Action(BuiltinAction::ModelPicker),
         description: "Choose implementation model",
         context: KeybindContext::FormInput,
         platform: Platform::All,
@@ -744,6 +804,37 @@ mod tests {
         assert!(bind.matches(exact));
         assert!(!bind.matches(extra), "extra modifiers should not match");
         assert!(!bind.matches(wrong), "wrong modifier should not match");
+    }
+
+    #[test_case(key::HELP, BuiltinAction::Help ; "help")]
+    #[test_case(key::SEARCH, BuiltinAction::Search ; "search")]
+    #[test_case(key::FILE_PICKER, BuiltinAction::FilePicker ; "file_picker")]
+    #[test_case(key::OPEN_EDITOR, BuiltinAction::PlanEditor ; "plan_editor")]
+    #[test_case(key::PLAN_TOGGLE, BuiltinAction::PlanToggle ; "plan_toggle")]
+    #[test_case(key::TASKS, BuiltinAction::Tasks ; "tasks")]
+    #[test_case(key::MODEL_PICKER, BuiltinAction::ModelPicker ; "model_picker")]
+    #[test_case(key::SHOW_ALL_THINKING, BuiltinAction::ShowAllThinking ; "show_all_thinking")]
+    #[test_case(key::COLLAPSE_ALL_THINKING, BuiltinAction::CollapseAllThinking ; "collapse_all_thinking")]
+    #[test_case(key::DELETE_WORD, BuiltinAction::DeleteWord ; "delete_word")]
+    #[test_case(key::KILL_LINE, BuiltinAction::KillLine ; "kill_line")]
+    #[test_case(key::LINE_START, BuiltinAction::LineStart ; "line_start")]
+    #[test_case(key::LINE_END, BuiltinAction::LineEnd ; "line_end")]
+    #[test_case(key::SCROLL_HALF_UP, BuiltinAction::ScrollHalfUp ; "scroll_half_up")]
+    #[test_case(key::SCROLL_HALF_DOWN, BuiltinAction::ScrollHalfDown ; "scroll_half_down")]
+    #[test_case(key::SCROLL_TOP, BuiltinAction::ScrollTop ; "scroll_top")]
+    #[test_case(key::SCROLL_BOTTOM, BuiltinAction::ResumeAutoScroll ; "scroll_bottom")]
+    #[test_case(key::BACKGROUND, BuiltinAction::MoveToBackground ; "move_to_background")]
+    #[test_case(key::POP_QUEUE, BuiltinAction::PopQueue ; "pop_queue")]
+    #[test_case(key::EDIT_INPUT, BuiltinAction::EditInput ; "edit_input")]
+    #[test_case(key::UNDO, BuiltinAction::Undo ; "undo")]
+    #[test_case(key::DEFER_INPUT, BuiltinAction::DeferInput ; "defer_input")]
+    fn bind_is_the_default_key_of_its_action(bind: Bind, action: BuiltinAction) {
+        let defaults = KeymapSnapshot::default();
+        assert_eq!(
+            defaults.chord(action),
+            Some(canonical_key(bind.code, bind.modifiers))
+        );
+        assert_eq!(default_key_of(action).as_deref(), Some(bind.label));
     }
 
     #[test]

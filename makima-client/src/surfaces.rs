@@ -1607,7 +1607,9 @@ mod tests {
         buffer::{BufferDiff, BufferSnapshot, BufferUpdate, Line, Span, Splice, Style},
         command::{FrontendParams, FrontendRequest},
         hello::ClientId,
-        key::{KeyCode, KeyEvent, KeymapEntry, KeymapPress, KeymapSnapshot, KeymapTarget},
+        key::{
+            KeyCode, KeyEvent, KeymapEntry, KeymapPress, KeymapRhs, KeymapSnapshot, KeymapTarget,
+        },
         splash::{SplashShow, SplashTaken, SplashUpdate},
         status::{
             BarClick, BarEntry, BarItem, BarRow, BarScope, BarSide, BarSnapshot, HintEntry,
@@ -2447,6 +2449,7 @@ mod tests {
             desc: "Says so".to_owned(),
             plugin: "mine".to_owned(),
             wakes_agent: false,
+            rhs: KeymapRhs::Callback,
         };
         let keymaps = KeymapSnapshot {
             entries: vec![
