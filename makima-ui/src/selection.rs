@@ -352,6 +352,14 @@ impl LineBreaks {
         }
     }
 
+    /// With a space put back before each of {rows}, which wrapped after one.
+    pub fn with_word_wraps(mut self, rows: impl Iterator<Item = u32>) -> Self {
+        if let Self::Bitmap { word_wraps, .. } = &mut self {
+            rows.for_each(|row| set_bit(word_wraps, row));
+        }
+        self
+    }
+
     pub fn from_lines(lines: &[Line<'_>], width: u16) -> Self {
         if width == 0 {
             return Self::EveryRow;

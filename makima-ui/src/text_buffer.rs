@@ -287,6 +287,60 @@ impl TextBuffer {
         (around != char).then_some(around)
     }
 
+    /// The chars of the marker on line {y} that char {x} lies inside of, where
+    /// no cursor may rest.
+    fn marker_over(&self, y: usize, x: usize) -> Option<Range<usize>> {
+        if self.images.is_empty() {
+            return None;
+        }
+        let line = &self.lines[y];
+        let at = Self::char_to_byte(line, x);
+        let (bytes, _) = markers(line, self.images.len())
+            .find(|(bytes, _)| bytes.start < at && at < bytes.end)?;
+        let start = Self::byte_to_char(line, bytes.start);
+        Some(start..start + bytes.len())
+    }
+
+    /// Char {x} of line {y}, or the nearer end of the marker it lies inside of.
+    fn beside_markers(&self, y: usize, x: usize) -> usize {
+        self.marker_over(y, x)
+            .map_or(x, |marker| match x - marker.start <= marker.end - x {
+                true => marker.start,
+                false => marker.end,
+            })
+    }
+
+    /// Char {x} of line {y}, or the nearer end of the marker it lies inside of
+    /// that is on the drawn row {row}, else its other end. Where the row
+    /// {wraps_on}, its end is the start of the next row.
+    pub fn beside_markers_on_row(
+        &self,
+        y: usize,
+        x: usize,
+        row: &Range<usize>,
+        wraps_on: bool,
+    ) -> usize {
+        let Some(marker) = self.marker_over(y, x) else {
+            return x;
+        };
+        let is_on_row = |edge: usize| row.contains(&edge) || (!wraps_on && edge == row.end);
+        match self.beside_markers(y, x) {
+            nearer if is_on_row(nearer) => nearer,
+            nearer if nearer == marker.start => marker.end,
+            _ => marker.start,
+        }
+    }
+
+    /// Char {x} of the cursor's line, or the end of the marker it lies inside
+    /// of that a motion {forward} reaches first.
+    fn past_marker(&self, x: usize, forward: bool) -> usize {
+        self.marker_over(self.cursor_y, x)
+            .map_or(x, |marker| match forward {
+                true => marker.end,
+                false => marker.start,
+            })
+    }
+
     /// Moves whenever the text does, so a reader tells a stale layout from a
     /// current one without comparing the text.
     pub fn version(&self) -> u64 {
@@ -437,7 +491,7 @@ impl TextBuffer {
     }
 
     pub fn x(&self) -> usize {
-        self.raw_x.min(self.current_line_len())
+        self.beside_markers(self.cursor_y, self.raw_x.min(self.current_line_len()))
     }
 
     pub fn y(&self) -> usize {
@@ -462,11 +516,14 @@ impl TextBuffer {
 
     fn clamped(&self, (line, x): (usize, usize)) -> (usize, usize) {
         let line = line.min(self.lines.len() - 1);
-        (line, x.min(self.lines[line].chars().count()))
+        (
+            line,
+            self.beside_markers(line, x.min(self.lines[line].chars().count())),
+        )
     }
 
     /// The ordered ends of the selection, `None` when it is empty.
-    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
         let anchor = self.clamped(self.anchor?);
         let cursor = self.position();
         (anchor != cursor).then(|| {
@@ -576,9 +633,10 @@ impl TextBuffer {
 
     pub fn push_char(&mut self, c: char) {
         self.delete_selection();
-        let bx = self.byte_x();
+        let x = self.x();
+        let bx = Self::char_to_byte(self.current_line(), x);
         self.lines[self.cursor_y].insert(bx, c);
-        self.raw_x = self.x() + 1;
+        self.raw_x = x + 1;
         self.touch_line(self.cursor_y);
     }
 
@@ -591,9 +649,10 @@ impl TextBuffer {
                 self.split_line();
             }
             if !chunk.is_empty() {
-                let bx = self.byte_x();
+                let x = self.x();
+                let bx = Self::char_to_byte(self.current_line(), x);
                 self.lines[self.cursor_y].insert_str(bx, chunk);
-                self.raw_x = self.x() + chunk.chars().count();
+                self.raw_x = x + chunk.chars().count();
             }
         }
         self.touch_span(first, self.cursor_y);
@@ -771,7 +830,7 @@ impl TextBuffer {
             self.wrap_to_prev_line();
             return;
         }
-        self.raw_x = self.find_prev_word_boundary(x);
+        self.raw_x = self.past_marker(self.find_prev_word_boundary(x), false);
     }
 
     pub fn move_word_right(&mut self) {
@@ -780,13 +839,13 @@ impl TextBuffer {
             self.wrap_to_next_line();
             return;
         }
-        self.raw_x = self.find_next_word_boundary(x);
+        self.raw_x = self.past_marker(self.find_next_word_boundary(x), true);
     }
 
     pub fn move_left(&mut self) {
         let x = self.x();
         if x > 0 {
-            self.raw_x = x - 1;
+            self.raw_x = self.past_marker(x - 1, false);
         } else {
             self.wrap_to_prev_line();
         }
@@ -795,7 +854,7 @@ impl TextBuffer {
     pub fn move_right(&mut self) {
         let x = self.x();
         if x < self.current_line_len() {
-            self.raw_x = x + 1;
+            self.raw_x = self.past_marker(x + 1, true);
         } else {
             self.wrap_to_next_line();
         }
@@ -1585,8 +1644,6 @@ mod tests {
 
     #[test_case(KeyCode::Backspace, 11 ; "backspace_behind_it")]
     #[test_case(KeyCode::Delete, 2 ; "delete_before_it")]
-    #[test_case(KeyCode::Backspace, 6 ; "backspace_inside_it")]
-    #[test_case(KeyCode::Delete, 6 ; "delete_inside_it")]
     fn a_marker_goes_as_a_whole_with_its_image(code: KeyCode, x: usize) {
         let mut buf = two_images();
         buf.set_cursor(0, x);
@@ -1605,13 +1662,56 @@ mod tests {
         assert_eq!(buf.images(), [image("first"), image("second")]);
     }
 
-    #[test]
-    fn a_marker_that_is_edited_is_no_marker() {
+    #[test_case(0, 5, 2 ; "near_its_start")]
+    #[test_case(0, 8, 11 ; "near_its_end")]
+    #[test_case(1, 6, 2 ; "from_the_line_above")]
+    fn the_cursor_never_rests_inside_a_marker(y: usize, x: usize, expected: usize) {
+        let images = vec![image("first"), image("second")];
+        let text = "a [Image 1] b [Image 2]\nsome words";
+        let mut buf = TextBuffer::with_images(text.into(), images);
+        buf.set_cursor(y, x);
+        buf.move_up();
+        assert_eq!((buf.y(), buf.x()), (0, expected));
+    }
+
+    #[test_case(plain(KeyCode::Right), 2, 11 ; "right_over_it")]
+    #[test_case(plain(KeyCode::Left), 11, 2 ; "left_over_it")]
+    #[test_case(ctrl(KeyCode::Right), 2, 11 ; "word_right_over_it")]
+    #[test_case(alt(KeyCode::Left), 12, 2 ; "word_left_over_it")]
+    fn a_motion_steps_over_a_marker_as_a_whole(key: KeyEvent, from: usize, to: usize) {
         let mut buf = two_images();
-        buf.set_cursor(0, 5);
+        buf.set_cursor(0, from);
+        buf.handle_key(key);
+        assert_eq!(buf.x(), to);
+    }
+
+    #[test_case(5, "a x[Image 1] b [Image 2]" ; "near_its_start")]
+    #[test_case(8, "a [Image 1]x b [Image 2]" ; "near_its_end")]
+    fn typing_where_a_marker_is_goes_beside_it(x: usize, expected: &str) {
+        let mut buf = two_images();
+        buf.set_cursor(0, x);
         buf.handle_key(plain(KeyCode::Char('x')));
-        assert_eq!(buf.value(), "a [Imxage 1] b [Image 1]");
-        assert_eq!(buf.images(), [image("second")]);
+        assert_eq!(buf.value(), expected);
+        assert_eq!(buf.images(), [image("first"), image("second")]);
+    }
+
+    #[test]
+    fn typing_that_completes_a_marker_leaves_the_cursor_behind_it() {
+        let mut buf = TextBuffer::with_images("[Imag 1] cd [Image 1]".into(), vec![image("only")]);
+        buf.set_cursor(0, "[Imag".len());
+        buf.handle_key(plain(KeyCode::Char('e')));
+        assert_eq!(buf.value(), "[Image 1] cd [Image 1]");
+        assert_eq!(buf.x(), "[Image 1]".len());
+    }
+
+    #[test]
+    fn a_selection_takes_a_marker_whole_or_not_at_all() {
+        let mut buf = two_images();
+        buf.set_cursor(0, 0);
+        buf.set_cursor_extending(0, 5);
+        buf.handle_key(plain(KeyCode::Backspace));
+        assert_eq!(buf.value(), "[Image 1] b [Image 2]");
+        assert_eq!(buf.images().len(), 2);
     }
 
     #[test]

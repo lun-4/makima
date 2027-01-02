@@ -8,7 +8,7 @@ use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
 use crate::text_buffer::markers::{
-    commands_first, marker, replace_markers, with_all_markers, without_markers,
+    commands_first, marker, markers, replace_markers, with_all_markers, without_markers,
     without_markers_beyond,
 };
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
@@ -401,17 +401,25 @@ impl InputBox {
     /// {text} with a space before or after it where it would touch a word at
     /// the cursor.
     fn spaced(&self, text: &str) -> String {
-        let line = &self.buffer.lines()[self.buffer.y()];
-        let bx = TextBuffer::char_to_byte(line, self.buffer.x());
+        let cursor = (self.buffer.y(), self.buffer.x());
+        let (start, end) = self.buffer.selection().unwrap_or((cursor, cursor));
+        let before = &self.buffer.lines()[start.0];
+        let before = &before[..TextBuffer::char_to_byte(before, start.1)];
+        let after = &self.buffer.lines()[end.0];
+        let after = &after[TextBuffer::char_to_byte(after, end.1)..];
 
-        let char_before = line[..bx].chars().next_back();
-        let char_after = line[bx..].chars().next();
+        let char_before = before.chars().next_back();
+        let char_after = after.chars().next();
 
         let is_word_boundary =
             |c: char| -> bool { c.is_alphanumeric() || c == '_' || ")]}>".contains(c) };
 
         let needs_leading = char_before.is_some_and(is_word_boundary) && !text.starts_with(' ');
-        let needs_trailing = char_after.is_some_and(is_word_boundary) && !text.ends_with(' ');
+        let marker_after = markers(after, self.buffer.images().len())
+            .next()
+            .is_some_and(|(marker, _)| marker.start == 0);
+        let needs_trailing =
+            (char_after.is_some_and(is_word_boundary) || marker_after) && !text.ends_with(' ');
 
         if !needs_leading && !needs_trailing {
             return text.to_owned();
@@ -488,8 +496,22 @@ impl InputBox {
         Some(text)
     }
 
+    /// Where a copy starts a line, and where it puts back the space that a
+    /// row wrapped after.
     pub fn line_breaks(&self, content_width: u16) -> LineBreaks {
-        LineBreaks::from_heights(self.layout(content_width).heights())
+        let layout = self.layout(content_width);
+        let after_space = layout
+            .rows_from(&self.buffer, 0)
+            .enumerate()
+            .filter(|(_, row)| row.index > 0 && self.wraps_after_space(row))
+            .map(|(number, _)| number as u32);
+        LineBreaks::from_heights(layout.heights()).with_word_wraps(after_space)
+    }
+
+    fn wraps_after_space(&self, row: &Row) -> bool {
+        let line = self.buffer.line(row.line);
+        let before = &line[..TextBuffer::char_to_byte(line, row.chars.start)];
+        before.chars().next_back().is_some_and(char::is_whitespace)
     }
 
     pub fn height(&self, width: u16) -> u16 {
@@ -749,7 +771,22 @@ impl InputBox {
     /// The name of image {index} for its chip and its window.
     pub(crate) fn image_name(&self, index: usize) -> Option<String> {
         let source = self.buffer.images().get(index)?;
-        Some(self.strip.name_of(source).unwrap_or_default().to_owned())
+        Some(self.strip.name_of(source))
+    }
+
+    /// The name that {source} came with, which a draft keeps.
+    pub(crate) fn given_image_name(&self, source: &ImageSource) -> Option<&str> {
+        self.strip.given_name(source)
+    }
+
+    /// Knows the names of the images that {old} knows, as its draft goes on here.
+    pub(crate) fn take_image_names(&mut self, old: &InputBox) {
+        self.strip.take_names(&old.strip);
+    }
+
+    /// Gives {source} the {name} that its chip shows.
+    pub(crate) fn name_image(&mut self, source: &ImageSource, name: String) {
+        self.strip.name(source, name);
     }
 
     pub(crate) fn remove_image(&mut self, index: usize) {
@@ -990,6 +1027,10 @@ impl InputBox {
             width += w;
             x += 1;
         }
+        let wraps_on = to.index + 1 < rows_in_target;
+        let x = self
+            .buffer
+            .beside_markers_on_row(to.line, x, &to.chars, wraps_on);
         Some((to.line, x))
     }
 
@@ -1300,9 +1341,13 @@ impl InputBox {
             char_idx += 1;
         }
 
-        if hit.index + 1 < layout.line_row_count(hit.line) && char_idx == row_char_end {
+        let wraps_on = hit.index + 1 < layout.line_row_count(hit.line);
+        if wraps_on && char_idx == row_char_end {
             char_idx = row_char_end.saturating_sub(1).max(row_char_start);
         }
+        let char_idx = self
+            .buffer
+            .beside_markers_on_row(hit.line, char_idx, &hit.chars, wraps_on);
         Some((hit.line, char_idx))
     }
 }
@@ -3121,6 +3166,7 @@ abcdef"
     #[test_case("file", 0, "src/main.rs ", "src/main.rs file" ; "text_has_trailing_space")]
     #[test_case("read", 4, "file.rs", "read file.rs" ; "cursor_at_end_no_trailing")]
     #[test_case("first\nread", 10, "file.rs", "first\nread file.rs" ; "multiline_buffer_cursor_on_second_line")]
+    #[test_case("[x]", 0, "/tmp/foo", "/tmp/foo[x]" ; "no_trailing_before_a_bracket")]
     fn paste_with_spaces_at_cursor(before: &str, cursor_at: usize, paste: &str, expected: &str) {
         let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste(before);
@@ -3141,6 +3187,121 @@ abcdef"
         let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, text);
         input
+    }
+
+    /// `ab [Image 1] cd`, the marker at chars 3 to 12.
+    fn text_with_a_marker() -> InputBox {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("ab ".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        type_text(&mut input, " cd");
+        input
+    }
+
+    #[test_case(PREFIX_WIDTH + 5, 3 ; "near_its_start")]
+    #[test_case(PREFIX_WIDTH + 10, 12 ; "near_its_end")]
+    fn a_click_inside_a_marker_lands_at_its_nearer_end(col: u16, expected: usize) {
+        let mut input = text_with_a_marker();
+        input.handle_click(area(40), 0, col, true);
+        assert_eq!(input.buffer.x(), expected);
+    }
+
+    #[test_case(5, "ab [Image 2] [Image 1] cd" ; "inside_a_marker")]
+    #[test_case(3, "ab [Image 2] [Image 1] cd" ; "right_before_a_marker")]
+    fn an_image_pasted_at_a_marker_goes_beside_it(x: usize, expected: &str) {
+        let mut input = text_with_a_marker();
+        input.buffer.set_cursor(0, x);
+        input.attach_image(image("second"));
+        assert_eq!(input.buffer.value(), expected);
+        assert_eq!(input.pending_images().len(), 2);
+    }
+
+    /// At width 20 the rows are `aaaaaaaa [Image 1]` and ` and more text ok`.
+    fn a_marker_that_ends_a_row() -> InputBox {
+        const TEXT: &str = "aaaaaaaa [Image 1] and more text ok";
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.buffer = TextBuffer::with_images(TEXT.into(), vec![image("first")]);
+        input.buffer.move_to_end();
+        render_input(&mut input, 20, 6);
+        input
+    }
+
+    #[test]
+    fn up_goes_past_a_marker_that_ends_a_row() {
+        let mut input = a_marker_that_ends_a_row();
+        assert!(input.move_row(false));
+        assert_eq!(input.buffer.x(), "aaaaaaaa ".len());
+        assert!(!input.move_row(false), "the first row is reached");
+    }
+
+    /// At width 10 the marker is cut: `[Image 1` and `] cdefgh`.
+    #[test]
+    fn up_leaves_a_marker_wider_than_its_row() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.buffer = TextBuffer::with_images("[Image 1] cdefgh".into(), vec![image("first")]);
+        input.buffer.set_cursor(0, 15);
+        render_input(&mut input, 10, 6);
+        assert!(input.move_row(false));
+        assert_eq!(input.buffer.x(), 0);
+        assert!(!input.move_row(false), "the first row is reached");
+    }
+
+    #[test]
+    fn a_click_on_a_marker_that_ends_a_row_stays_on_the_row() {
+        let mut input = a_marker_that_ends_a_row();
+        input.handle_click(area(20), 0, PREFIX_WIDTH + 16, true);
+        assert_eq!((input.buffer.y(), input.buffer.x()), (0, "aaaaaaaa ".len()));
+    }
+
+    #[test]
+    fn a_copy_keeps_the_space_before_a_marker_that_wrapped() {
+        let input = a_marker_that_ends_a_row();
+        let breaks = input.line_breaks(20);
+        assert!(!breaks.needs_space(1), "the row wraps after a letter");
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        let text = "a prompt that is [Image 1]";
+        input.buffer = TextBuffer::with_images(text.into(), vec![image("first")]);
+        let breaks = input.line_breaks(20);
+        assert!(breaks.needs_space(1));
+    }
+
+    #[test_case(Selected::Backwards ; "selected_backwards")]
+    #[test_case(Selected::Forwards ; "selected_forwards")]
+    fn an_image_pasted_over_a_selected_marker_takes_its_place(selected: Selected) {
+        let mut input = text_with_a_marker();
+        let (from, to) = match selected {
+            Selected::Backwards => (12, 3),
+            Selected::Forwards => (3, 12),
+        };
+        input.buffer.set_cursor(0, from);
+        input.buffer.set_cursor_extending(0, to);
+        input.attach_image(image("second"));
+        assert_eq!(input.buffer.value(), "ab [Image 1] cd");
+        assert_eq!(input.pending_images(), [image("second")]);
+    }
+
+    enum Selected {
+        Backwards,
+        Forwards,
+    }
+
+    #[test]
+    fn a_marker_wraps_as_one_word() {
+        const WIDTH: u16 = 30;
+        const HEIGHT: u16 = 6;
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("a prompt that is long ".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        let terminal = render_input(&mut input, WIDTH, HEIGHT);
+        let rows: Vec<String> = (0..HEIGHT)
+            .map(|row| rendered_row(&terminal, row))
+            .collect();
+        assert!(
+            rows.iter().any(|row| row.contains("[Image 1]")),
+            "rows: {rows:?}"
+        );
     }
 
     #[test_case("abc", (0, 0) => Some((0, 0)); "click in chevron prefix of first row")]
@@ -3626,7 +3787,7 @@ abcdef"
         input.buffer.set_cursor(0, 0);
         input.handle_key(alt(KeyCode::Right));
         assert_eq!(input.focused_image(), None);
-        assert_eq!(input.buffer.x(), "[Image".len());
+        assert_eq!(input.buffer.x(), "[Image 1]".len());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::time::Instant;
 use makima_client::{Chat, NewDraft, Whereabouts};
 use makima_domain::id::MakimaId;
 use makima_providers::ImageSource;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::components::input::{InputBox, ParkedInput, Submission};
@@ -31,26 +32,45 @@ pub(crate) const REPLACED: &str = "This was not sent, and another client wrote i
 const MADE_WAY: &str = "This made way for the prompt that you went back to";
 pub(crate) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 
+/// An image of a draft, with the name that its chip shows. Drafts of older makimas have none.
+#[derive(Serialize, Deserialize)]
+struct DraftImage {
+    #[serde(flatten)]
+    source: ImageSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
 /// The text of the draft that {session} has for {chat}, and the number of its images.
 fn draft_in(session: SavedSession<'_>, chat: Chat) -> (&str, usize) {
     let draft = session.draft(chat);
     draft.map_or(("", 0), |draft| (draft.text(), draft.pictures().len()))
 }
 
-/// The draft that {session} has for {chat}.
-fn found_draft(session: SavedSession<'_>, chat: Chat) -> Submission {
+/// The draft that {session} has for {chat}, and the names of its images that have one.
+fn found_draft(session: SavedSession<'_>, chat: Chat) -> (Submission, Vec<(ImageSource, String)>) {
     let Some(draft) = session.draft(chat) else {
-        return Submission::default();
+        return Default::default();
     };
-    let images = draft.pictures().iter().filter_map(|image| {
-        serde_json::from_str::<ImageSource>(image.text())
-            .inspect_err(|error| tracing::warn!(%error, "an image of the draft is not readable"))
-            .ok()
-    });
-    Submission {
+    let images: Vec<DraftImage> = draft
+        .pictures()
+        .iter()
+        .filter_map(|image| {
+            serde_json::from_str(image.text())
+                .inspect_err(
+                    |error| tracing::warn!(%error, "an image of the draft is not readable"),
+                )
+                .ok()
+        })
+        .collect();
+    let submission = Submission {
         text: draft.text().to_owned(),
-        images: images.collect(),
-    }
+        images: images.iter().map(|image| image.source.clone()).collect(),
+    };
+    let names = images
+        .into_iter()
+        .filter_map(|DraftImage { source, name }| Some((source, name?)));
+    (submission, names.collect())
 }
 
 pub(super) fn with_images(count: usize) -> String {
@@ -98,7 +118,10 @@ impl App {
     }
 
     fn find_draft(&mut self, chat: Chat) -> Submission {
-        let found = found_draft(self.saved(), chat);
+        let (found, names) = found_draft(self.saved(), chat);
+        for (source, name) in names {
+            self.input_box.name_image(&source, name);
+        }
         self.drafts
             .found(chat, found.text.clone(), found.images.clone());
         found
@@ -176,7 +199,11 @@ impl App {
             return;
         };
         let text = (!text.is_empty()).then_some(text);
-        let images = pictures.map(|images| images.iter().map(|image| json!(image)).collect());
+        let kept = |source: &ImageSource| DraftImage {
+            source: source.clone(),
+            name: self.input_box.given_image_name(source).map(str::to_owned),
+        };
+        let images = pictures.map(|images| images.iter().map(|image| json!(kept(image))).collect());
         match self.follows_worker {
             true => self.tell(|calls| calls.set_draft(id, chat, text, images)),
             false => self.save_fixture_draft(id, chat, text, images),
@@ -394,6 +421,7 @@ impl App {
     /// not get there is newer. Clearing was not meant for a draft that nobody
     /// saw here.
     pub(crate) fn take_over_input(&mut self, old: &mut Self) {
+        self.input_box.take_image_names(&old.input_box);
         let is_over = old.phase.is_over();
         if is_over {
             old.take_late_answers();
@@ -556,6 +584,39 @@ mod tests {
         assert_eq!(snapshot.draft(None).unwrap().images(), [json!(mine)]);
     }
 
+    #[test]
+    fn a_draft_keeps_the_names_of_its_images() {
+        const NAME: &str = "shot.png";
+        let mut app = test_app();
+        let image = screenshot("c2hvdA==");
+        app.input_box.name_image(&image, NAME.into());
+        app.input_box.attach_image(image);
+        app.persist_input();
+        let kept = app.journal().unwrap().projection();
+        let images = kept.draft(None).unwrap().images().to_vec();
+
+        let mut reopened = test_app();
+        let journal = reopened.journal().unwrap();
+        journal.set_draft(MakimaId::generate(), None, None, Some(images));
+        reopened.follow_saved();
+        reopened.restore_draft();
+        assert_eq!(reopened.input_box.image_name(0).as_deref(), Some(NAME));
+    }
+
+    #[test]
+    fn the_images_of_a_draft_of_an_older_makima_are_unnamed() {
+        const OLD_IMAGE: &str = r#"{"type":"base64","media_type":"image/png","data":"c2hvdA=="}"#;
+        const UNNAMED: &str = "image.png";
+        let mut app = test_app();
+        let journal = app.journal().unwrap();
+        let images = vec![serde_json::from_str(OLD_IMAGE).unwrap()];
+        journal.set_draft(MakimaId::generate(), None, None, Some(images));
+        app.follow_saved();
+        app.restore_draft();
+        assert_eq!(app.input_box.pending_images(), [screenshot("c2hvdA==")]);
+        assert_eq!(app.input_box.image_name(0).as_deref(), Some(UNNAMED));
+    }
+
     /// Another client wrote since, and this one missed events.
     #[test]
     fn a_redraw_leaves_what_is_typed_and_writes_nothing() {
@@ -678,12 +739,15 @@ mod tests {
     fn what_is_typed_goes_along_into_the_next_session(phase: Phase, stays: bool) {
         const SAVED: &str = "saved before";
         const TYPED: &str = "saved before, and more";
+        const NAME: &str = "mine.png";
         let (mut old, mut next) = (test_app(), test_app());
         if !stays {
             next.state.id = old.state.id;
             next.input_box.set_input(SAVED.into());
         }
         old.input_box.set_input(TYPED.into());
+        old.input_box
+            .name_image(&screenshot("bWluZQ=="), NAME.into());
         old.input_box.attach_image(screenshot("bWluZQ=="));
         let (read, reading) = flume::bounded(1);
         old.image_paste_rx.push(reading.into());
@@ -697,6 +761,7 @@ mod tests {
         let both = format!("[Image 1] {TYPED} [Image 2]");
         assert_eq!(next.input_box.buffer.value(), both);
         assert_eq!(next.input_box.pending_images().len(), 2);
+        assert_eq!(next.input_box.image_name(0).as_deref(), Some(NAME));
         assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
         let images = kept.draft(None).map(|draft| draft.images().len());
@@ -973,7 +1038,7 @@ mod tests {
 
         fn draft(&self, chat: Option<AgentId>) -> Submission {
             let kept = self.app.journal().unwrap().projection();
-            found_draft((&saved_in(&kept)).into(), chat)
+            found_draft((&saved_in(&kept)).into(), chat).0
         }
 
         /// Of the main chat and the child.
@@ -990,7 +1055,7 @@ mod tests {
                 self.app
                     .parked_inputs
                     .get(&chat)
-                    .map_or_else(|| found_draft(self.app.saved(), chat), ParkedInput::typed)
+                    .map_or_else(|| found_draft(self.app.saved(), chat).0, ParkedInput::typed)
             });
             both(typed)
         }
