@@ -809,13 +809,17 @@ export type QueueRemoveResult = { removed?: QueueEntry; images?: Array<ContentBl
 
 export const EXPANSION_REFUSED_CODE = -32017;
 
-export type ReferenceListParams = { mode: string; models: Array<ModelId> };
+export type InputSurface =
+  | "prompt"
+  | "question";
+
+export type ReferenceListParams = { mode: string; models: Array<ModelId>; surface: InputSurface };
 
 export type ReferenceList = { items: Array<ReferenceItem> };
 
 export type ReferenceItem = { label: string; kind: string; insertion: string; description?: string };
 
-export type ExpandParams = { text: string };
+export type ExpandParams = { text: string; surface: InputSurface };
 
 export type Expansion = { text: string };
 
