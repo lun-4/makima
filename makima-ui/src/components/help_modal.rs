@@ -1,14 +1,14 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::keybindings::{
-    ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
+    self, ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
 };
 use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use makima_lua::{WindowKind, WindowSize};
+use makima_lua::{BuiltinAction, KeymapRhs, WindowKind, WindowSize, canonical_key, chord_label};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -19,6 +19,7 @@ const TITLE: &str = " Keybindings ";
 const KEY_COL_GAP: usize = 2;
 const PREFIX_TOP: &str = "  ";
 const PREFIX_CHILD: &str = "    ";
+const PLUGINS_SECTION: &str = "Plugins";
 
 const INPUT_PREFIXES: &[(&str, &str)] = &[
     ("!", "Run shell command (visible to agent)"),
@@ -35,7 +36,7 @@ fn key_spans(label: ResolvedLabel, pad: usize, prefix: &str) -> Vec<Span<'static
     let theme = theme::current();
     match label {
         ResolvedLabel::Single(s) => {
-            let w = UnicodeWidthStr::width(s);
+            let w = UnicodeWidthStr::width(s.as_ref());
             let trailing = pad.saturating_sub(w);
             vec![Span::styled(
                 format!("{prefix}{s}{:trailing$}", ""),
@@ -124,7 +125,7 @@ impl HelpModal {
 
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
         let close = key_event.code == KeyCode::Esc
-            || key::HELP.matches(key_event)
+            || keybindings::is_key_of(BuiltinAction::Help, key_event)
             || key::QUIT.matches(key_event);
         if close {
             self.close();
@@ -143,10 +144,16 @@ impl HelpModal {
         let mut lines: Vec<Line> = Vec::new();
         let theme = theme::current();
 
-        let key_col_width = KEYBINDS
+        let rows: Vec<_> = KEYBINDS
             .iter()
             .filter(|kb| kb.platform.is_visible())
-            .map(|kb| kb.label.resolve().display_width())
+            .filter_map(|kb| Some((kb.context, kb.label.resolve()?, kb.description)))
+            .collect();
+        let plugin_rows = plugin_rows();
+        let key_col_width = rows
+            .iter()
+            .map(|(_, label, _)| label.display_width())
+            .chain(plugin_rows.iter().map(|(label, _)| label.display_width()))
             .max()
             .unwrap_or(0)
             + KEY_COL_GAP;
@@ -166,12 +173,9 @@ impl HelpModal {
                 theme.keybind_section,
             )));
 
-            for kb in KEYBINDS
-                .iter()
-                .filter(|kb| kb.context == ctx && kb.platform.is_visible())
-            {
-                let mut spans = key_spans(kb.label.resolve(), key_col_width, PREFIX_TOP);
-                spans.push(Span::styled(kb.description, theme.keybind_desc));
+            for (_, label, description) in rows.iter().filter(|(context, ..)| *context == ctx) {
+                let mut spans = key_spans(label.clone(), key_col_width, PREFIX_TOP);
+                spans.push(Span::styled(*description, theme.keybind_desc));
                 lines.push(Line::from(spans));
             }
 
@@ -179,9 +183,9 @@ impl HelpModal {
                 if child.parent() != Some(ctx) {
                     continue;
                 }
-                let child_binds: Vec<_> = KEYBINDS
+                let child_binds: Vec<_> = rows
                     .iter()
-                    .filter(|kb| kb.context == child && kb.platform.is_visible())
+                    .filter(|(context, ..)| *context == child)
                     .collect();
                 if child_binds.is_empty() {
                     continue;
@@ -191,13 +195,10 @@ impl HelpModal {
                     format!("    {}", child.label()),
                     theme.keybind_section,
                 )));
-                for kb in child_binds {
-                    let mut spans = key_spans(
-                        kb.label.resolve(),
-                        key_col_width - KEY_COL_GAP,
-                        PREFIX_CHILD,
-                    );
-                    spans.push(Span::styled(kb.description, theme.keybind_desc));
+                for (_, label, description) in child_binds {
+                    let mut spans =
+                        key_spans(label.clone(), key_col_width - KEY_COL_GAP, PREFIX_CHILD);
+                    spans.push(Span::styled(*description, theme.keybind_desc));
                     lines.push(Line::from(spans));
                 }
             }
@@ -210,13 +211,26 @@ impl HelpModal {
                 )));
                 for &(pfx, desc) in INPUT_PREFIXES {
                     let mut spans = key_spans(
-                        ResolvedLabel::Single(pfx),
+                        ResolvedLabel::Single(pfx.into()),
                         key_col_width - KEY_COL_GAP,
                         PREFIX_CHILD,
                     );
                     spans.push(Span::styled(desc, theme.keybind_desc));
                     lines.push(Line::from(spans));
                 }
+            }
+        }
+
+        if !plugin_rows.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                format!("  {PLUGINS_SECTION}"),
+                theme.keybind_section,
+            )));
+            for (label, desc) in plugin_rows {
+                let mut spans = key_spans(label, key_col_width, PREFIX_TOP);
+                spans.push(Span::styled(desc, theme.keybind_desc));
+                lines.push(Line::from(spans));
             }
         }
 
@@ -239,6 +253,22 @@ impl HelpModal {
 
         popup
     }
+}
+
+/// The keys that plugins bound to functions of their own and described.
+fn plugin_rows() -> Vec<(ResolvedLabel, String)> {
+    keybindings::live()
+        .entries
+        .iter()
+        .filter(|entry| entry.rhs == KeymapRhs::Callback && !entry.desc.is_empty())
+        .map(|entry| {
+            let chord = canonical_key(entry.key, entry.modifiers);
+            (
+                ResolvedLabel::Single(chord_label(chord).into()),
+                entry.desc.clone(),
+            )
+        })
+        .collect()
 }
 
 impl Overlay for HelpModal {

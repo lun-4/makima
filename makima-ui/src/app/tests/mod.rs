@@ -2461,6 +2461,7 @@ fn install_override(
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
             wakes_agent: false,
+            rhs: makima_lua::KeymapRhs::Callback,
         }]);
     let (handle, probe) = makima_lua::test_support::probed_port();
     app.lua_event_handle = handle;
@@ -3129,6 +3130,7 @@ mod history;
 mod image_paste;
 mod input_demand;
 mod input_history;
+mod keymap;
 mod mode;
 mod mouse;
 mod pickers;

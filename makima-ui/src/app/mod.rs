@@ -51,7 +51,7 @@ use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
 use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
-use crate::components::keybindings::key;
+use crate::components::keybindings::{self, Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
@@ -105,11 +105,10 @@ use makima_lua::SessionEnd;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
-    BarSnapshot, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
+    BarSnapshot, Bound, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
     FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
     NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
     ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
-    normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -161,6 +160,8 @@ const ANSWERED_BEFORE: &str = "before you, so your answer did not count";
 const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 const FLASH_COPIED: &str = "Copied selection";
+pub(crate) const FLASH_PROMPT_COPIED: &str = "Copied prompt";
+pub(crate) const COPY_FAILED_PREFIX: &str = "Copy failed: ";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const ESC_HINT_KEY: &str = "esc_hint";
@@ -926,10 +927,21 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: &str) {
+        self.copy_flashing(text, FLASH_COPIED);
+    }
+
+    /// Whether {text} is on the clipboard now, which {copied} says.
+    fn copy_flashing(&mut self, text: &str, copied: &'static str) -> bool {
         match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.notify(Notice::info(FLASH_COPIED)),
-            Err(error) => self.notify(Notice::error(format!("Copy failed: {error}"))),
+            Ok(CopyResult::Noop) => false,
+            Ok(CopyResult::Copied) => {
+                self.notify(Notice::info(copied));
+                true
+            }
+            Err(error) => {
+                self.notify(Notice::error(format!("{COPY_FAILED_PREFIX}{error}")));
+                false
+            }
         }
     }
 
@@ -1311,7 +1323,7 @@ impl App {
                 vec![]
             }
             PickerId::Task => {
-                if key::TASKS.matches(key) {
+                if keybindings::is_key_of(BuiltinAction::Tasks, key) {
                     self.task_picker.close();
                     return vec![];
                 }
@@ -1661,10 +1673,7 @@ impl App {
         self.command_palette.close();
     }
 
-    fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
-        if !is_ctrl(&key) {
-            return None;
-        }
+    fn handle_ctrl(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
         if key::QUIT.matches(key) {
             self.close_command_palette();
             self.sync_file_completion();
@@ -1685,39 +1694,23 @@ impl App {
                 vec![]
             });
         }
-        if key::HELP.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Help));
+        match bound {
+            Some(Bound::Action(
+                action @ (BuiltinAction::Help
+                | BuiltinAction::Tasks
+                | BuiltinAction::MoveToBackground
+                | BuiltinAction::ScrollHalfUp
+                | BuiltinAction::ScrollHalfDown
+                | BuiltinAction::ScrollTop),
+            )) => Some(self.run_builtin(action)),
+            _ => None,
         }
-        if key::TASKS.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Tasks));
-        }
-        if key::BACKGROUND.matches(key) {
-            return Some(vec![Action::MoveToBackground {
-                agent: self.selected_agent_id(),
-            }]);
-        }
-        if key::SCROLL_HALF_UP.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_HALF_DOWN.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(-half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_TOP.matches(key) {
-            self.active_chat().scroll_to_top();
-            return Some(vec![]);
-        }
-        None
     }
 
-    fn dispatch_overlay(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+    fn dispatch_overlay(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
         // It is consumed also when nothing is asked.
-        if key::DEFER_INPUT.matches(key) {
-            self.toggle_put_off();
-            return Some(vec![]);
+        if bound == Some(Bound::Action(BuiltinAction::DeferInput)) {
+            return Some(self.run_builtin(BuiltinAction::DeferInput));
         }
 
         let front = self.front();
@@ -1730,7 +1723,7 @@ impl App {
                     MenuKey::Passes => {
                         self.screen.menu.close();
                         self.update_asks();
-                        return self.dispatch_overlay(key);
+                        return self.dispatch_overlay(key, bound);
                     }
                 };
                 self.screen.menu.close();
@@ -1792,7 +1785,14 @@ impl App {
             self.queue.unfocus();
         }
 
-        if !key::BACKGROUND.matches(key) && self.queue.focus().is_some() {
+        // A plugin function on the default key of the background takes it
+        // past the queue too, as the key did before it could move.
+        let passes_queue = match bound {
+            Some(Bound::Action(action)) => action == BuiltinAction::MoveToBackground,
+            Some(Bound::Callback(_)) => key::BACKGROUND.matches(key),
+            None => false,
+        };
+        if !passes_queue && self.queue.focus().is_some() {
             if let Some(removal) = removal_of(key) {
                 self.remove_focused_queued(removal);
                 return Some(vec![]);
@@ -1802,13 +1802,15 @@ impl App {
                 KeyCode::Down => self.queue.move_focus_down(),
                 KeyCode::Esc => self.queue.unfocus(),
                 _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                _ if key::POP_QUEUE.matches(key) => self.pop_newest_queued(),
+                _ if bound == Some(Bound::Action(BuiltinAction::PopQueue)) => {
+                    self.pop_newest_queued()
+                }
                 _ => {}
             }
             return Some(vec![]);
         }
 
-        if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
+        if keybindings::is_key_of(BuiltinAction::PlanToggle, key) && self.plan_toggle_ready() {
             return Some(self.run_builtin(BuiltinAction::PlanToggle));
         }
 
@@ -2086,11 +2088,61 @@ impl App {
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
             BuiltinAction::HistoryPrev => return self.browse_history(InputBox::history_up),
             BuiltinAction::HistoryNext => return self.browse_history(InputBox::history_down),
+            BuiltinAction::MoveToBackground => {
+                return vec![Action::MoveToBackground {
+                    agent: self.selected_agent_id(),
+                }];
+            }
+            BuiltinAction::ScrollHalfUp => {
+                let half = self.chats[self.active_chat].half_page();
+                self.active_chat().scroll(half);
+            }
+            BuiltinAction::ScrollHalfDown => {
+                let half = self.chats[self.active_chat].half_page();
+                self.active_chat().scroll(-half);
+            }
+            BuiltinAction::ScrollTop => self.active_chat().scroll_to_top(),
+            BuiltinAction::DeferInput => self.toggle_put_off(),
+            BuiltinAction::ToggleMode if self.is_bash_input() => {}
+            BuiltinAction::ToggleMode => return self.toggle_mode(),
+            BuiltinAction::CopyPrompt => _ = self.copy_prompt(),
+            BuiltinAction::CutPrompt if self.input_wake_pending() => {}
+            BuiltinAction::CutPrompt => {
+                if self.copy_prompt() {
+                    self.input_box.clear_text();
+                    self.file_completion.close();
+                    self.close_command_palette();
+                }
+            }
+            BuiltinAction::DeleteWord => return self.edit_prompt(key::DELETE_WORD),
+            BuiltinAction::KillLine => return self.edit_prompt(key::KILL_LINE),
+            BuiltinAction::LineStart => return self.edit_prompt(key::LINE_START),
+            BuiltinAction::LineEnd => return self.edit_prompt(key::LINE_END),
+            BuiltinAction::Undo => return self.edit_prompt(key::UNDO),
+            BuiltinAction::PasteImage if self.image_paste_rx.is_empty() => {
+                self.start_image_paste();
+            }
+            BuiltinAction::PasteImage => {}
         }
         // A script may switch the chat and go on with its input, with no
         // `update` in between.
         self.sync_loaded_chat();
         vec![]
+    }
+
+    /// Whether the prompt is on the clipboard now. An empty prompt is not.
+    fn copy_prompt(&mut self) -> bool {
+        let text = self.input_box.buffer.value();
+        !text.is_empty() && self.copy_flashing(&text, FLASH_PROMPT_COPIED)
+    }
+
+    /// Edits the prompt as {bind}, the key of the field that does it.
+    fn edit_prompt(&mut self, bind: Bind) -> Vec<Action> {
+        if self.input_wake_pending() {
+            return vec![];
+        }
+        let action = self.input_box.handle_key(bind.to_key_event());
+        self.handle_input_action(action)
     }
 
     fn browse_history(&mut self, step: fn(&mut InputBox)) -> Vec<Action> {
@@ -2162,26 +2214,37 @@ impl App {
             return vec![Action::Suspend];
         }
 
-        if let Some(actions) = self.dispatch_overlay(key) {
+        keybindings::follow(self.keymap_reader.load_full());
+        let bound = match keybindings::bound(key) {
+            Some(Bound::Callback(_)) if self.lua_event_handle.is_disconnected() => {
+                keybindings::default_bound(key)
+            }
+            bound => bound,
+        };
+        if let Some(actions) = self.dispatch_overlay(key, bound) {
             return actions;
         }
 
-        if key::SCROLL_BOTTOM.matches(key) {
-            self.active_chat().enable_auto_scroll();
-            return vec![];
+        if bound == Some(Bound::Action(BuiltinAction::ResumeAutoScroll)) {
+            return self.run_builtin(BuiltinAction::ResumeAutoScroll);
         }
 
-        if !(is_streaming_stop_key(key) && self.focused_can_cancel())
-            && let Some(id) = self.dispatch_override(key)
-        {
-            return vec![Action::RunKeybind(id)];
+        // A key that stops a turn does that, whatever it is bound to.
+        let bound = bound.filter(|_| !(is_streaming_stop_key(key) && self.focused_can_cancel()));
+        match bound {
+            Some(Bound::Callback(id)) => return vec![Action::RunKeybind(id)],
+            // Before what the key does when it is not an action.
+            Some(Bound::Action(action)) if key::QUIT.matches(key) => {
+                return self.run_builtin(action);
+            }
+            _ => {}
         }
 
-        if let Some(actions) = self.handle_ctrl(key) {
+        if let Some(actions) = self.handle_ctrl(key, bound) {
             return actions;
         }
 
-        self.handle_chat_key(key)
+        self.handle_chat_key(key, bound)
     }
 
     /// Whether keymap callback {id} asked for a live agent.
@@ -2193,18 +2256,7 @@ impl App {
             .any(|entry| entry.id == id && entry.wakes_agent)
     }
 
-    fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
-        let (code, modifiers) = normalize_key(key.code, key.modifiers);
-        self.keymap_reader
-            .load()
-            .entries
-            .iter()
-            .find(|entry| entry.key == code && entry.modifiers == modifiers)
-            .filter(|_| !self.lua_event_handle.is_disconnected())
-            .map(|entry| entry.id)
-    }
-
-    fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
+    fn handle_chat_key(&mut self, key: KeyEvent, bound: Option<Bound>) -> Vec<Action> {
         // Also with nothing typed, which is never submitted.
         if matches!(self.phase, Phase::WorkerLost { .. })
             && key.code == KeyCode::Enter
@@ -2215,30 +2267,16 @@ impl App {
         if self.input_wake_pending() {
             return vec![];
         }
-        if key::SHOW_ALL_THINKING.matches(key) {
-            return self.run_builtin(BuiltinAction::ShowAllThinking);
-        }
-        if key::COLLAPSE_ALL_THINKING.matches(key) {
-            return self.run_builtin(BuiltinAction::CollapseAllThinking);
-        }
-        if key::EDIT_INPUT.matches(key) {
-            return self.run_builtin(BuiltinAction::EditInput);
-        }
-        if key::MODEL_PICKER.matches(key) {
-            return self.run_builtin(BuiltinAction::ModelPicker);
+        let released = keybindings::live().is_released_default(key.code, key.modifiers);
+        // On Tab the mode waits for the palette and the completion.
+        let on_tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !is_ctrl(&key);
+        match bound {
+            Some(Bound::Action(BuiltinAction::ToggleMode)) if on_tab => {}
+            Some(Bound::Action(action)) => return self.run_builtin(action),
+            Some(Bound::Callback(_)) | None => {}
         }
         if is_ctrl(&key) {
-            if key::POP_QUEUE.matches(key) {
-                return self.run_builtin(BuiltinAction::PopQueue);
-            } else if key::OPEN_EDITOR.matches(key) {
-                return self.run_builtin(BuiltinAction::PlanEditor);
-            } else if key::SEARCH.matches(key) {
-                return self.run_builtin(BuiltinAction::Search);
-            } else if key::FILE_PICKER.matches(key) {
-                return self.run_builtin(BuiltinAction::FilePicker);
-            } else if key.code == KeyCode::Char('v') && self.image_paste_rx.is_empty() {
-                self.start_image_paste();
-            } else {
+            if !released {
                 let action = self.input_box.handle_key(key);
                 return self.handle_input_action(action);
             }
@@ -2304,6 +2342,12 @@ impl App {
             return vec![];
         }
 
+        if bound == Some(Bound::Action(BuiltinAction::ToggleMode)) {
+            return self.run_builtin(BuiltinAction::ToggleMode);
+        }
+        if released {
+            return vec![];
+        }
         let action = self.input_box.handle_key(key);
         self.handle_input_action(action)
     }
@@ -2366,12 +2410,6 @@ impl App {
                     KeyCode::Down if streaming => {
                         self.active_chat().scroll(-1);
                         vec![]
-                    }
-                    KeyCode::BackTab if !self.is_bash_input() => self.toggle_mode(),
-                    KeyCode::Tab
-                        if key.modifiers.contains(KeyModifiers::SHIFT) && !self.is_bash_input() =>
-                    {
-                        self.toggle_mode()
                     }
                     KeyCode::Esc => {
                         if let Some(t) = self.last_esc.take()

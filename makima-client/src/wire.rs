@@ -14,6 +14,7 @@ use crate::values::Raw;
 
 /// The kinds of output that are a text.
 const TEXT_OUTPUTS: [&str; 2] = ["Plain", "Markdown"];
+const CALLBACK: &str = "callback";
 
 record! {
     /// Of `makima_protocol::rpc::RpcError`.
@@ -1820,6 +1821,23 @@ record! {
     pub(crate) struct Keymap {
         pub(crate) id: u64,
         pub(crate) key: Key,
+        rhs: Option<KeymapRhs>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::key::KeymapRhs`.
+    #[derive(Debug, Eq, PartialEq)]
+    struct KeymapRhs {
+        kind = "type": String,
+    }
+}
+
+impl Keymap {
+    /// Whether a function of the plugin runs on the key. An action or a
+    /// released default is the screen's own.
+    pub(crate) fn calls_back(&self) -> bool {
+        self.rhs.as_ref().is_none_or(|rhs| rhs.kind == CALLBACK)
     }
 }
 

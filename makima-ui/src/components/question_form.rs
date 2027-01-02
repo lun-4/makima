@@ -3,6 +3,7 @@ use std::mem;
 use std::ops::Range;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use makima_lua::BuiltinAction;
 use makima_markdown::render::render as render_markdown;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::click::{ClickTarget, HitTarget};
-use crate::components::keybindings::key;
+use crate::components::keybindings::{self, key};
 use crate::components::lua_float::hint_footer;
 use crate::components::modal::panel_block;
 use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
@@ -582,7 +583,10 @@ impl QuestionForm {
             1,
         );
         self.push_hint_targets(&hints, footer_width, bottom);
-        let defer = hint_footer(&[(key::DEFER_INPUT.label, DEFER_DESC)]);
+        let Some(key) = keybindings::key_of(BuiltinAction::DeferInput) else {
+            return vec![];
+        };
+        let defer = hint_footer(&[(key, DEFER_DESC)]);
         let rect = Rect {
             width: saturating_u16(defer.width()).min(bottom.width),
             ..bottom
