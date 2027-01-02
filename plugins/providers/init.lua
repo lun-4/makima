@@ -44,6 +44,8 @@ register(
     claude_agent.cache_path(claude_agent.WINDOWS_FILE)
   )
 )
+local river_pilot = require("providers.river_pilot")
+register(river_pilot.provider(river_pilot.cache_path(river_pilot.CACHE_FILE)))
 
 -- Seeded from the cache only, so startup never waits on the network.
 local cache = catalog.new(catalog.cache_dir())
