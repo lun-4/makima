@@ -2587,6 +2587,7 @@ impl Session {
             parts.push(SessionPart::Link(link));
         }
         let title = self.journal.title().unwrap_or(around.title);
+        self.looks.want(title);
         let title = self.looks.plain(title).into_owned();
         if self.told.title != title {
             self.told.title.clone_from(&title);
@@ -2658,9 +2659,9 @@ impl Session {
         }
     }
 
-    /// {text} with the text that plugins draw in place of each intent token, as far as it is known.
+    /// {text} with the text that plugins draw in place of each intent token that is known.
     #[must_use]
-    pub fn plain<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
+    pub fn plain<'t>(&self, text: &'t str) -> Cow<'t, str> {
         self.looks.plain(text)
     }
 

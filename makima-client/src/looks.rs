@@ -37,10 +37,27 @@ struct Look {
 pub(crate) struct Looks(BTreeMap<IntentToken, Look>);
 
 impl Looks {
-    /// How the tokens in {text} are drawn, as far as it is known.
+    /// The tokens in {text} are on screen.
+    pub(crate) fn want(&mut self, text: &str) {
+        for (_, token) in intent_tokens(text) {
+            self.0.entry(token).or_default();
+        }
+    }
+
+    /// How the tokens in {text} are drawn, as far as it is known. They are on screen.
     pub(crate) fn of(&mut self, text: &str) -> Vec<Reference> {
+        self.want(text);
+        self.known(text)
+    }
+
+    /// {text} with the text of each token that is known in its place.
+    pub(crate) fn plain<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        plain(text, &self.known(text))
+    }
+
+    fn known(&self, text: &str) -> Vec<Reference> {
         let tokens = intent_tokens(text).filter_map(|(range, token)| {
-            let drawn = self.0.entry(token).or_default().drawn.as_ref()?;
+            let drawn = self.0.get(&token)?.drawn.as_ref()?;
             Some(Reference {
                 start: number(range.start),
                 end: number(range.end),
@@ -49,12 +66,6 @@ impl Looks {
             })
         });
         tokens.collect()
-    }
-
-    /// {text} with the text of each token that is known in its place.
-    pub(crate) fn plain<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
-        let references = self.of(text);
-        plain(text, &references)
     }
 
     /// Those that are wanted, all in one question.

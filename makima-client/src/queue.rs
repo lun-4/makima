@@ -605,11 +605,10 @@ impl Queue {
             is_moving: self.moves_until.is_some(),
             ..self.rows_of(agent)
         };
-        for text in &mut waiting.sending {
+        let texts = waiting.sending.iter_mut();
+        for text in texts.chain(waiting.queued.iter_mut().map(|queued| &mut queued.text)) {
+            looks.want(text);
             *text = looks.plain(text).into_owned();
-        }
-        for queued in &mut waiting.queued {
-            queued.text = looks.plain(&queued.text).into_owned();
         }
         if waiting != self.told {
             self.told.clone_from(&waiting);
