@@ -1,6 +1,6 @@
 use crate::{
     AgentEvent, AgentId, EventSender,
-    agent::{InstructionSource, Instructions},
+    agent::{InstructionSource, Instructions, deferred_warning, is_deferred_instruction_len},
     journal::{JournalChange, SessionJournalSnapshot},
     prompt::{PromptId, PromptSource, ResolvedSlots, Slot},
     state::{StateAccess, StateError, StateScope, validate_access},

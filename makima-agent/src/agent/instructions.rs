@@ -657,6 +657,43 @@ mod tests {
     }
 
     #[test]
+    fn oversized_instructions_are_replaced_with_a_stub_and_keep_source_content() {
+        let content = "x".repeat(MAX_INLINE_INSTRUCTION_BYTES + 1);
+        let source = InstructionSource {
+            path: PathBuf::from("/tmp/AGENTS.md"),
+            label: "Project instructions (/tmp/AGENTS.md)".into(),
+            content: content.clone(),
+        };
+        let instructions = Instructions::from_sources(vec![source]);
+        assert!(!instructions.text.contains(&content));
+        assert!(instructions.text.contains(&format!(
+            "over the {MAX_INLINE_INSTRUCTION_BYTES} byte prompt limit"
+        )));
+        assert!(instructions.text.contains("/tmp/AGENTS.md"));
+        assert_eq!(instructions.sources[0].content, content);
+        let warnings = instructions.deferred_warnings().collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&format!("{} bytes", content.len())));
+        assert!(warnings[0].contains(&format!("{MAX_INLINE_INSTRUCTION_BYTES} byte")));
+    }
+
+    #[test_case(MAX_INLINE_INSTRUCTION_BYTES, false ; "at_limit_is_inline")]
+    #[test_case(MAX_INLINE_INSTRUCTION_BYTES + 1, true ; "over_limit_is_deferred")]
+    fn instruction_deferral_boundary(bytes: usize, deferred: bool) {
+        let content = "x".repeat(bytes);
+        let instructions = Instructions::from_sources(vec![InstructionSource {
+            path: PathBuf::from("/tmp/AGENTS.md"),
+            label: "Project instructions".into(),
+            content: content.clone(),
+        }]);
+        assert_eq!(
+            instructions.deferred_warnings().count(),
+            usize::from(deferred)
+        );
+        assert_eq!(instructions.text.contains(&content), !deferred);
+    }
+
+    #[test]
     fn load_instructions_populates_loaded_set() {
         let dir = tempfile::tempdir().unwrap();
         let agents_path = dir.path().join("AGENTS.md");
