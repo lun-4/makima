@@ -39,9 +39,10 @@ Trust gates code. Text that a project puts into the prompt loads at any trust
 level:
 
 - `AGENTS.md` and the other instruction files
-- Commands under `.makima/commands` and `.claude/commands`
-- Skills under `.makima/skills`, `.claude/skills`, `.opencode/skills` and
-  `.agents/skills`
+- Commands under `.makima/commands`, and `.claude/commands` while
+  `plugins.inherit.skills` is on
+- Skills under `.makima/skills` and `.agents/skills`, and in the folders of
+  other agents, such as `.claude/skills`, while `plugins.inherit.skills` is on
 
 A repository can still steer the agent through what the model reads, so trust
 is not a sandbox. What limits the agent on each tool call is

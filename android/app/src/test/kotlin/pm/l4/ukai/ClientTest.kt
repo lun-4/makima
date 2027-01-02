@@ -121,13 +121,13 @@ class ClientTest {
         val ask = Ask.Other("a", null, "look there")
         show(View.NewThread(EMPTY), View.Warning("update it"), View.Contact(Contact.Connected("m", true)))
         tell(ThreadPart.Link(ThreadLink.Ready), live("half an "), ThreadPart.Asks(listOf(ask)))
-        tell(ThreadPart.Draft(Draft(Field(2u, "typed", 5u), emptyList(), emptyList(), false)))
+        tell(ThreadPart.Draft(Draft(Field(2u, "typed", 5u), emptyList(), emptyList(), false, false)))
         client.beginAnew()
         assertNull(client.form)
         assertEquals(emptyList<Ask>(), opened.asks)
         assertEquals(ThreadLink.Opening, opened.link)
         // The next core counts from the beginning too.
-        tell(live("half an answer"), ThreadPart.Draft(Draft(Field(2u, "saved", 5u), emptyList(), emptyList(), false)))
+        tell(live("half an answer"), ThreadPart.Draft(Draft(Field(2u, "saved", 5u), emptyList(), emptyList(), false, false)))
         assertEquals("half an answer", opened.live.text)
         assertEquals("saved", opened.writing.value.text)
         assertNull(client.world?.warning)
@@ -157,7 +157,7 @@ class ClientTest {
         client.pictures.attach(THREAD, Chosen("b.svg", "image/svg+xml", 3, { error("nobody took it") }))
         client.pictures.attach(THREAD, Chosen("c.png", "image/png", 3, gone))
         val shown = listOf(Attached(1u, "a.png", false), Attached(3u, "c.png", false))
-        val draft = Draft(Field(1u, "", 0u), emptyList(), shown, true)
+        val draft = Draft(Field(1u, "", 0u), emptyList(), shown, true, false)
         repeat(2) { show(View.Thread(THREAD, ThreadPart.Draft(draft))) }
         assertEquals(shown, opened.pictures)
         assertEquals(true, opened.isHeld)
@@ -185,7 +185,7 @@ class ClientTest {
             client.pictures.attach(THREAD, Chosen("$at.png", "image/png", 3, read))
         }
         val shown = listOf(Attached(1u, "0.png", false), Attached(2u, "1.png", false))
-        show(View.Thread(THREAD, ThreadPart.Draft(Draft(Field(1u, "", 0u), emptyList(), shown, false))))
+        show(View.Thread(THREAD, ThreadPart.Draft(Draft(Field(1u, "", 0u), emptyList(), shown, false, false))))
         assertEquals(listOf(0), begun)
         files[0].complete("aW1n")
         assertEquals(listOf(0, 1), begun)

@@ -754,6 +754,8 @@ pub(super) fn looks_back(tui: &mut Tui) {
     const CHOICE: &str = "Current context";
     const REFUSED: &str = "the agent is not idle";
     let is_refused = Cell::new(true);
+    // An answer is on screen before its turn ends, and until then the keys would stop the turn.
+    tui.wait_for_frame(WORKS, false);
     while is_refused.get() {
         tui.type_keys(ESCAPE_TWICE);
         tui.wait_until("what to go back to", |frame| {
