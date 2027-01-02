@@ -50,7 +50,7 @@ use crate::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use crate::session::options::SessionOptionError;
 use crate::session::writer::SessionWriter;
 use crate::session::{AnswerRouter, SessionEventPump};
-use crate::template::{self, IDENTITY_NAME_VAR, env_vars_for};
+use crate::template::{self, IDENTITY_NAME_VAR, Vars, env_vars_for};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
     Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
@@ -672,7 +672,7 @@ impl SystemPrompt {
 
     /// The values [`Self::compose`] builds from. An override holds none,
     /// and the date, folder and platform are only there with the text of
-    /// the environment section that names them.
+    /// the environment section or of the default template that names them.
     fn frame(
         &self,
         cwd: &Path,
@@ -688,12 +688,19 @@ impl SystemPrompt {
         let vars = env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name);
         let current = self.modes.current(mode);
         let mode_prompt = build_mode_system_prompt(&vars, definition.unwrap_or(&current), mode);
-        let frame = if slots.text(TextId::Environment).is_some() {
-            PromptFrame::default().vars(&vars)
-        } else {
-            PromptFrame::default()
-        };
-        let frame = frame.mode(mode, &mode_prompt).instructions(instructions);
+        let environment = slots.text(TextId::Environment).is_some();
+        let template_text = slots
+            .default_template()
+            .and_then(|name| slots.template(name))
+            .map(|entry| entry.template.text.as_str());
+        let named = vars
+            .entries()
+            .filter(|(key, _)| environment || template_text.is_some_and(|text| text.contains(key)))
+            .fold(Vars::new(), |named, (key, value)| named.set(key, value));
+        let frame = PromptFrame::default()
+            .vars(&named)
+            .mode(mode, &mode_prompt)
+            .instructions(instructions);
         match slots.default_template() {
             Some(template) => frame.template(slots, template, &vars),
             None => frame,
