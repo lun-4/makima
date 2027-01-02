@@ -254,12 +254,13 @@ impl App {
     }
 
     /// The fork put {prompt} into the session as the draft of this client,
-    /// without images. The ones that are pasted here stay.
+    /// without images, so the field shows it without their markers, and that
+    /// is saved. The images that are pasted here stay.
     /// Another chat than {chat} may have come to the front meanwhile.
     pub(super) fn show_rewound(&mut self, chat: Chat, prompt: String) {
-        let prompt = without_markers(&prompt, usize::MAX);
         self.drafts
             .went_back(chat, prompt.clone(), MakimaId::generate());
+        let prompt = without_markers(&prompt, usize::MAX);
         if chat != self.loaded_chat {
             let text = self.change_parked(chat, |input| {
                 let Submission { text, images } = input.typed();
@@ -458,7 +459,7 @@ mod tests {
     use test_case::test_case;
 
     use crate::components::input::Pasted;
-    use crate::text_buffer::markers::with_all_markers;
+    use crate::text_buffer::markers::{with_all_markers, without_markers_beyond};
 
     const MARKER_HEAD: &str = "[Image";
 
@@ -630,6 +631,19 @@ mod tests {
         let kept = app.journal().unwrap().projection();
         let images = kept.draft(None).unwrap().images();
         assert_eq!(images, [json!(screenshot("bmV4dA=="))]);
+    }
+
+    /// Its images do not come back, so neither do their markers, and the draft
+    /// without them is saved.
+    #[test]
+    fn a_rewound_prompt_comes_back_without_markers() {
+        const PROMPT: &str = "went back to this";
+        let mut app = test_app();
+        app.finish_root_rewind(format!("{PROMPT} [Image 1]"));
+        assert_eq!(app.input_box.buffer.value(), PROMPT);
+        app.persist_input();
+        let kept = app.journal().unwrap().projection();
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(PROMPT));
     }
 
     #[test]
@@ -1379,7 +1393,8 @@ mod tests {
             self.write_both(MakimaId::generate, drafts);
             self.app.restore_resumed_session();
             let found = &drafts[0];
-            let marked = with_all_markers(found.text.clone(), found.images.len());
+            let count = found.images.len();
+            let marked = with_all_markers(without_markers_beyond(&found.text, count), count);
             let typed = self.app.input_box.typed();
             let is_found = typed.text == marked && typed.images == found.images;
             assert!(is_found, "{}", self.story());

@@ -12,7 +12,9 @@ use crate::highlight::TAB_SPACES;
 pub mod layout;
 pub mod markers;
 
-use markers::{marker, markers, remove_markers, replace_markers, with_all_markers};
+use markers::{
+    marker, markers, remove_markers, replace_markers, with_all_markers, without_markers_beyond,
+};
 
 /// How many line changes a reader can catch up from before it must rebuild.
 const CHANGE_LOG: usize = 64;
@@ -144,9 +146,10 @@ impl TextBuffer {
         }
     }
 
-    /// {text} with {images}, and a marker at the end for each image that it
-    /// has none for.
+    /// {text} with {images}, a marker at the end for each image that it has
+    /// none for, and none for an image that is not there.
     pub fn with_images(text: String, images: Vec<ImageSource>) -> Self {
+        let text = without_markers_beyond(&text, images.len());
         let mut buffer = Self::new(with_all_markers(text, images.len()));
         buffer.images = images;
         buffer

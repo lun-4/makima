@@ -51,7 +51,9 @@ use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
 use crate::components::image_viewer::ImageViewer;
-use crate::components::input::{ImagePaste, InputAction, InputBox, ParkedInput, Submission};
+use crate::components::input::{
+    ImagePaste, InputAction, InputBox, ParkedInput, Pasted, Submission,
+};
 use crate::components::keybindings::{self, Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -396,9 +398,9 @@ pub struct App {
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
     pub(crate) image_paste_rx: Vec<ImagePaste>,
-    /// Images read from the web for `![alt](url)`, by address. `None` while
-    /// one is read.
-    pub(crate) fetched_images: HashMap<String, image_paste::Fetched>,
+    /// Images read from the web for `![alt](url)`, by address, so none is
+    /// read twice.
+    pub(crate) fetched_images: HashMap<String, Pasted>,
     pub(super) image_viewer: ImageViewer,
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
@@ -2147,7 +2149,7 @@ impl App {
             BuiltinAction::LineStart => return self.edit_prompt(key::LINE_START),
             BuiltinAction::LineEnd => return self.edit_prompt(key::LINE_END),
             BuiltinAction::Undo => return self.edit_prompt(key::UNDO),
-            BuiltinAction::PasteImage if self.image_paste_rx.is_empty() => {
+            BuiltinAction::PasteImage if !self.reads_pasted() => {
                 self.start_image_paste();
             }
             BuiltinAction::PasteImage => {}
@@ -2343,7 +2345,7 @@ impl App {
                         .current_submission()
                         .map_or_else(Vec::new, |sub| self.handle_submit(sub));
                 }
-                let images = self.input_box.take_pending_images();
+                let images = self.input_box.pending_images().to_vec();
                 self.input_box.record_and_discard(text.clone());
                 self.file_completion.close();
                 return self.run_typed_command(Submission { text, images });
@@ -2828,6 +2830,7 @@ impl App {
         let is_message = !matches!(class, SlashClass::Command(_))
             && shell::parse_shell_prefix(&sub.text).is_none();
         // It belongs to this message, and would end up in the next one.
+        self.forget_gone_links();
         if is_message && !self.image_paste_rx.is_empty() {
             self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
@@ -3907,7 +3910,7 @@ impl App {
     /// paths of images for those. Without vision they stay text.
     fn attach_pasted_images(&mut self, text: &str) -> bool {
         if text.is_empty() {
-            if self.image_paste_rx.is_empty() {
+            if !self.reads_pasted() {
                 self.start_image_paste();
             }
             return true;

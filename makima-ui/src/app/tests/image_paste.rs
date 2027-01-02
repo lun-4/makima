@@ -300,10 +300,7 @@ fn finish_reading(app: &mut App) {
             .expect("the image is read");
         let (read, reading) = flume::bounded(1);
         read.send(result).unwrap();
-        app.image_paste_rx.push(ImagePaste {
-            reading,
-            url: paste.url,
-        });
+        app.image_paste_rx.push(ImagePaste { reading, ..paste });
     }
     assert_eq!(app.poll_image_paste(), Dirty::YES);
 }
@@ -469,4 +466,57 @@ fn the_same_link_twice_is_read_once_and_marked_twice() {
     server.join().unwrap();
     assert_eq!(app.input_box.buffer.value(), "[Image 1] and [Image 1]");
     assert_eq!(app.input_box.pending_images().len(), 1);
+}
+
+/// The main chat and a subagent chat, both with a model that takes images.
+fn app_with_two_chats() -> (App, [AgentRef; 2]) {
+    let mut app = test_app();
+    let root = selected_agent(&app);
+    let (child, _) = spawn_input_child_under(
+        &mut app,
+        TASK_ID,
+        SUBAGENT_NAME,
+        AgentMode::Build,
+        Some(root.clone()),
+    );
+    for agent in [&root, &child] {
+        let model = Model {
+            vision: Some(true),
+            ..test_model()
+        };
+        commit_model(&agent.actor().unwrap(), model);
+    }
+    app.hear_until_now();
+    (app, [root, child])
+}
+
+#[test]
+fn a_link_in_another_chat_is_read_for_that_chat() {
+    let (_go, wait) = flume::bounded(1);
+    let (url, _server) = serve_once(png_bytes(), wait, true);
+    let (mut app, [root, child]) = app_with_two_chats();
+    let link = format!("{LINK_PREFIX}![]({url})");
+    type_text(&mut app, &link);
+    assert_eq!(app.image_paste_rx.len(), 1);
+    focus_chat(&mut app, 1, &child);
+    type_text(&mut app, &link);
+    assert_eq!(app.image_paste_rx.len(), 1, "a reading of its own");
+    focus_chat(&mut app, 0, &root);
+    assert_eq!(app.image_paste_rx[0].links, [format!("![]({url})")]);
+}
+
+#[test]
+fn a_link_that_is_read_neither_holds_back_ctrl_v_nor_a_message_without_it() {
+    let (_go, wait) = flume::bounded(1);
+    let (url, _server) = serve_once(png_bytes(), wait, true);
+    let mut app = test_app();
+    type_text(&mut app, &format!("{LINK_PREFIX}![]({url})"));
+    app.run_builtin(BuiltinAction::PasteImage);
+    assert_eq!(app.image_paste_rx.len(), 2, "the clipboard is read too");
+    app.image_paste_rx.retain(|paste| paste.url.is_some());
+
+    app.input_box.set_input(LINK_PREFIX.into());
+    app.press_enter();
+    assert!(app.image_paste_rx.is_empty(), "the link went");
+    assert_ne!(app.last_notice(), Some(IMAGE_NOT_READ));
 }

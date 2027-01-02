@@ -6,6 +6,8 @@ use std::ops::Range;
 
 const HEAD: &str = "[Image ";
 const TAIL: char = ']';
+/// What starts a command or a `!` command.
+const COMMAND_PREFIXES: [char; 2] = ['/', '!'];
 
 pub fn marker(number: usize) -> String {
     format!("{HEAD}{number}{TAIL}")
@@ -94,6 +96,34 @@ pub fn without_markers(text: &str, count: usize) -> String {
     left
 }
 
+/// {text} with the markers that it starts with behind the rest, when the rest
+/// is a command or a `!` command: an image pasted before `/btw` is one that the
+/// command takes.
+pub fn commands_first(text: String, count: usize) -> String {
+    let mut rest = text.trim_start();
+    let mut leading = Vec::new();
+    let first = |rest: &str| {
+        markers(rest, count)
+            .next()
+            .filter(|(range, _)| range.start == 0)
+    };
+    while let Some((range, _)) = first(rest) {
+        leading.push(&rest[range.clone()]);
+        rest = rest[range.end..].trim_start();
+    }
+    if leading.is_empty() || !rest.starts_with(COMMAND_PREFIXES) {
+        return text;
+    }
+    format!("{rest} {}", leading.join(" "))
+}
+
+/// {text} without markers of images beyond {count}, which another client or
+/// an older save may have left, and which the next image would take.
+pub fn without_markers_beyond(text: &str, count: usize) -> String {
+    let (left, _) = remove_markers(text, usize::MAX, 0, |number| number > count);
+    left
+}
+
 /// {text} with a marker at its end for each of images 1 to {count} that it
 /// has none for, as text that comes from elsewhere may lack them.
 pub fn with_all_markers(text: String, count: usize) -> String {
@@ -143,6 +173,20 @@ mod tests {
     fn a_marker_goes_with_a_space(text: &str, count: usize, expected: &str) {
         let (left, _) = remove_markers(text, count, 0, |number| number == 2);
         assert_eq!(left, expected);
+    }
+
+    #[test_case("[Image 1]/btw why", "/btw why [Image 1]" ; "a_command")]
+    #[test_case("[Image 1] [Image 2] !ls", "!ls [Image 1] [Image 2]" ; "a_shell_command")]
+    #[test_case("[Image 1] look", "[Image 1] look" ; "a_message")]
+    #[test_case("/btw [Image 1]", "/btw [Image 1]" ; "a_command_before")]
+    fn a_command_goes_before_the_markers_it_follows(text: &str, expected: &str) {
+        assert_eq!(commands_first(text.into(), 2), expected);
+    }
+
+    #[test_case("a [Image 2] b [Image 1]", 1, "a b [Image 1]" ; "one_too_many")]
+    #[test_case("[Image 3]", 0, "" ; "no_images")]
+    fn markers_of_images_that_are_not_there_go(text: &str, count: usize, expected: &str) {
+        assert_eq!(without_markers_beyond(text, count), expected);
     }
 
     #[test_case("", 2, "[Image 1] [Image 2]" ; "empty")]

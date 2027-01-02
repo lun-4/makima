@@ -7,7 +7,9 @@ use crate::highlight;
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
-use crate::text_buffer::markers::{marker, replace_markers, with_all_markers, without_markers};
+use crate::text_buffer::markers::{
+    commands_first, marker, replace_markers, with_all_markers, without_markers,
+};
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
 use crate::theme;
 
@@ -178,6 +180,8 @@ pub(crate) struct ImagePaste {
     pub(crate) reading: flume::Receiver<Result<Pasted, String>>,
     /// The web address it comes from.
     pub(crate) url: Option<String>,
+    /// The `![alt](url)` in the prompt that wait for it.
+    pub(crate) links: Vec<String>,
 }
 
 /// An image that was read, with its name for the chip, and the text of the
@@ -192,7 +196,11 @@ pub(crate) struct Pasted {
 #[cfg(test)]
 impl From<flume::Receiver<Result<Pasted, String>>> for ImagePaste {
     fn from(reading: flume::Receiver<Result<Pasted, String>>) -> Self {
-        Self { reading, url: None }
+        Self {
+            reading,
+            url: None,
+            links: Vec::new(),
+        }
     }
 }
 
@@ -520,7 +528,8 @@ impl InputBox {
     }
 
     pub(crate) fn current_submission(&self) -> Option<Submission> {
-        let text = self.buffer.value().trim().to_string();
+        let count = self.buffer.images().len();
+        let text = commands_first(self.buffer.value().trim().to_string(), count);
         if text.is_empty() && self.buffer.images().is_empty() {
             return None;
         }
@@ -550,9 +559,11 @@ impl InputBox {
         self.discard();
     }
 
-    /// The history keeps no images, so it keeps none of their markers either.
+    /// The history keeps no images, so it keeps none of the markers of those
+    /// that are attached either.
     fn record(&mut self, entry: String) {
-        if let Some(prompt) = self.history.push(without_markers(&entry, usize::MAX))
+        let entry = without_markers(&entry, self.buffer.images().len());
+        if let Some(prompt) = self.history.push(entry)
             && let Some(worker) = &self.worker
         {
             worker.save_prompt(prompt, self.history.max_entries(), HISTORY_NOT_SAVED);
@@ -630,6 +641,7 @@ impl InputBox {
 
     /// Starts over with {typed}, and the caret behind it.
     pub(crate) fn replace(&mut self, typed: Submission) {
+        self.strip.unfocus();
         self.recalled = None;
         self.preferred_column = None;
         self.buffer = TextBuffer::with_images(typed.text, typed.images);
@@ -668,6 +680,7 @@ impl InputBox {
 
     /// Takes the images and their markers out of the prompt, with no undo
     /// step.
+    #[cfg(test)]
     pub(crate) fn take_pending_images(&mut self) -> Vec<ImageSource> {
         let images = self.buffer.images().to_vec();
         self.buffer.drop_images_from(0);
@@ -791,6 +804,7 @@ impl InputBox {
     /// replaces. A marker that `s` lacks goes to its end.
     pub fn set_input(&mut self, s: String) {
         self.preferred_column = None;
+        self.strip.unfocus();
         self.buffer = TextBuffer::with_images(s, self.buffer.images().to_vec());
     }
 

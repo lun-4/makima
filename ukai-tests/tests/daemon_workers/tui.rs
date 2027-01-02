@@ -717,7 +717,7 @@ fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str
     let picture = folder.join("pixel.png");
     fs::write(&picture, super::web::PICTURE).unwrap();
     tui.type_keys(format!("\x1b[200~{}\x1b[201~", picture.display()).as_bytes());
-    tui.wait_for_text("1 image");
+    tui.wait_for_text("[Image 1]");
     command(tui, "look at both");
     let turn = provider.next_turn();
     assert!(turn.request.contains("needle-in-there"));

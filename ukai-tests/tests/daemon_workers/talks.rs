@@ -832,7 +832,7 @@ fn pictures() {
     fs::write(&picture, PICTURE).unwrap();
     let pasted = format!("\x1b[200~{}\x1b[201~", picture.display());
     talk.tui.type_keys(pasted.as_bytes());
-    talk.tui.wait_for_text("1 image");
+    talk.tui.wait_for_text("[Image 1]");
     let turn = talk.ask("look");
     turn.call("view_image", &json!({ "path": picture }));
     talk.next_turn().finish(DONE);

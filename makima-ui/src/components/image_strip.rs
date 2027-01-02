@@ -33,6 +33,8 @@ const UNNAMED: &str = "image";
 const MIME_PREFIX: &str = "image/";
 const REMOVE: &str = "×";
 const GAP: u16 = 1;
+/// What a `+N` takes after the thumbnails that fit.
+const MORE_COLUMNS: u16 = 4;
 /// What a chip has behind its label: the `×` and the `]`.
 const CHIP_TAIL: u16 = 2;
 const ELLIPSIS: char = '…';
@@ -327,19 +329,26 @@ impl ImageStrip {
             .map(|(index, source)| (self.thumbnail_width(source), number_width(index)))
             .collect();
         let taken = |(picture, number): &(u16, u16)| picture + number + GAP;
+        // Room for the `+N` behind image {index}, when others follow it.
+        let room_for_more = |index: usize| match index + 1 < images.len() {
+            true => MORE_COLUMNS,
+            false => 0,
+        };
         let mut first = 0;
         if let Some(focus) = self.focus {
             let wide = |first: usize| widths[first..=focus].iter().map(taken).sum::<u16>();
-            while first < focus && wide(first) > area.width {
+            while first < focus && wide(first) + room_for_more(focus) > area.width {
                 first += 1;
             }
         }
         let mut x = area.x;
         for (index, source) in images.iter().enumerate().skip(first) {
             let (width, label_width) = widths[index];
-            if x.saturating_add(width + label_width) > area.right() {
+            let end = x.saturating_add(width + label_width);
+            if end.saturating_add(room_for_more(index)) > area.right() {
                 let more = format!("+{}", images.len() - index);
-                let rest = Rect::new(x, area.y + rows / 2, area.right() - x, 1);
+                let left = area.right().saturating_sub(x);
+                let rest = Rect::new(x.min(area.right()), area.y + rows / 2, left, 1);
                 frame.render_widget(Paragraph::new(Span::styled(more, t.tool_dim)), rest);
                 break;
             }

@@ -1,3 +1,4 @@
+use std::mem;
 use std::path::PathBuf;
 use std::thread;
 
@@ -20,24 +21,19 @@ const TOO_MANY_LINKS: &str = "Links of images read at once, at most:";
 /// again.
 const MOST_FETCHED: usize = 16;
 
-/// What became of an address of `![alt](url)`.
-pub(crate) enum Fetched {
-    /// With the links that wait for it.
-    Reading(Vec<String>),
-    Read(Pasted),
-}
-
 impl App {
     pub(super) fn start_file_image_paste(&mut self, path: PathBuf, media_type: ImageMediaType) {
         let msg = format!("Reading {}...", path.display());
-        self.spawn_image_load(msg, None, move || image::load_file(&path, media_type));
+        self.spawn_image_load(msg, None, Vec::new(), move || {
+            image::load_file(&path, media_type)
+        });
     }
 
     /// The image on the clipboard, or the one whose path it holds.
     pub(super) fn start_image_paste(&mut self) {
         let cwd = self.focused_cwd();
         let load = move || image::load_clipboard(&cwd);
-        self.spawn_image_load("Reading clipboard...".into(), None, load);
+        self.spawn_image_load("Reading clipboard...".into(), None, Vec::new(), load);
     }
 
     /// Reads the images of the `![alt](url)` in {links}, each address once:
@@ -50,79 +46,94 @@ impl App {
         if !self.focused_supports_vision() {
             return self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
         }
-        if links.len() > MOST_LINKS {
-            self.notify(Notice::warn(format!("{TOO_MANY_LINKS} {MOST_LINKS}")));
-        }
-        for link in links.into_iter().take(MOST_LINKS) {
-            match self.fetched_images.get_mut(&link.url) {
-                Some(Fetched::Read(read)) => {
-                    let pasted = Pasted {
-                        replaces: Some(link.markdown),
-                        ..read.clone()
-                    };
-                    self.attach(pasted);
+        let mut is_told = false;
+        for link in links {
+            let reading = self.image_paste_rx.iter_mut();
+            let mut reading = reading.filter(|paste| paste.url.is_some());
+            if let Some(paste) = reading.find(|paste| paste.url.as_ref() == Some(&link.url)) {
+                paste.links.push(link.markdown);
+            } else if let Some(read) = self.fetched_images.get(&link.url) {
+                let pasted = Pasted {
+                    replaces: Some(link.markdown),
+                    ..read.clone()
+                };
+                self.attach(pasted);
+            } else if self
+                .image_paste_rx
+                .iter()
+                .filter(|paste| paste.url.is_some())
+                .count()
+                >= MOST_LINKS
+            {
+                if !mem::replace(&mut is_told, true) {
+                    self.notify(Notice::warn(format!("{TOO_MANY_LINKS} {MOST_LINKS}")));
                 }
-                Some(Fetched::Reading(waiting)) => waiting.push(link.markdown),
-                None => {
-                    let reading = Fetched::Reading(vec![link.markdown]);
-                    self.fetched_images.insert(link.url.clone(), reading);
-                    let msg = format!("Reading {}...", link.url);
-                    let url = link.url.clone();
-                    self.spawn_image_load(msg, Some(link.url), move || image::load_url(&url));
-                }
+            } else {
+                let msg = format!("Reading {}...", link.url);
+                let url = link.url.clone();
+                let links = vec![link.markdown];
+                self.spawn_image_load(msg, Some(link.url), links, move || image::load_url(&url));
             }
         }
     }
 
-    /// What was read for an address: the image for each link that waited for
-    /// it. It is kept, so the address is not read again.
+    /// What was read for {paste}: the image for each link that waited for it.
+    /// It is kept, so the address is not read again.
     fn settle(
         &mut self,
-        url: Option<String>,
+        paste: ImagePaste,
         result: Result<Pasted, String>,
     ) -> Result<Vec<Pasted>, String> {
-        let Some(url) = url else {
+        let Some(url) = paste.url else {
             return result.map(|pasted| vec![pasted]);
         };
-        let waiting = match self.fetched_images.remove(&url) {
-            Some(Fetched::Reading(waiting)) => waiting,
-            _ => Vec::new(),
-        };
         let read = result?;
-        if self.fetched_images.len() >= MOST_FETCHED {
-            let is_read = |(url, fetched): (&String, &Fetched)| {
-                matches!(fetched, Fetched::Read(_)).then(|| url.clone())
-            };
-            if let Some(old) = self.fetched_images.iter().find_map(is_read) {
-                self.fetched_images.remove(&old);
-            }
+        if self.fetched_images.len() >= MOST_FETCHED
+            && let Some(old) = self.fetched_images.keys().next().cloned()
+        {
+            self.fetched_images.remove(&old);
         }
-        self.fetched_images.insert(url, Fetched::Read(read.clone()));
-        let each = waiting.into_iter().map(|markdown| Pasted {
+        self.fetched_images.insert(url, read.clone());
+        let each = paste.links.into_iter().map(|markdown| Pasted {
             replaces: Some(markdown),
             ..read.clone()
         });
         Ok(each.collect())
     }
 
+    /// Whether Ctrl+V or an empty paste would read the clipboard twice.
+    pub(super) fn reads_pasted(&self) -> bool {
+        self.image_paste_rx.iter().any(|paste| paste.url.is_none())
+    }
+
+    /// Lets go of what is read for links that are not in the prompt any more,
+    /// so a message does not wait for them.
+    pub(super) fn forget_gone_links(&mut self) {
+        let text = self.input_box.buffer.value();
+        self.image_paste_rx.retain(|paste| {
+            paste.url.is_none() || paste.links.iter().any(|link| text.contains(link.as_str()))
+        });
+    }
+
     fn spawn_image_load(
         &mut self,
         flash: String,
         url: Option<String>,
+        links: Vec<String>,
         f: impl FnOnce() -> Result<Pasted, String> + Send + 'static,
     ) {
         if !self.focused_supports_vision() {
-            self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
-            if let Some(url) = url {
-                self.fetched_images.remove(&url);
-            }
-            return;
+            return self.notify(Notice::warn(IMAGE_NOT_SUPPORTED_MSG));
         }
         let (tx, reading) = flume::bounded(1);
         thread::spawn(move || {
             let _ = tx.send(f());
         });
-        self.image_paste_rx.push(ImagePaste { reading, url });
+        self.image_paste_rx.push(ImagePaste {
+            reading,
+            url,
+            links,
+        });
         self.notify(Notice::info(flash));
     }
 
@@ -131,19 +142,18 @@ impl App {
     pub(super) fn attach_parked_images(&mut self) {
         let mut read = Vec::new();
         for (chat, parked) in &mut self.parked_inputs {
-            parked
-                .image_pastes
-                .retain(|paste| match paste.reading.try_recv() {
-                    Err(TryRecvError::Empty) => true,
+            for paste in mem::take(&mut parked.image_pastes) {
+                match paste.reading.try_recv() {
+                    Err(TryRecvError::Empty) => parked.image_pastes.push(paste),
                     result => {
                         let result = result.unwrap_or_else(|_| Err(READING_STOPPED.into()));
-                        read.push((*chat, paste.url.clone(), result));
-                        false
+                        read.push((*chat, paste, result));
                     }
-                });
+                }
+            }
         }
-        for (chat, url, result) in read {
-            let pasted = match self.settle(url, result) {
+        for (chat, paste, result) in read {
+            let pasted = match self.settle(paste, result) {
                 Ok(pasted) => pasted,
                 Err(error) => {
                     self.paste_failed(&error);
@@ -167,6 +177,7 @@ impl App {
         }
     }
 
+    /// In the order they were pasted, of those that are read.
     pub fn poll_image_paste(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         let mut i = 0;
@@ -179,9 +190,9 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => Err(READING_STOPPED.into()),
             };
-            let url = self.image_paste_rx.swap_remove(i).url;
+            let paste = self.image_paste_rx.remove(i);
             dirty = Dirty::YES;
-            match self.settle(url, result) {
+            match self.settle(paste, result) {
                 Ok(pasted) => pasted.into_iter().for_each(|pasted| self.attach(pasted)),
                 Err(error) => self.paste_failed(&error),
             }

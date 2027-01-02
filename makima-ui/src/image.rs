@@ -133,10 +133,8 @@ pub(crate) fn link_at_end(text: &str) -> Option<ImageLink> {
 /// The `![alt](url)` that {text} starts with.
 fn link_at(text: &str) -> Option<ImageLink> {
     let rest = text.strip_prefix(LINK_HEAD)?;
-    let (alt, rest) = rest.split_once(LINK_MIDDLE)?;
-    if alt.contains(['[', ']', '\n']) {
-        return None;
-    }
+    let alt = &rest[..rest.find(['[', ']', '\n'])?];
+    let rest = rest[alt.len()..].strip_prefix(LINK_MIDDLE)?;
     let end = link_end(rest)?;
     let url = &rest[..end];
     let parsed = Url::parse(url).ok()?;

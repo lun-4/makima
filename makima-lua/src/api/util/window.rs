@@ -40,6 +40,12 @@ impl WindowSize {
         WIDTH.resolve(cols)
     }
 
+    /// The most rows a window takes on a terminal {rows} tall, border
+    /// included.
+    pub fn tallest(rows: u16) -> u16 {
+        MAX_HEIGHT.resolve(rows).max(SMALLEST_HEIGHT).min(rows)
+    }
+
     /// Width and height on a terminal of {cols} by {rows}, for content that
     /// needs {height} rows. The border counts in all of them.
     pub fn fit(&mut self, cols: u16, rows: u16, height: u16) -> (u16, u16) {
