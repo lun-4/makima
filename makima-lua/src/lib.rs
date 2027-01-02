@@ -128,7 +128,7 @@ pub use api::completion::{
     ActiveAtToken, AtToken, AtTokenStatus, CompletionCtx, ItemSpec, active_at_token,
     is_trailing_at_token_punctuation, parse_at_tokens,
 };
-pub use api::net::set_allowed_private_hosts;
+pub use api::net::{fetch_guarded, set_allowed_private_hosts};
 pub use api::renderer::RenderedToken;
 pub use makima_protocol::reference::{InputSurface, intent_tokens};
 

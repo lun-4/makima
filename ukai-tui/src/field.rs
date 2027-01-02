@@ -38,7 +38,7 @@ pub(super) struct TextField {
 impl TextField {
     pub(super) fn new() -> Self {
         Self {
-            input: InputBox::new(Default::default(), INPUT_ROWS),
+            input: InputBox::new(Default::default(), INPUT_ROWS, false),
             // The core counts from 1.
             revision: 0,
             written: Default::default(),

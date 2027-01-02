@@ -9,6 +9,8 @@ pub(crate) mod file_picker;
 mod file_walker;
 pub mod front;
 pub(crate) mod help_modal;
+pub(crate) mod image_strip;
+pub(crate) mod image_viewer;
 pub mod input;
 pub mod keybindings;
 pub mod list_picker;

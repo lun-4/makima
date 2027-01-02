@@ -50,7 +50,10 @@ use crate::components::file_completion::{
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
-use crate::components::input::{InputAction, InputBox, ParkedInput, Submission};
+use crate::components::image_viewer::ImageViewer;
+use crate::components::input::{
+    ImagePaste, InputAction, InputBox, ParkedInput, Pasted, Submission,
+};
 use crate::components::keybindings::{self, Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -76,7 +79,8 @@ use crate::image;
 use crate::model_facts::ModelFacts;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::SelectionState;
-use crate::text_buffer::{EditKind, is_newline_key};
+use crate::text_buffer::markers::without_markers;
+use crate::text_buffer::{EditKind, TextBuffer, is_newline_key};
 #[cfg(test)]
 pub(crate) use crossterm::event::KeyEventKind;
 use crossterm::event::{
@@ -153,6 +157,8 @@ use session_state::{ConfigSource, SessionState};
 pub(crate) use shared_toasts::OtherToast;
 use shared_toasts::SharedToasts;
 
+/// Typing it may close an `![alt](url)`.
+const LINK_END: char = ')';
 const IMAGE_NOT_READ: &str = "The image is still being read. Send the message once it is attached";
 const EXIT_COMMAND: &str = "exit";
 const WORKER_LOST_MSG: &str =
@@ -403,7 +409,11 @@ pub struct App {
     changed_at: Option<u64>,
     /// What the session keeps of what is typed in each chat.
     drafts: Drafts<ImageSource>,
-    pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
+    pub(crate) image_paste_rx: Vec<ImagePaste>,
+    /// Images read from the web for `![alt](url)`, by address, so none is
+    /// read twice.
+    pub(crate) fetched_images: HashMap<String, Pasted>,
+    pub(super) image_viewer: ImageViewer,
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
@@ -474,6 +484,7 @@ impl App {
         let mut input_box = InputBox::new(
             InputHistory::new(Vec::new(), input_history_size),
             ui_config.max_input_lines,
+            ui_config.inline_images,
         );
         let (history_tx, stored_history) = flume::bounded(1);
         let history = lua_event_handle.input_history(input_history_size);
@@ -558,6 +569,8 @@ impl App {
             changed_at: None,
             drafts: Drafts::default(),
             image_paste_rx: vec![],
+            fetched_images: HashMap::new(),
+            image_viewer: ImageViewer::new(ui_config.inline_images),
             trust_grant: None,
             #[cfg(test)]
             fixture: tests::Fixture::new(command_runtime),
@@ -1223,6 +1236,19 @@ impl App {
                 self.toast_event(id, ToastEvent::Dismissed);
                 vec![]
             }
+            ClickTarget::PromptImage(index) => {
+                let source = self.input_box.pending_images().get(index).cloned();
+                if let (Some(source), Some(name)) = (source, self.input_box.image_name(index)) {
+                    self.image_viewer
+                        .open(source, format!("{} {name}", index + 1));
+                }
+                vec![]
+            }
+            ClickTarget::PromptImageRemove(index) => {
+                self.input_box.remove_image(index);
+                self.wrote();
+                vec![]
+            }
             ClickTarget::BarItem(handle) => {
                 self.lua_event_handle.click_region(handle, None);
                 vec![]
@@ -1756,6 +1782,10 @@ impl App {
                 self.help_modal.handle_key(key);
                 return Some(vec![]);
             }
+            Front::Above(Over::Image) => {
+                self.image_viewer.handle_key(key);
+                return Some(vec![]);
+            }
             Front::Above(Over::Picker(picker)) => return Some(self.handle_picker_key(picker, key)),
             Front::Permission => {
                 if let Some(answer) = self.permission_prompt.handle_key(key) {
@@ -2150,7 +2180,7 @@ impl App {
             BuiltinAction::LineStart => return self.edit_prompt(key::LINE_START),
             BuiltinAction::LineEnd => return self.edit_prompt(key::LINE_END),
             BuiltinAction::Undo => return self.edit_prompt(key::UNDO),
-            BuiltinAction::PasteImage if self.image_paste_rx.is_empty() => {
+            BuiltinAction::PasteImage if !self.reads_pasted() => {
                 self.start_image_paste();
             }
             BuiltinAction::PasteImage => {}
@@ -2360,7 +2390,7 @@ impl App {
                         .current_submission()
                         .map_or_else(Vec::new, |sub| self.handle_submit(sub));
                 }
-                let images = self.input_box.take_pending_images();
+                let images = self.input_box.pending_images().to_vec();
                 self.input_box.record_and_discard(text.clone());
                 self.file_completion.close();
                 return self.run_typed_command(Submission { text, images });
@@ -2394,6 +2424,12 @@ impl App {
             return vec![];
         }
         let action = self.input_box.handle_key(key);
+        if key.code == KeyCode::Char(LINK_END) {
+            let line = self.input_box.buffer.line(self.input_box.buffer.y());
+            let before = &line[..TextBuffer::char_to_byte(line, self.input_box.buffer.x())];
+            let links = image::link_at_end(before).into_iter().collect();
+            self.fetch_image_links(links);
+        }
         self.handle_input_action(action)
     }
 
@@ -2910,6 +2946,7 @@ impl App {
         let is_message = !matches!(class, SlashClass::Command(_))
             && shell::parse_shell_prefix(&sub.text).is_none();
         // It belongs to this message, and would end up in the next one.
+        self.forget_gone_links();
         if is_message && !self.image_paste_rx.is_empty() {
             self.notify(Notice::warn(IMAGE_NOT_READ));
             return vec![];
@@ -2944,8 +2981,10 @@ impl App {
 
     /// The only way for a command from the input, with the palette open or not. What the user sends behind
     /// one that begins a new session is not for this one.
+    /// The `[Image N]` of the images are no arguments of the command.
     fn run_typed_command(&mut self, command: Submission) -> Vec<Action> {
         let Submission { text, images } = command;
+        let text = without_markers(&text, images.len());
         if self.command_palette.resets_session(&text) {
             self.reset = Reset::Sent;
         }
@@ -3686,7 +3725,7 @@ impl App {
     }
 
     fn overlays(&self) -> impl Iterator<Item = &dyn Overlay> {
-        let others: [&dyn Overlay; 2] = [&self.help_modal, &self.screen.floats];
+        let others: [&dyn Overlay; 3] = [&self.help_modal, &self.image_viewer, &self.screen.floats];
         let pickers = PickerId::DRAW_ORDER
             .into_iter()
             .map(move |id| self.picker(id) as &dyn Overlay);
@@ -3726,7 +3765,11 @@ impl App {
         self.close_model_picker();
         self.close_command_palette();
         self.file_completion.close();
-        let others: [&mut dyn Overlay; 2] = [&mut self.help_modal, &mut self.screen.floats];
+        let others: [&mut dyn Overlay; 3] = [
+            &mut self.help_modal,
+            &mut self.image_viewer,
+            &mut self.screen.floats,
+        ];
         for overlay in others {
             overlay.close();
         }
@@ -3805,6 +3848,8 @@ impl App {
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_image_paste()
+            | self.input_box.poll_images()
+            | self.image_viewer.poll()
             | self.input_box.poll_files()
             | self.poll_at_ref_labels()
             | self.mcp_picker.refresh()
@@ -3901,6 +3946,7 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
+            self.input_box.images_cadence(),
             Cadence::when(self.asked_at_ref_labels.is_some(), Cadence::PENDING),
             self.asks_cadence(),
         ])
@@ -3930,7 +3976,7 @@ impl App {
     fn route_paste(&mut self, text: &str) {
         self.screen.box_enter = None;
         match self.front() {
-            Front::Menu | Front::Above(Over::Rewinding | Over::Help) => return,
+            Front::Menu | Front::Above(Over::Rewinding | Over::Help | Over::Image) => return,
             Front::Above(Over::Picker(PickerId::Search)) => {
                 let panel = self.chats[self.active_chat].panel_mut();
                 self.screen.paste_into_search(text, panel);
@@ -3967,7 +4013,9 @@ impl App {
         if self.input_wake_pending() || self.attach_pasted_images(text) {
             return;
         }
-        if let InputAction::PaletteSync(val) = self.input_box.handle_paste(text) {
+        let action = self.input_box.handle_paste(text);
+        self.fetch_image_links(image::image_links(text));
+        if let InputAction::PaletteSync(val) = action {
             self.pending_dirty |= self.command_palette.sync(&val);
             self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
             self.sync_file_completion();
@@ -3975,16 +4023,23 @@ impl App {
         }
     }
 
+    /// An empty paste is for the image on the clipboard, and one of only
+    /// paths of images for those. Without vision they stay text.
     fn attach_pasted_images(&mut self, text: &str) -> bool {
         if text.is_empty() {
-            if self.image_paste_rx.is_empty() {
+            if !self.reads_pasted() {
                 self.start_image_paste();
             }
             return true;
         }
-        let Some(images) = image::listed_images(text) else {
+        let cwd = self.focused_cwd();
+        let Some(images) = image::listed_images_in(text, Some(&cwd)) else {
             return false;
         };
+        if !self.focused_supports_vision() {
+            self.notify(Notice::warn(image_paste::IMAGE_NOT_SUPPORTED_MSG));
+            return false;
+        }
         for (path, media_type) in images {
             self.start_file_image_paste(path, media_type);
         }

@@ -540,7 +540,19 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Action(BuiltinAction::PasteImage),
-        description: "Paste an image from the clipboard",
+        description: "Paste an image, or the image whose path is on the clipboard",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::MacMulti(&["Alt+←", "Alt+→"], &["⌥←", "⌥→"]),
+        description: "Go over the attached images, at the end of the text",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Single("Del"),
+        description: "Remove the image that is picked",
         context: KeybindContext::Editing,
         platform: Platform::All,
     },

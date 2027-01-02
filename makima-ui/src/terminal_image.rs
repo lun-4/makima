@@ -16,11 +16,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use makima_providers::{ImageSource, MAX_IMAGE_PIXELS};
-use ratatui::layout::Size;
+use ratatui::Frame;
+use ratatui::layout::{Rect, Size};
 use ratatui_image::{
-    FontSize,
+    FontSize, Image,
     picker::{Capability, Picker, ProtocolType},
-    sliced::SlicedProtocol,
+    sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
 use crate::repaint::Dirty;
@@ -30,12 +31,15 @@ use crate::terminal_da;
 #[cfg(any(unix, test))]
 use crate::terminal_da::Da1Feature;
 
-const MAX_IMAGE_ROWS: u16 = 20;
+/// How tall an image in the conversation is at most.
+pub(crate) const MAX_IMAGE_ROWS: u16 = 20;
 /// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each. A
 /// tool returns the file it read, so no smaller limit would show all of them.
 const MAX_DECODE_ALLOC: u64 = MAX_IMAGE_PIXELS * 4;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
 const DECODE_THREAD: &str = "inline-image";
+#[cfg(test)]
+const TEST_DECODE_WAIT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 #[cfg(unix)]
 const PROBE_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -425,24 +429,27 @@ pub(crate) struct InlineImage {
     /// `None` where the text around the image already names it. Both the row
     /// count and the row itself read this, so layout and paint cannot disagree.
     fallback: Option<&'static str>,
+    max_rows: u16,
 }
 
 impl InlineImage {
-    pub fn new(source: ImageSource, fallback: Option<&'static str>) -> Self {
+    pub fn new(source: ImageSource, fallback: Option<&'static str>, max_rows: u16) -> Self {
         Self {
             source,
             state: ImageState::Idle { height: 0 },
             fallback,
+            max_rows,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
-        let protocol = encode(&source, picker, width)?;
+        let protocol = encode(&source, picker, width, MAX_IMAGE_ROWS)?;
         Ok(Self {
             source,
             state: ImageState::Ready { width, protocol },
             fallback: None,
+            max_rows: MAX_IMAGE_ROWS,
         })
     }
 
@@ -486,6 +493,7 @@ impl InlineImage {
         let (tx, result) = flume::bounded(1);
         let source = self.source.clone();
         let picker = picker.clone();
+        let rows = self.max_rows;
         self.state = ImageState::Pending {
             width,
             height: self.height(),
@@ -493,22 +501,44 @@ impl InlineImage {
         };
         let _ = decode_jobs().send(Box::new(move || {
             if !tx.is_disconnected() {
-                let _ = tx.send(encode(&source, &picker, width));
+                let _ = tx.send(encode(&source, &picker, width, rows));
             }
         }));
     }
 
     pub fn poll(&mut self) -> Dirty {
-        let ImageState::Pending { width, result, .. } = &self.state else {
+        let ImageState::Pending { result, .. } = &self.state else {
             return Dirty::NO;
         };
-        let result = match result.try_recv() {
-            Ok(result) => result,
+        match result.try_recv() {
+            Ok(result) => self.settle(Some(result)),
             Err(flume::TryRecvError::Empty) => return Dirty::NO,
-            Err(flume::TryRecvError::Disconnected) => {
-                self.state = ImageState::Failed;
-                return Dirty::YES;
-            }
+            Err(flume::TryRecvError::Disconnected) => self.settle(None),
+        }
+        Dirty::YES
+    }
+
+    /// Blocks until a pending decode is done.
+    #[cfg(test)]
+    pub(crate) fn wait(&mut self) {
+        if let ImageState::Pending { result, .. } = &self.state {
+            let result = result.recv_timeout(TEST_DECODE_WAIT);
+            assert!(
+                !matches!(result, Err(flume::RecvTimeoutError::Timeout)),
+                "decode hangs"
+            );
+            self.settle(result.ok());
+        }
+    }
+
+    /// Takes the result of a pending decode, `None` when it never came.
+    fn settle(&mut self, result: Option<Result<SlicedProtocol>>) {
+        let ImageState::Pending { width, .. } = &self.state else {
+            return;
+        };
+        let Some(result) = result else {
+            self.state = ImageState::Failed;
+            return;
         };
         self.state = match result {
             Ok(protocol) => ImageState::Ready {
@@ -520,7 +550,6 @@ impl InlineImage {
                 ImageState::Failed
             }
         };
-        Dirty::YES
     }
 
     pub fn protocol(&self, width: u16) -> Option<&SlicedProtocol> {
@@ -532,9 +561,34 @@ impl InlineImage {
             _ => None,
         }
     }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.state, ImageState::Pending { .. })
+    }
+
+    /// Draws all of the image, encoded for {width} columns, into {area}. Gives
+    /// `false` while it has no pixels for that width.
+    pub fn draw(&self, width: u16, frame: &mut Frame, area: Rect) -> bool {
+        let Some(protocol) = self.protocol(width) else {
+            return false;
+        };
+        match protocol {
+            SlicedProtocol::Sliced(rows) => {
+                for (offset, row) in (0..area.height).zip(rows) {
+                    let row_area = Rect::new(area.x, area.y + offset, area.width, 1);
+                    frame.render_widget(Image::new(row), row_area);
+                }
+            }
+            _ => frame.render_widget(
+                SlicedImage::new(protocol, SignedPosition::from((0, 0))),
+                area,
+            ),
+        }
+        true
+    }
 }
 
-fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
+fn encode(source: &ImageSource, picker: &Picker, width: u16, rows: u16) -> Result<SlicedProtocol> {
     let bytes = STANDARD.decode(source.data.as_ref())?;
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
@@ -550,7 +604,7 @@ fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedPro
     let font = picker.font_size();
     let size = Size::new(
         width.min(u16::MAX / font.width),
-        MAX_IMAGE_ROWS.min(u16::MAX / font.height),
+        rows.min(u16::MAX / font.height),
     );
     Ok(SlicedProtocol::new(picker, image, Some(size))?)
 }
@@ -571,8 +625,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DSR_RESPONSE, DetectedGraphics, FALLBACK_FONT_SIZE, ImageState, InlineImage, ProbeResult,
-        create_picker, encode, parse_probe_stream, protocol_from_env,
+        DSR_RESPONSE, DetectedGraphics, FALLBACK_FONT_SIZE, ImageState, InlineImage,
+        MAX_IMAGE_ROWS, ProbeResult, create_picker, encode, parse_probe_stream, protocol_from_env,
     };
     use crate::repaint::Dirty;
     use ratatui::buffer::Buffer;
@@ -655,7 +709,7 @@ mod tests {
         #[allow(deprecated)]
         let mut picker = Picker::from_fontsize(FontSize::new(1, 1));
         picker.set_protocol_type(ProtocolType::Halfblocks);
-        let mut image = InlineImage::new(source.clone(), Some(IMAGE_PLACEHOLDER));
+        let mut image = InlineImage::new(source.clone(), Some(IMAGE_PLACEHOLDER), MAX_IMAGE_ROWS);
         image.prepare(&picker, 0);
         assert!(
             matches!(image.state, ImageState::Idle { .. }),
@@ -672,7 +726,7 @@ mod tests {
         // decode thread, which is how this test would start failing at 3am on a
         // loaded machine.
         let (tx, result) = flume::bounded(1);
-        tx.send(encode(&source, &picker, IMAGE_WIDTH))?;
+        tx.send(encode(&source, &picker, IMAGE_WIDTH, MAX_IMAGE_ROWS))?;
         image.state = ImageState::Pending {
             width: IMAGE_WIDTH,
             height: 1,
@@ -849,7 +903,7 @@ mod tests {
         picker.set_protocol_type(ProtocolType::Kitty);
         picker.set_is_tmux(true);
         assert!(picker.tmux_detected());
-        let protocol = encode(&source, &picker, IMAGE_WIDTH)?;
+        let protocol = encode(&source, &picker, IMAGE_WIDTH, MAX_IMAGE_ROWS)?;
 
         let mut buf = Buffer::empty(Rect::new(0, 0, IMAGE_WIDTH, IMAGE_HEIGHT));
         Widget::render(
@@ -873,14 +927,14 @@ mod tests {
             is_tmux: false,
         };
         let picker = create_picker(Some(graphics), true, FALLBACK_FONT_SIZE, |_| None).unwrap();
-        encode(&source, &picker, IMAGE_WIDTH)?;
+        encode(&source, &picker, IMAGE_WIDTH, MAX_IMAGE_ROWS)?;
         Ok(())
     }
 
     #[test]
     fn test_disabled_or_unsupported_picker_falls_back_to_placeholder() {
         let source = ImageSource::new(ImageMediaType::Png, STANDARD.encode(MALFORMED_IMAGE).into());
-        let image = InlineImage::new(source, Some(IMAGE_PLACEHOLDER));
+        let image = InlineImage::new(source, Some(IMAGE_PLACEHOLDER), MAX_IMAGE_ROWS);
         assert_eq!(image.fallback(), Some(IMAGE_PLACEHOLDER));
         assert_eq!(image.height(), 1);
         assert!(image.protocol(IMAGE_WIDTH).is_none());

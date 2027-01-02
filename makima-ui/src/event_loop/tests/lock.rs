@@ -5,6 +5,7 @@ use crate::components::input::Submission;
 use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
 use crate::event_loop::lock::{LOCK_LOST_MSG, SESSION_DELETED_MSG};
 use crate::model_id;
+use crate::text_buffer::markers::with_all_markers;
 use makima_agent::journal::Draft;
 use makima_agent::{ImageMediaType, ImageSource};
 use test_case::test_case;
@@ -473,13 +474,14 @@ fn replace_over_draft(event_loop: &mut EventLoop<'_>, draft: Submission, recalle
     let input = &mut event_loop.sessions[0].app.input_box;
     input.record_and_discard(SENT_BEFORE.into());
     input.set_input(draft.text);
+    input.buffer.move_to_end();
     draft
         .images
         .into_iter()
         .for_each(|image| input.attach_image(image));
     if recalled {
         input.history_up();
-        assert_eq!(input.buffer.value(), SENT_BEFORE);
+        assert!(input.buffer.value().starts_with(SENT_BEFORE));
     }
     event_loop.request_replacement(0, SessionReplacementKind::Reset);
     pump_until(event_loop, |event_loop| {
@@ -526,7 +528,11 @@ fn the_images_of_a_draft_move_to_the_new_session(typed: &str, recalled: bool) {
 
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
-        assert!(app.input_box.current_submission() == Some(draft));
+        let marked = Submission {
+            text: with_all_markers(draft.text, draft.images.len()),
+            ..draft
+        };
+        assert!(app.input_box.current_submission() == Some(marked));
     });
 }
 

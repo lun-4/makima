@@ -42,6 +42,7 @@ const HTTPS_PORT: u16 = 443;
 const DNS_ATTEMPTS: u32 = 3;
 const DNS_RETRY_DELAY: Duration = Duration::from_millis(150);
 pub(crate) const NON_HTTP_URL_ERR: &str = "URL must be http or https";
+const TOO_LARGE_ERR: &str = "response too large";
 const ALLOWLIST_HINT: &str = "add it to `net.allowed_private_hosts` in your init.lua to allow it";
 /// Reserved IPv4 ranges the standard library has no predicate for. Carrier
 /// grade NAT is the one that bites: Alibaba Cloud parks its instance metadata
@@ -292,6 +293,23 @@ lua_table! {
     ]
 }
 
+/// GETs {url} through the guard of `makima.net.request`: plain http is
+/// upgraded unless the host is allowlisted, private addresses are refused on
+/// every hop, and a body over {max_bytes} is an error. So is a final status
+/// outside 2xx. Errors are worded for the user.
+pub async fn fetch_guarded(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    parse_http_url(url)?;
+    let opts = HttpRequest {
+        max_bytes: Some(max_bytes),
+        ..HttpRequest::default()
+    };
+    let response = do_request(extract_request_params(url, opts).await?).await?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    Ok(response.body.0)
+}
+
 /// Parses {url}, accepting only `http` and `https`.
 pub(crate) fn parse_http_url(url: &str) -> Result<Url, String> {
     let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
@@ -477,7 +495,7 @@ async fn do_request(mut params: RequestParams) -> Result<HttpResponse, String> {
         .and_then(|v| v.parse::<usize>().ok())
         && len > params.max_bytes
     {
-        return Err(format!("response too large: {len} bytes"));
+        return Err(format!("{TOO_LARGE_ERR}: {len} bytes"));
     }
 
     let mut bytes = Vec::new();
@@ -489,7 +507,7 @@ async fn do_request(mut params: RequestParams) -> Result<HttpResponse, String> {
         .map_err(|e| format!("read error: {e}"))?;
 
     if bytes.len() > params.max_bytes {
-        return Err(format!("response too large: {} bytes", bytes.len()));
+        return Err(format!("{TOO_LARGE_ERR}: {} bytes", bytes.len()));
     }
 
     Ok(HttpResponse {
@@ -700,7 +718,7 @@ mod tests {
     use crate::test_support::block_on_bounded;
     use mlua::{IntoLua, Table};
     use std::io::Write;
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv6Addr, TcpListener};
     use test_case::test_case;
 
     const SEARX_HOST: &str = "searx.lan";
@@ -1123,6 +1141,73 @@ mod tests {
         let auth_line = format!("{AUTH_HEADER}: {AUTH_VALUE}").to_ascii_lowercase();
         assert!(head.contains(&auth_line), "{head}");
         assert_eq!(sent_body, PAYLOAD.as_bytes());
+    }
+
+    const FETCH_MAX_BYTES: usize = 16;
+    const OVERSIZED_BODY: [u8; FETCH_MAX_BYTES + 1] = [b'x'; FETCH_MAX_BYTES + 1];
+    const NOT_FOUND_ERR: &str = "HTTP 404";
+
+    /// Serves one reply to one GET on loopback, allowlisted for the test.
+    fn fetch_from_local_server(reply: Vec<u8>) -> Result<Vec<u8>, String> {
+        let (url, server) = serve(move |mut stream, _, _| stream.write_all(&reply).unwrap());
+        let authority = url.trim_start_matches("http://").trim_end_matches('/');
+        let _restore = allow_private_hosts(&[authority.to_owned()]);
+        let fetched = block_on_bounded(fetch_guarded(&url, FETCH_MAX_BYTES));
+        server.join().unwrap();
+        fetched
+    }
+
+    fn reply(status_line: &str, length: Option<usize>, body: &[u8]) -> Vec<u8> {
+        let length = length.map_or_else(String::new, |len| format!("Content-Length: {len}\r\n"));
+        let mut reply =
+            format!("HTTP/1.1 {status_line}\r\n{length}Connection: close\r\n\r\n").into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    #[test]
+    fn fetch_guarded_returns_the_body_of_an_allowlisted_server() {
+        let fetched =
+            fetch_from_local_server(reply("200 OK", Some(BINARY_PAYLOAD.len()), BINARY_PAYLOAD));
+        assert_eq!(fetched.unwrap(), BINARY_PAYLOAD);
+    }
+
+    #[test_case(true ; "declared_length")]
+    #[test_case(false ; "body_until_close")]
+    fn fetch_guarded_refuses_a_body_over_the_limit(declares_length: bool) {
+        let length = declares_length.then_some(OVERSIZED_BODY.len());
+        let err = fetch_from_local_server(reply("200 OK", length, &OVERSIZED_BODY)).unwrap_err();
+        assert!(err.starts_with(TOO_LARGE_ERR), "{err}");
+    }
+
+    #[test]
+    fn fetch_guarded_fails_on_a_status_outside_2xx() {
+        let err = fetch_from_local_server(reply("404 Not Found", Some(0), b"")).unwrap_err();
+        assert_eq!(err, NOT_FOUND_ERR);
+    }
+
+    #[test]
+    fn fetch_guarded_refuses_loopback_that_is_not_allowlisted() {
+        let _restore = allow_private_hosts(&[]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let err = block_on_bounded(fetch_guarded(&url, FETCH_MAX_BYTES)).unwrap_err();
+
+        assert!(err.starts_with(BLOCKED_PREFIX), "{err}");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "the guard let a connection through"
+        );
+    }
+
+    #[test]
+    fn fetch_guarded_refuses_a_non_http_url() {
+        let err =
+            block_on_bounded(fetch_guarded("file:///etc/passwd", FETCH_MAX_BYTES)).unwrap_err();
+        assert!(err.starts_with(NON_HTTP_URL_ERR), "{err}");
     }
 
     #[test]
