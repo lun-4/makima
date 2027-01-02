@@ -462,6 +462,21 @@ fn the_popup_goes_with_the_form() {
     assert!(!app.file_completion.is_active());
 }
 
+#[test]
+fn the_feedback_offers_what_a_question_may_hold() {
+    let two_questions = json!([colours(false)[0], colours(false)[0]]);
+    let (_tmp, mut app, pending) = typing_a_reference_in(
+        two_questions,
+        &[KeyCode::Enter, KeyCode::Enter, KeyCode::Char('@')],
+    );
+    let screen = rendered_area(&mut app).join("\n");
+    assert!(screen.contains(EVERYWHERE), "{screen}");
+    assert!(!screen.contains(PROMPT_ONLY), "{screen}");
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
+    assert_eq!(answer_of(&app, &pending), None, "Enter took the reference");
+}
+
 /// The popup was opened on the first line, and the caret went to another one.
 #[test_case(SHORT_LINE, true; "short_line_clicked")]
 #[test_case(MULTIBYTE_LINE, true; "multibyte_line_clicked")]
