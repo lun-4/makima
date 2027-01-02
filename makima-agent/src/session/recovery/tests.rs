@@ -1184,7 +1184,7 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
             if owned { revision } else { before }
         );
         assert!(Arc::ptr_eq(
-            writer.journals().as_slice().first().unwrap(),
+            writer.journals().first().unwrap(),
             if owned { &journal } else { &previous },
         ));
         writer.close().await.unwrap();

@@ -10,7 +10,7 @@ use std::fs::write;
 use std::{
     collections::BTreeMap,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     slice,
     sync::{
         Arc, Mutex,
@@ -470,7 +470,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         let actor = agent.actor().unwrap();
         let binding = journal.incarnation(id);
         let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
-        let mut shutdown = Box::pin(manager.shutdown(Duration::ZERO));
+        let mut shutdown = pin!(manager.shutdown(Duration::ZERO));
         let report = poll_once(shutdown.as_mut())
             .await
             .expect("zero-deadline shutdown must not wait for the publication writer");

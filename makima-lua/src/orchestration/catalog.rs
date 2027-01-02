@@ -622,6 +622,7 @@ impl Publisher {
         let Some(coordinator) = root
             .template
             .session_id
+            .as_ref()
             .and_then(|session| SessionCoordinatorHandle::resolve(session.id()).ok())
         else {
             return;
