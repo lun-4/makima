@@ -305,7 +305,7 @@ makima.setup({
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `display` | boolean | `false` | - | Keep the screen on too while agents work. |
+| `display` | boolean | `false` | - | Keep the screen on too while agents work. A Linux desktop may blank it all the same. |
 
 ### `plugins.read`
 

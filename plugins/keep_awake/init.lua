@@ -20,7 +20,7 @@ local NEEDS_INPUT = "needs_input"
 local options = makima.api.register_options({
   display = {
     default = false,
-    desc = "Keep the screen on too while agents work.",
+    desc = "Keep the screen on too while agents work. A Linux desktop may blank it all the same.",
   },
 })
 
@@ -120,12 +120,23 @@ local function update()
   end
 end
 
+local function works(session, except)
+  for agent, other in pairs(working) do
+    if other == session and agent ~= except then
+      return true
+    end
+  end
+  return false
+end
+
 -- A session that works again no longer waits, even when no
 -- `SessionStatusChanged` says so: the question may have been answered
--- elsewhere, or in a tab that lost focus. A tool that starts shows it too, as
--- the calls that run beside a question started before it asked.
+-- elsewhere, or in a tab that lost focus. Only an agent that works alone shows
+-- it: beside others, any of them may be the one that asks.
 local function resume(ev)
-  waiting[ev.data.session_id] = nil
+  if not works(ev.data.session_id, ev.data.agent_id) then
+    waiting[ev.data.session_id] = nil
+  end
   update()
 end
 
@@ -137,15 +148,6 @@ makima.api.create_autocmd("TurnStart", {
 })
 
 makima.api.create_autocmd({ "ToolStart", "CompactionStarted" }, { callback = resume })
-
-local function works(session)
-  for _, other in pairs(working) do
-    if other == session then
-      return true
-    end
-  end
-  return false
-end
 
 makima.api.create_autocmd({ "AgentIdle", "AgentClosed" }, {
   callback = function(ev)
