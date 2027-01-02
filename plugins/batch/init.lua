@@ -27,14 +27,14 @@ local TERMINAL = { [STATUS.SUCCESS] = true, [STATUS.ERROR] = true }
 local description = string.format(
   [[Executes multiple independent tool calls concurrently to reduce round-trips.
 
-ALWAYS USE THE BATCH TOOL WHEN YOU HAVE MULTIPLE INDEPENDENT TOOL CALLS. This dramatically improves performance.
+Use batch when you have two or more independent tool calls in one step.
 
 Rules:
 - 1-%d tool calls per batch
-- All calls run in parallel; order NOT guaranteed
+- All calls run in parallel; order is not guaranteed
 - Partial failures do not stop other calls
-- Do NOT nest batch inside batch
-- Do NOT use for dependent operations or when filtering results (use code_execution)]],
+- Do not nest batch inside batch
+- Do not use for dependent operations or when filtering results]],
   MAX_BATCH_SIZE
 )
 
@@ -283,4 +283,9 @@ makima.api.register_tool({
     return #(input.tool_calls or {}) .. " tools"
   end,
   handler = handler,
+})
+
+makima.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "batch",
 })

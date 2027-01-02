@@ -110,5 +110,5 @@ end)
 makima.api.register_prompt_hint({
   slot = "tool_usage",
   name = "redact",
-  content = "- A word like `__secret_API_KEY_0123456789ab__` in a tool result stands for a secret that is hidden from you. Copy it as it is into **bash** commands and file edits: the real value takes its place there. Do not try to find out the value.",
+  content = "- A word like `__secret_API_KEY_0123456789ab__` in a tool result stands for a secret that is hidden from you. Copy it as it is into shell commands and file edits: the real value takes its place there. Do not try to find out the value.",
 })

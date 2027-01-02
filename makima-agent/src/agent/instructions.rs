@@ -27,6 +27,22 @@ const INSTRUCTION_FILES: &[&str] = &[
 const LOCAL_INSTRUCTION_FILE: &str = "AGENTS.local.md";
 const GLOBAL_INSTRUCTION_FILE: &str = "AGENTS.md";
 
+/// Instruction files larger than this are replaced by a stub in the system
+/// prompt so they do not tax every request. The full text is still recorded
+/// and the model can read the file when it needs it.
+pub const MAX_INLINE_INSTRUCTION_BYTES: usize = 16 * 1024;
+
+pub fn is_deferred_instruction_len(bytes: usize) -> bool {
+    bytes > MAX_INLINE_INSTRUCTION_BYTES
+}
+
+pub fn deferred_warning(label: &str, path: &Path, bytes: usize) -> String {
+    format!(
+        "{label} are {bytes} bytes, over the {MAX_INLINE_INSTRUCTION_BYTES} byte prompt limit; included as a stub. Read {} when you need it.",
+        path.display()
+    )
+}
+
 #[derive(Clone, Default)]
 pub struct LoadedInstructions(Arc<Mutex<HashSet<PathBuf>>>);
 
@@ -52,6 +68,28 @@ pub struct InstructionSource {
     pub content: String,
 }
 
+impl InstructionSource {
+    pub fn is_deferred(&self) -> bool {
+        is_deferred_instruction_len(self.content.len())
+    }
+
+    pub fn deferred_warning(&self) -> String {
+        deferred_warning(&self.label, &self.path, self.content.len())
+    }
+}
+
+fn instruction_body(source: &InstructionSource) -> String {
+    if source.is_deferred() {
+        format!(
+            "These instructions are {} bytes, over the {MAX_INLINE_INSTRUCTION_BYTES} byte prompt limit. Read {} before acting on this project.",
+            source.content.len(),
+            source.path.display()
+        )
+    } else {
+        source.content.clone()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Instructions {
     pub text: String,
@@ -65,13 +103,24 @@ impl Instructions {
         let loaded = LoadedInstructions::new();
         for source in &sources {
             loaded.contains_or_insert(source.path.clone());
-            text.push_str(&format!("\n\n{}:\n{}", source.label, source.content));
+            text.push_str(&format!(
+                "\n\n{}:\n{}",
+                source.label,
+                instruction_body(source)
+            ));
         }
         Self {
             text,
             loaded,
             sources,
         }
+    }
+
+    pub fn deferred_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.sources
+            .iter()
+            .filter(|source| source.is_deferred())
+            .map(InstructionSource::deferred_warning)
     }
 }
 
@@ -605,6 +654,43 @@ mod tests {
             second.is_empty(),
             "should not return same file twice across calls"
         );
+    }
+
+    #[test]
+    fn oversized_instructions_are_replaced_with_a_stub_and_keep_source_content() {
+        let content = "x".repeat(MAX_INLINE_INSTRUCTION_BYTES + 1);
+        let source = InstructionSource {
+            path: PathBuf::from("/tmp/AGENTS.md"),
+            label: "Project instructions (/tmp/AGENTS.md)".into(),
+            content: content.clone(),
+        };
+        let instructions = Instructions::from_sources(vec![source]);
+        assert!(!instructions.text.contains(&content));
+        assert!(instructions.text.contains(&format!(
+            "over the {MAX_INLINE_INSTRUCTION_BYTES} byte prompt limit"
+        )));
+        assert!(instructions.text.contains("/tmp/AGENTS.md"));
+        assert_eq!(instructions.sources[0].content, content);
+        let warnings = instructions.deferred_warnings().collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&format!("{} bytes", content.len())));
+        assert!(warnings[0].contains(&format!("{MAX_INLINE_INSTRUCTION_BYTES} byte")));
+    }
+
+    #[test_case(MAX_INLINE_INSTRUCTION_BYTES, false ; "at_limit_is_inline")]
+    #[test_case(MAX_INLINE_INSTRUCTION_BYTES + 1, true ; "over_limit_is_deferred")]
+    fn instruction_deferral_boundary(bytes: usize, deferred: bool) {
+        let content = "x".repeat(bytes);
+        let instructions = Instructions::from_sources(vec![InstructionSource {
+            path: PathBuf::from("/tmp/AGENTS.md"),
+            label: "Project instructions".into(),
+            content: content.clone(),
+        }]);
+        assert_eq!(
+            instructions.deferred_warnings().count(),
+            usize::from(deferred)
+        );
+        assert_eq!(instructions.text.contains(&content), !deferred);
     }
 
     #[test]

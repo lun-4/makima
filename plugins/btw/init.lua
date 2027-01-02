@@ -8,7 +8,7 @@ local REMINDER = [[<system-reminder>
 This is a side question. Answer it directly in a single response.
 - Tools are listed but unavailable: any call is rejected, so do not call them.
 - One-off response: there are no follow-up turns.
-- Answer ONLY from the existing conversation context.
+- Answer only from the existing conversation context.
 - Never say "Let me...", "I'll now...", or promise any action.
 - If you don't know, say so; do not offer to look it up.
 </system-reminder>

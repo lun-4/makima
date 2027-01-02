@@ -7,16 +7,14 @@ local regular_file = require("makima.regular_file")
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
 - Supports absolute, relative, and ~/ paths.
-- **offset** and **limit** are required. Use offset=1 to read from the first line.
+- `offset` and `limit` are required. Use offset=1 to read from the first line.
 - Use limit=0 to read until the end of file (capped at 2000 lines in compact mode).
-- Use the **index** tool or **grep** tool first to find the offset and limit.
-- Only read the sections you actually need.
-- Use `wc -l` to check total number of lines before reading to decide a reasonable limit.
+- Find the relevant lines first, then read only that range.
+- Check the total line count before choosing a limit.
 - When output ends with `[file truncated, N lines remaining]`, continue from the next offset.
 - Do not reread the same range (same file and same offset).
-- Prefer grep to locate content instead of scanning full files.
 - Call in parallel when reading multiple files.
-- Avoid tiny repeated slices - read a larger window if you need more context.]]
+- Avoid tiny repeated slices; read a larger window if you need more context.]]
 
 -- Kept small, because it is saved with the read and parsed again on restore.
 local MAX_TEXT_ABOVE_BYTES = 4096
@@ -150,13 +148,6 @@ local function read_file(path, offset, limit, ctx)
     state = { lines = lines, start_line = start, total_lines = total_lines, path = path, above = above },
   }
 end
-
-makima.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = [[
-- When using the **read** tool, only read the sections you actually need.
-- Use `wc -l` to check total number of lines before reading to decide a reasonable **read** tool limit.]],
-})
 
 makima.api.register_tool({
   name = "read",

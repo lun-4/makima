@@ -16,11 +16,9 @@ local HIDE_DESC = "to hide"
 
 local DESCRIPTION = [[Create or update a structured todo list to track tasks.
 
-**Use after EACH completed step!**
-
-- Send the complete list each time (replace-all semantics).
-- Use ONLY for multi-step work (3+ steps).
-- Skip for trivial tasks.]]
+- Send the complete list each time; it replaces the previous one.
+- Use it for multi-step work (3+ steps) and update it after each completed step.
+- Skip it for trivial tasks.]]
 
 local function items_of(sid)
   return todos[sid or ""] or {}
@@ -114,11 +112,6 @@ local function sync_panel(items, pop)
     render_panel(items, pop)
   end
 end
-
-makima.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end.",
-})
 
 makima.api.register_tool({
   name = "todo_write",

@@ -1,6 +1,6 @@
 use crate::{
     AgentEvent, AgentId, EventSender,
-    agent::{InstructionSource, Instructions},
+    agent::{InstructionSource, Instructions, deferred_warning, is_deferred_instruction_len},
     journal::{JournalChange, SessionJournalSnapshot},
     prompt::{PromptId, PromptSource, ResolvedSlots, Slot},
     state::{StateAccess, StateError, StateScope, validate_access},
@@ -43,6 +43,7 @@ pub struct ContextUpdate {
     pub(crate) expected: Option<String>,
     pub(crate) changes: Vec<JournalChange>,
     pub(crate) notice: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -96,6 +97,13 @@ enum Observation<'a> {
         group: &'a str,
         #[serde(rename = "keys")]
         keys: &'a [String],
+    },
+    #[serde(rename = "deferred")]
+    Deferred {
+        #[serde(rename = "key")]
+        key: &'a str,
+        #[serde(rename = "bytes")]
+        bytes: usize,
     },
 }
 
@@ -158,7 +166,7 @@ impl ContextBinding {
         policy: ContextPolicy,
     ) -> Result<(Arc<RootContext>, ContextUpdate), StateError> {
         let observed = collect_sources(instructions, slots, slots_complete)?;
-        let (effective, changes, notice) =
+        let (effective, changes, notice, warnings) =
             self.recorded
                 .reconcile(observed, slots_complete, policy, self.access.target)?;
         Ok((
@@ -168,6 +176,7 @@ impl ContextBinding {
                 expected: self.recorded.expected.clone(),
                 changes,
                 notice,
+                warnings,
             },
         ))
     }
@@ -176,16 +185,24 @@ impl ContextBinding {
 impl ContextUpdate {
     pub fn notify(&self, sender: &EventSender) {
         if self.notice {
-            let post = Post {
-                text: CONTEXT_CHANGED_NOTICE.into(),
-                level: PostLevel::Warn,
-                agent: None,
-            };
-            self.access
-                .journal
-                .record_post(self.access.target, post.clone());
-            let _ = sender.send(AgentEvent::Post(post));
+            self.post(sender, CONTEXT_CHANGED_NOTICE.into());
         }
+        for warning in &self.warnings {
+            tracing::warn!(%warning, "instructions deferred");
+            self.post(sender, warning.clone());
+        }
+    }
+
+    fn post(&self, sender: &EventSender, text: String) {
+        let post = Post {
+            text,
+            level: PostLevel::Warn,
+            agent: None,
+        };
+        self.access
+            .journal
+            .record_post(self.access.target, post.clone());
+        let _ = sender.send(AgentEvent::Post(post));
     }
 }
 
@@ -370,7 +387,7 @@ impl RecordedContext {
         slots_complete: bool,
         policy: ContextPolicy,
         root: AgentId,
-    ) -> Result<(RootContext, Vec<JournalChange>, bool), StateError> {
+    ) -> Result<(RootContext, Vec<JournalChange>, bool, Vec<String>), StateError> {
         let keys: Vec<_> = observed
             .iter()
             .map(|(source, _)| source.key())
@@ -479,6 +496,20 @@ impl RecordedContext {
                 next.content.insert(key, content.clone());
             }
         }
+        let mut warnings = Vec::new();
+        for (source, content) in &observed {
+            if let (Source::Instruction { path, label }, Some(content)) = (source, content)
+                && is_deferred_instruction_len(content.len())
+            {
+                let key = source.key()?;
+                if next.observe(Observation::Deferred {
+                    key: &key,
+                    bytes: content.len(),
+                })? {
+                    warnings.push(deferred_warning(label, path, content.len()));
+                }
+            }
+        }
         next.manifest.hashes = next
             .manifest
             .sources
@@ -495,7 +526,7 @@ impl RecordedContext {
         if self.expected.as_ref() != Some(&digest(&content)) {
             changes.push(context_change(root, CONTEXT_MANIFEST.into(), content));
         }
-        Ok((next.effective()?, changes, notice))
+        Ok((next.effective()?, changes, notice, warnings))
     }
 }
 

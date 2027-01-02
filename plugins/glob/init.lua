@@ -14,8 +14,7 @@ makima.api.register_tool({
   description = [[Find files by glob pattern.
 
 - Respects .gitignore.
-- Returns absolute paths sorted by modification time (newest first).
-- Prefer speculative parallel searches over sequential rounds of glob+grep.]],
+- Returns absolute paths sorted by modification time (newest first).]],
 
   schema = {
     type = "object",

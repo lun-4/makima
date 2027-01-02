@@ -7,11 +7,11 @@ local regular_file = require("makima.regular_file")
 local DESCRIPTION = [[Write content to a file, replacing existing content.
 
 - Creates parent directories if needed.
-- Always read the file first before writing.
-- Refuses to drop or alter lines longer than `agent.max_line_bytes`, since read may have shown them cut. Change text inside such a line with **edit**, or delete it with **edit_lines** and an empty new_string.
+- Read the file before overwriting it.
+- Prefer editing an existing file to creating a new one; create a file only when it is part of the task.
+- Refuses to drop or alter lines longer than `agent.max_line_bytes`, since read may have shown them cut. Change text inside such a line with `edit`, or delete it with `edit_lines` and an empty new_string.
 - Refuses to add lines ending in a `[line truncated, +N bytes]` marker; that marker is read output, not file content.
-- NEVER create files unless absolutely necessary - prefer editing existing files.
-- NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.]]
+- Only create documentation files when the user asks.]]
 
 -- The current text for the guard to compare against: "" for a new file, and
 -- false for non-UTF-8 content, which read can never have shown as lines.

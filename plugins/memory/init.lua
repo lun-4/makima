@@ -47,11 +47,6 @@ makima.api.register_prompt_hint({
   end,
 })
 
-makima.api.register_prompt_hint({
-  slot = "tool_usage",
-  content = "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
-})
-
 local function render_content(content, path, ctx)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
