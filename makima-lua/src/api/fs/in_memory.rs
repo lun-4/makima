@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Error as IoError, ErrorKind, Result as IoResult, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use event_listener::{Event, Listener};
@@ -39,6 +39,8 @@ use super::{
 pub struct InMemoryFs {
     inner: RwLock<Inner>,
     written: Event,
+    /// Every path read or stat'ed, in order.
+    looked_at: Mutex<Vec<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -91,6 +93,15 @@ impl InMemoryFs {
             .collect()
     }
 
+    /// Every path that was read, stat'ed or listed so far.
+    pub fn looked_at(&self) -> Vec<PathBuf> {
+        self.looked_at.lock().unwrap().clone()
+    }
+
+    fn look_at(&self, path: &Path) {
+        self.looked_at.lock().unwrap().push(path.to_path_buf());
+    }
+
     /// Synchronous test convenience: create the parent dirs and write the
     /// file in one call.
     pub fn seed(&self, path: &Path, content: Vec<u8>) {
@@ -102,6 +113,7 @@ impl InMemoryFs {
     }
 
     fn with_file<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> IoResult<T>) -> IoResult<T> {
+        self.look_at(path);
         match self.inner.read().unwrap().entries.get(path) {
             Some(Entry::File(bytes, _)) => read(bytes),
             Some(Entry::Dir) => Err(IoError::new(ErrorKind::IsADirectory, "is a directory")),
@@ -283,18 +295,23 @@ impl FsBackend for InMemoryFs {
 
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, IoResult<FsMeta>> {
         Box::pin(async move {
+            self.look_at(&path);
             let inner = self.inner.read().unwrap();
             match inner.entries.get(&path) {
                 Some(Entry::File(bytes, seq)) => Ok(FsMeta {
                     size: bytes.len() as u64,
                     is_file: true,
                     is_dir: false,
+                    is_symlink: false,
+                    executable: false,
                     mtime: Some(UNIX_EPOCH + Duration::from_secs(*seq)),
                 }),
                 Some(Entry::Dir) => Ok(FsMeta {
                     size: 0,
                     is_file: false,
                     is_dir: true,
+                    is_symlink: false,
+                    executable: false,
                     mtime: None,
                 }),
                 None => Err(IoError::from(ErrorKind::NotFound)),
@@ -320,7 +337,12 @@ impl FsBackend for InMemoryFs {
     }
 
     /// Same contract as `write` here: no temp file, no rename.
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, IoResult<()>> {
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        _executable: bool,
+    ) -> BoxFuture<'_, IoResult<()>> {
         Box::pin(async move { self.write(path, content).await })
     }
 

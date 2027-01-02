@@ -18,6 +18,7 @@ pub(crate) mod json;
 pub(crate) mod keymap;
 pub(crate) mod log;
 pub(crate) mod r#match;
+pub(crate) mod mcp;
 pub(crate) mod mode;
 pub(crate) mod model;
 pub(crate) mod net;
@@ -79,6 +80,7 @@ pub(crate) fn create_makima_global(
     makima.set("api", &api)?;
     makima.set("env", env::create_env_table(lua, permissions)?)?;
     makima.set("fs", fs::create_fs_table(lua, permissions)?)?;
+    makima.set("mcp", mcp::create_mcp_table(lua, permissions)?)?;
     makima.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
     makima.set("treesitter", treesitter::create_treesitter_table(lua)?)?;
     makima.set("uv", uv::create_uv_table(lua, permissions)?)?;

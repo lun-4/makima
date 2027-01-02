@@ -298,6 +298,16 @@ makima.setup({
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
 
+### `plugins.inherit`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `mcp` | boolean | `false` | - | At startup, connect the MCP servers other coding agents have in your home directory. |
+| `memories` | boolean | `false` | - | At launch, import the memories Claude Code and oh-my-pi keep for this project. |
+| `rules` | boolean | `false` | - | Add the global instruction files of other coding agents to the system prompt. |
+| `sessions` | boolean | `false` | - | At launch, import this project's conversations from other coding agents. |
+| `skills` | boolean | `true` | - | Offer the skills of other coding agents (oh-my-pi, Codex, Copilot, Cursor, opencode, Claude Code) and Claude Code's commands. Makima's own skills are read either way and win on a name. |
+
 ### `plugins.read`
 
 | Field | Type | Default | Min | Description |

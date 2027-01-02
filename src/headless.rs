@@ -42,6 +42,8 @@ pub struct HeadlessParams {
     pub providers: Arc<ProviderRegistry>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub project_config: ProjectConfig,
+    /// `plugins.inherit.mcp`.
+    pub inherit_mcp: bool,
     pub commands: Vec<CustomCommand>,
     pub command_registry: CommandRegistry,
     /// Plugin-registered session options, so a tool's options resolve here the
@@ -60,11 +62,12 @@ pub struct HeadlessParams {
 pub(crate) async fn start_mcp(
     cwd: &Path,
     project_config: ProjectConfig,
+    inherit: bool,
     commands: CommandRegistry,
     blocked: &[String],
     stop: &StopRequest,
 ) -> Option<McpHandle> {
-    let (handle, errors) = makima_agent::mcp::start(cwd, project_config, commands).await;
+    let (handle, errors) = makima_agent::mcp::start(cwd, project_config, inherit, commands).await;
     if let Some(handle) = &handle {
         let listed = futures_lite::future::or(
             handle.blocked_tools_warning(blocked, ToolRegistry::global()),

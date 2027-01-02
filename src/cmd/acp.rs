@@ -46,11 +46,6 @@ fn serve(
     load_env_files(&trust.project_config);
 
     let command_registry = makima_commands::CommandRegistry::new();
-    let standard_commands = command::StandardCommands::register(
-        &command_registry,
-        &command::discover_commands(&cwd, &trust.project_config),
-    )
-    .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
         BUNDLE,
         Arc::clone(ToolRegistry::global()),
@@ -62,6 +57,11 @@ fn serve(
 
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let config = super::load_config(&plugin_host, cli, &trust.project_config, &mut warnings)?;
+    let standard_commands = command::StandardCommands::register(
+        &command_registry,
+        &command::discover_commands(&cwd, &trust.project_config, &config.plugins),
+    )
+    .context("register standard commands")?;
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
@@ -106,6 +106,7 @@ fn serve(
         command_registry,
         trust_mode,
         trust_policy: Arc::new(config.trust),
+        inherit_mcp: config.plugins.inherits_mcp(),
         elsewhere,
         stop: stop.clone(),
     });
