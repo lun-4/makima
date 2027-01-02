@@ -479,7 +479,7 @@ impl Message {
 
 impl TitleSource for Message {
     fn first_user_text(&self) -> Option<&str> {
-        if !self.role.is_user() || self.is_observation() {
+        if !self.role.is_user() || self.is_observation() || self.is_system_note() {
             return None;
         }
         self.user_text()
@@ -709,6 +709,10 @@ mod tests {
 
         let observation = Message::observation("built".into());
         assert_eq!(observation.first_user_text(), None);
+        assert_eq!(
+            Message::system_note("[system] date: 2027-01-02".into(), None).first_user_text(),
+            None
+        );
         let observation = serde_json::to_value(observation).unwrap();
         assert_eq!(observation["kind"], "observation");
     }
