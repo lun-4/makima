@@ -178,6 +178,7 @@ pub(super) fn screen(place: &Place) -> Ukai {
         token,
         client: PHONE.to_owned(),
         ignores_pushes: false,
+        replaces: None,
     };
     let client = Ukai::connect_with(port, &hello).unwrap();
     client.wait_at_most(HANG_GUARD).unwrap();
@@ -1304,6 +1305,7 @@ async fn page_of(address: &str) -> WebSocketStream<AsyncStream> {
         token: code.to_owned(),
         client: TABLET.to_owned(),
         ignores_pushes: true,
+        replaces: None,
     };
     let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": HELLO, "params": hello });
     let hello = Frame::binary(format!("{hello}\n").into_bytes());

@@ -99,6 +99,12 @@ impl Known {
         token.map_or("", String::as_str)
     }
 
+    /// The token that [`Self::token`] takes the place of, when that is a login code.
+    pub(crate) fn replaced(&self) -> Option<&str> {
+        let is_code = self.local_token.is_none() && self.code.is_some();
+        self.stored.token.as_deref().filter(|_| is_code)
+    }
+
     pub(crate) fn machine_name(&self, id: &str) -> Option<&str> {
         let node = self.nodes.iter().find(|node| node.id == id);
         node.map(|node| node.name.as_str())

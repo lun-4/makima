@@ -974,6 +974,17 @@ fn disabled_plugin_keeps_opts_but_not_load_entry() {
     );
 }
 
+#[test_case("", true ; "on_by_default")]
+#[test_case("[plugins.keep_awake]\nenabled = false\n", false ; "turned_off")]
+fn keep_awake_loads_unless_turned_off(toml_src: &str, loads: bool) {
+    let raw: RawConfig = toml::from_str(toml_src).unwrap();
+    let config = raw.into_config().unwrap();
+    assert_eq!(
+        config.plugins.names.contains(&"keep_awake".to_string()),
+        loads
+    );
+}
+
 #[test]
 fn renamed_tools_table_errors() {
     let raw: RawConfig = toml::from_str("[tools.bash]\nenabled = true\n").unwrap();

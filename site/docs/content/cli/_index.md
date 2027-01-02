@@ -241,7 +241,7 @@ makima ukai daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-dis
 makima ukai enroll --print-ticket
 makima ukai enroll <TICKET>
 makima ukai revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
-makima ukai web [--log-out | --export DIR]
+makima ukai web [--logins | --log-out [LOGIN] | --export DIR]
 makima ukai invite
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]
@@ -339,7 +339,7 @@ A thread that asks for approval waits, and `list` says `waits for you`. Run `mak
 
 `daemon` serves the web client on `127.0.0.1:7745`. `--web 127.0.0.1:8000` picks another port, and `--web off` serves none. If the port is taken, the daemon runs without the web client and `makima ukai web` tells you why. The same goes for a makima that was [built without it](/docs/quick-start/#living-on-the-edge-mistress-branch).
 
-`web` prints an address that logs one browser in, once and within two minutes. `--log-out` ends all browser sessions of this machine.
+`web` prints an address that logs one browser in, once and within two minutes. `--log-out` ends all browser sessions of this machine. `--logins` lists them, and `--log-out LOGIN` ends only one.
 
 A phone scans the QR code of `invite`; `phone` is another name for it. The phone's browser needs a relay, and the page from an `https://` server: `web --export` writes the files, and `daemon --phone-page` says where you put them, so that the code opens them by itself. The [ukai guide](/docs/ukai/#on-your-phone) goes through it.
 

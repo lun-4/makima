@@ -43,6 +43,7 @@ pub(crate) struct Connection<P> {
     lines: Lines,
     /// `None` is the hello.
     asked: client::Connection<Option<P>>,
+    is_welcomed: bool,
 }
 
 impl<P> Connection<P> {
@@ -57,11 +58,13 @@ impl<P> Connection<P> {
             token: turn.known.token().to_owned(),
             client: turn.known.name().to_owned(),
             ignores_pushes: pushes == Pushes::Ignored,
+            replaces: turn.known.replaced().map(str::to_owned),
         };
         let mut connection = Self {
             stream,
             lines: Lines::default(),
             asked: client::Connection::default(),
+            is_welcomed: false,
         };
         connection.send(turn, &Call::new(HELLO, &hello), None);
         connection
@@ -79,6 +82,11 @@ impl<P> Connection<P> {
     /// For what this client does not know, so that nobody waits for it.
     pub(crate) fn refuse_unknown(&self, turn: &mut Turn<'_>, question: &Raw) {
         turn.out.write(self.stream, &refusal_of_unknown(question));
+    }
+
+    /// Whether the other end answers requests.
+    pub(crate) fn is_welcomed(&self) -> bool {
+        self.is_welcomed
     }
 
     /// The id of the last request. Whoever is at the other end from now on gets others.
@@ -107,7 +115,11 @@ impl<P> Connection<P> {
             client::Heard::Question(question) => Some(Heard::Question(question)),
             client::Heard::Answer { about, answer, .. } => match (about, answer) {
                 (Some(about), answer) => Some(Heard::Answer { about, answer }),
-                (None, Ok(welcome)) => read(turn.out, WELCOME, &welcome).map(Heard::Welcome),
+                (None, Ok(welcome)) => {
+                    let welcome = read(turn.out, WELCOME, &welcome)?;
+                    self.is_welcomed = true;
+                    Some(Heard::Welcome(welcome))
+                }
                 (None, Err(error)) => Some(Heard::TurnedAway(error)),
             },
         }

@@ -9420,6 +9420,7 @@ name = "ukai-protocol"
 version = "0.8.0"
 dependencies = [
  "serde",
+ "sha2 0.10.9",
  "test-case",
  "thiserror 2.0.20",
 ]
@@ -9436,6 +9437,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "test-case",
+ "ukai-protocol",
 ]
 
 [[package]]

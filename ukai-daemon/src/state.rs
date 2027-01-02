@@ -12,7 +12,7 @@ use makima_storage::store::StoreError;
 use serde_json::Value as Json;
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
-use ukai_store::{EntryRow, OwnedSession, UkaiStore};
+use ukai_store::{EntryRow, Login, OwnedSession, UkaiStore};
 
 pub const CUT_OFF: &str = "every machine that this one came in through was revoked elsewhere, so it \
     trusts only itself and whom it let in. Enroll it again: run `makima ukai invite` on a machine \
@@ -307,12 +307,23 @@ impl State {
 
     /// Lets a browser of this machine say hello with `token`.
     pub(crate) fn add_browser(&self, token: &str) -> Result<(), StateError> {
-        Ok(self.store.add_device_token(token, &self.node.to_string())?)
+        let node = self.node.to_string();
+        Ok(self.store.add_device_token(token, &node, (self.now)())?)
     }
 
     /// Every browser of this machine has to log in again.
     pub(crate) fn forget_browsers(&self) -> Result<(), StateError> {
         Ok(self.store.revoke_device_tokens(&self.node.to_string())?)
+    }
+
+    /// Of the browsers of this machine.
+    pub(crate) fn browser_logins(&self) -> Result<Vec<Login>, StateError> {
+        Ok(self.store.logins(&self.node.to_string())?)
+    }
+
+    /// `false` when no browser of this machine has it.
+    pub(crate) fn end_browser_login(&self, login: &str) -> Result<bool, StateError> {
+        Ok(self.store.revoke_login(&self.node.to_string(), login)?)
     }
 
     pub(crate) fn device_of(&self, token: &str) -> Result<Option<NodeId>, StateError> {
