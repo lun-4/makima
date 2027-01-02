@@ -8,8 +8,8 @@ use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
 use ukai_phone::api::{
-    Action, Answers, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key,
-    Listener as Shows, Live, Machine as Listed, NewThread as Form, NewThreadAction, Notice,
+    Action, Answers, Ask as Asked, ComposeAction, Contact, Core, Dialog, DialogAction, Draft, Item,
+    Key, Listener as Shows, Live, Machine as Listed, NewThread as Form, NewThreadAction, Notice,
     PermissionChoice, Place, Placement, Project, SourceAnswer, StartQuestion, Status,
     Store as KeyStore, StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink,
     ThreadPart, ThreadState as Shown, ToolState, View, Waiting, Written,
@@ -26,6 +26,8 @@ const TOO_LONG: usize = 300 << 10;
 const RANDOM: &str = "/dev/urandom";
 const VOID: &str = "into the void";
 const NOT_CONNECTED: &str = "not connected";
+const FEEDBACK: &str = "the right one, as always";
+const PICKED: &str = "Pick: right";
 
 fn behind(relay: &TestRelay) -> Machine {
     with_relay(Home::new(), relay)
@@ -38,8 +40,8 @@ fn with_relay(home: Home, relay: &TestRelay) -> Machine {
 }
 
 fn ticket(machine: &mut Machine) -> String {
-    let Invitation { ticket, .. } = machine.ask(&Request::Invite {});
-    ticket
+    let Invitation { phone_ticket, .. } = machine.ask(&Request::Invite {});
+    phone_ticket
 }
 
 #[derive(Default)]
@@ -86,6 +88,7 @@ struct Open {
     status: Status,
     waiting: Waiting,
     draft: Option<Draft>,
+    dialog: Option<Dialog>,
 }
 
 impl Open {
@@ -131,9 +134,9 @@ impl Open {
             ThreadPart::Status(status) => self.status = status,
             ThreadPart::Waiting(waiting) => self.waiting = waiting,
             ThreadPart::Draft(draft) => self.draft = Some(draft),
+            ThreadPart::Dialog(dialog) => self.dialog = dialog,
             ThreadPart::Title(_)
             | ThreadPart::Agents { .. }
-            | ThreadPart::Dialog(_)
             | ThreadPart::Setup(_)
             | ThreadPart::Surface(_)
             | ThreadPart::Tasks(_) => {}
@@ -389,6 +392,24 @@ impl App {
         });
     }
 
+    /// The labels of the options, once the dialog has those that `are_right`.
+    fn wait_options(&mut self, what: &str, are_right: impl Fn(&[String]) -> bool) -> Vec<String> {
+        self.wait_for(what, |app| {
+            let dialog = app
+                .open
+                .dialog
+                .as_ref()
+                .filter(|dialog| !dialog.is_waiting)?;
+            let labels: Vec<String> = dialog.options.iter().map(|it| it.label.clone()).collect();
+            are_right(&labels).then_some(labels)
+        })
+    }
+
+    fn in_dialog(&self, act: DialogAction) {
+        let id = self.open.dialog.as_ref().expect("a dialog").id;
+        self.act(ThreadAction::Dialog { id, act });
+    }
+
     fn wait_link(&mut self, link: &ThreadLink) {
         self.wait_for("the thread to open", |app| {
             (app.open.link.as_ref() == Some(link)).then_some(())
@@ -553,7 +574,9 @@ fn a_phone_works_with_a_thread() {
     assert_eq!(app.open.count("the first half, "), 1);
     assert_eq!(app.open.live, Live::default());
 
-    turn.call("question", &a_question());
+    let mut question = a_question();
+    question["questions"][0]["multiSelect"] = json!(true);
+    turn.call("question", &question);
     let Asked::Question {
         id: ask, questions, ..
     } = app.wait_ask()
@@ -561,13 +584,19 @@ fn a_phone_works_with_a_thread() {
         panic!("{:?}", app.open.asks);
     };
     assert_eq!(questions[0].text, QUESTION_TEXT);
+    assert!(questions[0].takes_many);
     let options = questions[0].options.iter();
     let labels: Vec<&str> = options.map(|it| it.label.as_str()).collect();
     assert_eq!(labels, ["left", "right"]);
     let answers = Some(vec![vec!["right".to_owned()]]);
-    app.act(ThreadAction::Answer { ask, answers });
+    let feedback = Some(format!("  {FEEDBACK}\n"));
+    app.act(ThreadAction::Answer {
+        ask,
+        answers,
+        feedback,
+    });
     let turn = laptop.home.provider.next_turn();
-    assert!(turn.request.contains("right"));
+    assert!(turn.request.contains(PICKED) && turn.request.contains(FEEDBACK));
     app.wait_no_ask();
 
     // Somebody else is faster.
@@ -632,6 +661,8 @@ fn a_phone_catches_up_after_a_lost_link() {
     let turn = desk.home.provider.next_turn();
     app.open(&id);
     app.wait_link(&ThreadLink::Ready);
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    near.wait_ready();
     // In the middle of an answer, what was missed is marked until the whole of it comes. What came
     // before it goes when the link broke before the machine had saved the last record.
     turn.say("before, ");
@@ -640,6 +671,9 @@ fn a_phone_catches_up_after_a_lost_link() {
     app.wait_thread_lost();
     assert_eq!(app.open.live.text, "before, ");
     turn.say("meanwhile, ");
+    // Missed only once the worker said it.
+    near.wait_text("meanwhile, ");
+    drop(near);
     desk.host.daemon.set_reachable(true);
     app.wait_link(&ThreadLink::Ready);
     turn.say("after, ");
@@ -843,6 +877,48 @@ fn a_picture_comes_back_with_its_message() {
     desk.stop();
 }
 
+/// The prompts that were sent on the machine of the thread can be written again, and deleted there.
+#[test]
+fn a_phone_writes_an_earlier_prompt_again_and_deletes_one() {
+    const FIRST: &str = "the first prompt";
+    const GONE: &str = "a prompt to forget";
+    const DRAFT: &str = "half written";
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let thread = app.start(PROMPT);
+    desk.home.provider.next_turn().finish(ANSWER);
+    app.open(&thread);
+    app.wait_link(&ThreadLink::Ready);
+    for text in [FIRST, GONE] {
+        app.send(text);
+        desk.home.provider.next_turn().finish(ANSWER);
+    }
+    app.write(DRAFT);
+
+    app.act(ThreadAction::History);
+    let listed = app.wait_options("the prompts of the desk", |_| true);
+    assert_eq!(listed[..2], [GONE, FIRST]);
+    app.in_dialog(DialogAction::Remove { option: 0 });
+    let left = app.wait_options("one prompt less", |left| left.len() < listed.len());
+    assert_eq!(left, listed[1..]);
+    app.in_dialog(DialogAction::Choose { option: 0 });
+    app.wait_written(FIRST);
+    app.wait_for("the dialog to close", |app| {
+        app.open.dialog.is_none().then_some(())
+    });
+    let is_earlier = |app: &App| app.open.draft.as_ref().is_some_and(|it| it.is_earlier);
+    assert!(is_earlier(&app), "the app shows its way back to the draft");
+    app.act(ThreadAction::Compose(ComposeAction::Unrecall));
+    app.wait_written(DRAFT);
+    assert!(!is_earlier(&app));
+
+    app.act(ThreadAction::History);
+    assert_eq!(app.wait_options("the prompts again", |_| true), left);
+    app.in_dialog(DialogAction::Close);
+    desk.stop();
+}
+
 /// Another machine stands in for the first, until the user shuts the phone out.
 #[test]
 fn a_phone_finds_another_machine_and_is_shut_out() {
@@ -911,11 +987,11 @@ fn a_phone_works_without_a_relay() {
     let store = Arc::default();
     let mut app = App::new(&store);
     let problem = |needs_relay| {
-        let text = invitation.ticket.clone();
+        let text = invitation.phone_ticket.clone();
         app.core.ticket_problem(text, needs_relay)
     };
     assert!(problem(true).is_some() && problem(false).is_none());
-    app.enroll(&invitation.command()).unwrap();
+    app.enroll(&invitation.phone_ticket).unwrap();
     app.wait_connected(&desk.node);
     let id = app.start(PROMPT);
     let turn = desk.home.provider.next_turn();

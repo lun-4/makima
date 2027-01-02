@@ -729,13 +729,14 @@ impl FloatManager {
 
         let content_area = inner;
 
-        if win.last_content != content_area {
+        // A window that only moved has no news for its plugin.
+        if win.last_content.as_size() != content_area.as_size() {
             let _ = win.event_tx.try_send(WinEvent::Resize {
                 width: content_area.width,
                 height: content_area.height,
             });
-            win.last_content = content_area;
         }
+        win.last_content = content_area;
         win.left = win.left.min(win.max_left());
         let sideways = (0, win.left);
 

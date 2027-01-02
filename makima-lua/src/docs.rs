@@ -145,6 +145,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::keymap::DOCS,
         &api::log::DOCS,
         &api::r#match::DOCS,
+        &api::mcp::DOCS,
         &api::mode::DOCS,
         &api::model::DOCS,
         &api::net::DOCS,

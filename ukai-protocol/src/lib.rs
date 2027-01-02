@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -20,6 +21,8 @@ pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
 pub const FAILED_CODE: i64 = -32000;
+/// How many bytes of the SHA-256 of its token name a login.
+pub const LOGIN_BYTES: usize = 8;
 /// The primary is offline, but another copy may serve as the source. For a thread, the error's data
 /// is the list of [`CopyInfo`]s to choose from.
 pub const PRIMARY_OFFLINE_CODE: i64 = -32002;
@@ -39,6 +42,10 @@ pub struct Hello {
     /// a client that does. Whoever does not say it gets them.
     #[serde(default)]
     pub ignores_pushes: bool,
+    /// Of a browser whose `token` is a login code: the token that it had before, whose login the
+    /// daemon ends once the code is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -91,7 +98,7 @@ macro_rules! requests {
         /// Every [`Request`] as a type of its own, which knows its answer.
         pub mod ask {
             use super::{
-                Asks, CommandInfo, CopyPlan, GivenThread, Enrolled, Invitation, Message, ModelInfo, NewThread,
+                Asks, BrowserLogin, CommandInfo, CopyPlan, GivenThread, Invitation, Message, ModelInfo, NewThread,
                 NodeInfo, PluginsInfo, ProjectInfo, Records, Request,
                 RevocationImpact, Route, StartedThread, ThreadInfo,
             };
@@ -145,7 +152,7 @@ requests! {
     "_ukai/nodes/list" => ListNodes {} -> Vec<NodeInfo>;
     // Lets in one device, a machine or a phone.
     "_ukai/nodes/invite" => Invite {} -> Invitation;
-    "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, Slow, ChangesDirectory;
+    "_ukai/nodes/enroll" => Enroll { ticket: String } -> (), Slow, ChangesDirectory;
     // What a revocation with the same choices would do.
     "_ukai/nodes/impact" => RevocationImpactOf {
         node: String,
@@ -214,6 +221,10 @@ requests! {
     "_ukai/web/login" => LogInBrowser {} -> String;
     // Every browser of this machine has to log in again.
     "_ukai/web/logout" => LogOutBrowsers {} -> ();
+    "_ukai/web/logins" => ListBrowserLogins {} -> Vec<BrowserLogin>;
+    // That browser has to log in again, and the others stay. Without `login`, it is the browser
+    // that asks.
+    "_ukai/web/end_login" => EndBrowserLogin { login: Option<String> } -> ();
     "_ukai/plugins/list" => ListPlugins {} -> PluginsInfo;
     // Fails, and changes nothing, when what the files say cannot run.
     "_ukai/plugins/reload" => ReloadPlugins {} -> (), Slow;
@@ -264,21 +275,48 @@ pub struct NodeInfo {
     /// A phone or a browser. It shows threads and runs none.
     #[serde(default)]
     pub client_only: bool,
-    /// Why nothing can be asked of it although it is connected. It counts as offline then.
+    /// Why nothing can be asked of it although it is connected. It counts as offline then. Of
+    /// this one, what the user has to do for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// What a browser of this machine got for a login address.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BrowserLogin {
+    pub id: String,
+    /// When it logged in, in milliseconds since 1970. Unknown of one from before that was kept.
+    pub since_ms: Option<u64>,
+    /// It is connected now.
+    pub online: bool,
+}
+
+/// The id of the login that {token} is, as [`BrowserLogin::id`] has it.
+#[must_use]
+pub fn login_of(token: &str) -> String {
+    login_named(&Sha256::digest(token.as_bytes()))
+}
+
+/// The id of a login, by the SHA-256 of its token.
+#[must_use]
+pub fn login_named(token_hash: &[u8]) -> String {
+    let named = token_hash.iter().take(LOGIN_BYTES);
+    named.map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a machine or a phone needs to become one of the user's devices.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Invitation {
+    /// Lets in a machine only. Using either ticket spends both.
     pub ticket: String,
-    /// Opens the web client on a phone with the ticket. Without one, the user has not said where
+    /// Lets in a phone only.
+    pub phone_ticket: String,
+    /// Opens the web client on a phone with `phone_ticket`. Without one, the user has not said where
     /// phones find the page.
     pub url: Option<String>,
-    /// The QR code of `url`, or else of `ticket`: a string for each row, and in it a character for
-    /// each module, [`DARK_MODULE`] or another one. Whoever draws it puts light around it. Empty if
-    /// the text is too long for one.
+    /// The QR code of `url`, or else of `phone_ticket`: a string for each row, and in it a character
+    /// for each module, [`DARK_MODULE`] or another one. Whoever draws it puts light around it. Empty
+    /// if the text is too long for one.
     pub qr: Vec<String>,
 }
 
@@ -292,6 +330,10 @@ impl Invitation {
 
 /// What every client says before a node is revoked: its threads run on machines that are still trusted.
 pub const REVOKED_THREADS_GO_ON: &str = "Threads that it started go on until stopped.";
+
+/// What every client says once the user keeps a machine that the revoked one leads to. One that came
+/// in only through it trusts nobody else afterwards, and cannot tell who kept it.
+pub const KEPT_ENROLL_AGAIN: &str = "A machine that you keep and that came in only through this one shows as offline. Enroll it again: `makima ukai invite` here, `makima ukai enroll <TICKET>` there.";
 
 /// What revoking a node takes with it unless the user decides otherwise.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -496,14 +538,6 @@ pub struct ModelInfo {
     /// As in `provider/model`.
     pub id: String,
     pub provider: String,
-}
-
-/// The answer to an enrollment.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Enrolled {
-    /// Lets this device say hello to the daemon that made the ticket without being a node. It is
-    /// told once, and ends when the node is revoked.
-    pub device_token: Option<String>,
 }
 
 /// Something for the user, also on a phone.

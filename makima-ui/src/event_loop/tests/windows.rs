@@ -25,7 +25,7 @@ const DIAGRAM_REPLY: &str = "Like this:\n```mermaid\ngraph LR\n  one --> two\n``
 const DRAWN_EDGE: &str = "│ one ├──▶│ two │";
 const GANTT_REPLY: &str = "Like this:\n```mermaid\ngantt\n  title launch plan\n```";
 const GANTT_LINE: &str = "title launch plan";
-const PLUGINS: [&str; 6] = ["btw", "diagram", "history", "sessions", "thinking", "usage"];
+const PLUGINS: [&str; 7] = ["btw", "context", "diagram", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -328,8 +328,9 @@ fn dialogs_fit_their_content() {
     const QUESTION: &str = "why";
     const LEAST_HEIGHT: u16 = 20;
     type Open = fn(&mut EventLoop<'_>);
-    let dialogs: [(&str, Open, Option<u16>); 4] = [
+    let dialogs: [(&str, Open, Option<u16>); 5] = [
         ("Usage", |event_loop| slash(event_loop, "/usage"), None),
+        ("Context", |event_loop| slash(event_loop, "/context"), None),
         (
             QUESTION,
             |event_loop| {

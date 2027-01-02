@@ -1,4 +1,5 @@
 mod agent_handles;
+mod keep_awake;
 mod lua_api;
 mod plugin_host;
 mod policy;

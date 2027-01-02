@@ -13,25 +13,34 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use ukai_protocol::{LOGIN_BYTES, login_named};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
+/// 0.8.0 counted to 7 in a format that is not read any more. The eighth step is retired too, so a
+/// file of it stands before a retired step and is refused, however many steps come after.
 const MIGRATIONS: &[Migration] = &[
-    Migration::new(initial_schema),
-    Migration::new(threads_of_the_fleet),
-    Migration::new(what_outlives_a_crash),
-    Migration::new(flags_of_threads),
-    Migration::new(stopped_threads),
-    Migration::new(cut_off_threads),
-    Migration::new(folders_of_ukai),
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    RETIRED,
+    Migration::new(schema),
+    Migration::new(when_devices_came),
 ];
+const RETIRED: Migration = Migration::retired();
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
 const GUARDED: &str = "guarded";
 /// The last daemon stopped its workers itself.
 const ENDED_IN_ORDER: &str = "ended in order";
 const NODE_KEY_BYTES: usize = 32;
+/// After the path of a `ukai.db` that this build does not read.
+pub const OTHER_FORMAT: &str = "is of another version of ukai. One of 0.8.0 or before is not read any more: move it away, then enroll this machine again. Otherwise update makima";
 
-const INITIAL_SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE secrets (
   name TEXT PRIMARY KEY,
   value BLOB NOT NULL
@@ -56,6 +65,11 @@ CREATE TABLE owned_sessions (
   cwd TEXT NOT NULL,
   lease_token TEXT,
   lease_pid INTEGER,
+  -- In JSON, as a list of texts.
+  flags TEXT NOT NULL DEFAULT '[]',
+  stopped INTEGER NOT NULL DEFAULT 0,
+  cut_off_ms INTEGER,
+  given_up INTEGER NOT NULL DEFAULT 0,
   CHECK ((lease_token IS NULL) = (lease_pid IS NULL))
 ) STRICT;
 
@@ -65,60 +79,45 @@ CREATE TABLE plugin_state (
   value TEXT NOT NULL,
   PRIMARY KEY (entry, key)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE waiting_threads (
+  id TEXT PRIMARY KEY,
+  thread TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE heard_threads (
+  node TEXT PRIMARY KEY,
+  threads TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE temporary_folders (
+  path TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE facts (
+  name TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE made_folders (
+  path TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
 ";
 
-fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(INITIAL_SCHEMA)
+fn schema(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(SCHEMA)
 }
 
-fn threads_of_the_fleet(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE waiting_threads (
-           id TEXT PRIMARY KEY,
-           thread TEXT NOT NULL
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE heard_threads (
-           node TEXT PRIMARY KEY,
-           threads TEXT NOT NULL
-         ) STRICT, WITHOUT ROWID;",
-    )
+/// Nobody knows it of a token from before.
+fn when_devices_came(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE device_tokens ADD COLUMN since_ms INTEGER;")
 }
 
-fn what_outlives_a_crash(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE temporary_folders (
-           path TEXT PRIMARY KEY
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE facts (
-           name TEXT PRIMARY KEY
-         ) STRICT, WITHOUT ROWID;",
-    )
-}
-
-/// In JSON, as a list of texts. Nobody knows those of a thread from before.
-fn flags_of_threads(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN flags TEXT NOT NULL DEFAULT '[]';")
-}
-
-fn stopped_threads(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;")
-}
-
-fn cut_off_threads(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "ALTER TABLE owned_sessions ADD COLUMN cut_off_ms INTEGER;
-         ALTER TABLE owned_sessions ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0;",
-    )
-}
-
-/// And a fact goes that was only about directories from before there were anchors.
-fn folders_of_ukai(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE made_folders (
-           path TEXT PRIMARY KEY
-         ) STRICT, WITHOUT ROWID;
-         DELETE FROM facts WHERE name = 'anchored';",
-    )
+/// A token of a device, named without giving it away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub id: String,
+    /// When it was given, in milliseconds since 1970.
+    pub since_ms: Option<u64>,
 }
 
 /// A signed entry of the directory with its key and its author.
@@ -146,19 +145,6 @@ pub struct OwnedSession {
     pub is_given_up: bool,
 }
 
-fn put_entries(tx: &Transaction, entries: &[EntryRow]) -> rusqlite::Result<()> {
-    let mut put = tx.prepare("INSERT OR REPLACE INTO directory_entries VALUES (?1, ?2, ?3)")?;
-    for (key, author, entry) in entries {
-        put.execute([key, author, entry])?;
-    }
-    Ok(())
-}
-
-fn add_made_folder(tx: &Transaction, path: &str) -> rusqlite::Result<()> {
-    tx.execute("INSERT OR IGNORE INTO made_folders VALUES (?1)", [path])
-        .map(drop)
-}
-
 #[cfg(any(test, feature = "test-support"))]
 type BeforeWrite = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -172,8 +158,14 @@ pub struct UkaiStore {
 impl UkaiStore {
     /// Opens or creates `ukai.db` under `root`, readable by its owner only.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
+        let conn = open_private(root, UKAI_DB_FILE, MIGRATIONS).map_err(|error| match error {
+            StoreError::SchemaTooNew { .. } | StoreError::SchemaRetired { .. } => StoreError::Io(
+                format!("{} {OTHER_FORMAT}", root.join(UKAI_DB_FILE).display()),
+            ),
+            error => error,
+        })?;
         Ok(Self {
-            conn: Mutex::new(open_private(root, UKAI_DB_FILE, MIGRATIONS)?),
+            conn: Mutex::new(conn),
             #[cfg(any(test, feature = "test-support"))]
             before_write: Arc::default(),
         })
@@ -223,33 +215,23 @@ impl UkaiStore {
 
     /// Stores signed directory entries, all or none.
     pub fn put_entries(&self, entries: &[EntryRow]) -> Result<(), StoreError> {
-        self.write(|tx| put_entries(tx, entries))
-    }
-
-    /// Begins the directory anew with these entries, and forgets what belonged to other nodes than
-    /// `node`, all or nothing.
-    pub fn renew(
-        &self,
-        node: &str,
-        entries: &[EntryRow],
-        made_folders: &[String],
-    ) -> Result<(), StoreError> {
         self.write(|tx| {
-            tx.execute("DELETE FROM directory_entries", [])?;
-            put_entries(tx, entries)?;
-            for path in made_folders {
-                add_made_folder(tx, path)?;
+            let mut put =
+                tx.prepare("INSERT OR REPLACE INTO directory_entries VALUES (?1, ?2, ?3)")?;
+            for (key, author, entry) in entries {
+                put.execute([key, author, entry])?;
             }
-            tx.execute("DELETE FROM heard_threads WHERE node <> ?1", [node])?;
-            tx.execute("DELETE FROM device_tokens WHERE node <> ?1", [node])
-                .map(drop)
+            Ok(())
         })
     }
 
     /// Records a folder that ukai is about to make and to keep. It may delete it again, and no
     /// other one.
     pub fn add_made_folder(&self, path: &str) -> Result<(), StoreError> {
-        self.write(|tx| add_made_folder(tx, path))
+        self.write(|tx| {
+            tx.execute("INSERT OR IGNORE INTO made_folders VALUES (?1)", [path])
+                .map(drop)
+        })
     }
 
     pub fn forget_made_folder(&self, path: &str) -> Result<(), StoreError> {
@@ -273,13 +255,43 @@ impl UkaiStore {
     }
 
     /// Only a hash of `token` is stored.
-    pub fn add_device_token(&self, token: &str, node: &str) -> Result<(), StoreError> {
+    pub fn add_device_token(&self, token: &str, node: &str, now_ms: u64) -> Result<(), StoreError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO device_tokens VALUES (?1, ?2)",
-                params![token_hash(token), node],
+                "INSERT INTO device_tokens VALUES (?1, ?2, ?3)",
+                params![token_hash(token), node, now_ms],
             )
             .map(drop)
+        })
+    }
+
+    /// Those of {node}, the oldest first.
+    pub fn logins(&self, node: &str) -> Result<Vec<Login>, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        let mut statement = conn.prepare(
+            "SELECT token_hash, since_ms FROM device_tokens WHERE node = ?1
+             ORDER BY since_ms, token_hash",
+        )?;
+        let rows = statement.query_map([node], |row| {
+            Ok(Login {
+                id: login_named(&row.get::<_, Vec<u8>>(0)?),
+                since_ms: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `false` when {node} has no such login.
+    pub fn revoke_login(&self, node: &str, login: &str) -> Result<bool, StoreError> {
+        let Some(prefix) = bytes_of(login) else {
+            return Ok(false);
+        };
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM device_tokens WHERE node = ?1 AND substr(token_hash, 1, ?2) = ?3",
+                params![node, LOGIN_BYTES, prefix],
+            )
+            .map(|deleted| deleted > 0)
         })
     }
 
@@ -300,12 +312,6 @@ impl UkaiStore {
             tx.execute("DELETE FROM device_tokens WHERE node = ?1", [node])
                 .map(drop)
         })
-    }
-
-    /// Every change of the tokens fails from now on.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn break_device_tokens(&self) -> Result<(), StoreError> {
-        self.write(|tx| tx.execute("DROP TABLE device_tokens", []).map(drop))
     }
 
     /// Records a session as the daemon's, or updates its lease.
@@ -542,15 +548,29 @@ fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// `None` for anything but what [`login_named`] writes, so that one login has one name.
+fn bytes_of(login: &str) -> Option<Vec<u8>> {
+    let is_hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if login.len() != 2 * LOGIN_BYTES || !login.as_bytes().iter().all(is_hex) {
+        return None;
+    }
+    let pairs = login.as_bytes().chunks(2);
+    let pairs = pairs.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
+    pairs.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use makima_storage::store::sqlite::migrate;
     use tempfile::TempDir;
+    use test_case::test_case;
+    use ukai_protocol::login_of;
 
     use super::*;
 
+    const LAST_OF_0_8_0: u32 = 7;
     const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
     const TOKEN: &str = "device-token";
     const PHONE: &str = "phone";
@@ -584,28 +604,27 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_from_before_there_were_flags_is_still_there() {
+    fn a_login_from_before_there_were_dates_still_counts_and_ends() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ukai");
         fs::create_dir(&root).unwrap();
         let mut conn = Connection::open(root.join(UKAI_DB_FILE)).unwrap();
-        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
         conn.execute(
-            "INSERT INTO owned_sessions VALUES (?1, NULL, '/w', NULL, NULL)",
-            [SESSION],
+            "INSERT INTO device_tokens VALUES (?1, ?2)",
+            params![token_hash(TOKEN), PHONE],
         )
         .unwrap();
         drop(conn);
-        let known = UkaiStore::open(&root).unwrap().owned_sessions().unwrap();
-        let expected = OwnedSession {
-            project: None,
-            flags: Vec::new(),
-            is_stopped: false,
-            cut_off_ms: None,
-            is_given_up: false,
-            ..owned(None)
+        let store = UkaiStore::open(&root).unwrap();
+        assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
+        let expected = Login {
+            id: login_of(TOKEN),
+            since_ms: None,
         };
-        assert_eq!(known, [expected]);
+        assert_eq!(store.logins(PHONE).unwrap(), [expected]);
+        assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
+        assert_eq!(store.device_of(TOKEN).unwrap(), None);
     }
 
     #[test]
@@ -676,7 +695,7 @@ mod tests {
     #[test]
     fn a_revoked_device_token_opens_nothing() {
         let (dir, store) = store();
-        store.add_device_token(TOKEN, PHONE).unwrap();
+        store.add_device_token(TOKEN, PHONE, 0).unwrap();
         assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
         assert_eq!(store.device_of("other").unwrap(), None);
         store.revoke_device_tokens(PHONE).unwrap();
@@ -684,15 +703,39 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_database_is_refused_untouched() {
+    fn one_login_ends_and_the_others_stay() {
+        const OTHER: &str = "other-token";
         let (dir, store) = store();
-        let newer = MIGRATIONS.len() as u32 + 1;
+        store.add_device_token(TOKEN, PHONE, 2).unwrap();
+        store.add_device_token(OTHER, PHONE, 1).unwrap();
+        let ids = |store: &UkaiStore| -> Vec<String> {
+            let logins = store.logins(PHONE).unwrap();
+            logins.into_iter().map(|login| login.id).collect()
+        };
+        assert_eq!(ids(&store), [login_of(OTHER), login_of(TOKEN)]);
+        assert!(!store.revoke_login("elsewhere", &login_of(TOKEN)).unwrap());
+        assert!(!store.revoke_login(PHONE, &login_of(TOKEN)[1..]).unwrap());
+        let upper = login_of(TOKEN).to_uppercase();
+        assert_ne!(upper, login_of(TOKEN));
+        assert!(!store.revoke_login(PHONE, &upper).unwrap());
+        assert_eq!(bytes_of("+f00000000000000"), None);
+        assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
+        let store = reopen(&dir, store);
+        assert_eq!(store.device_of(TOKEN).unwrap(), None);
+        assert_eq!(ids(&store), [login_of(OTHER)]);
+    }
+
+    #[test_case(MIGRATIONS.len() as u32 + 1 ; "newer")]
+    #[test_case(LAST_OF_0_8_0 ; "of_0_8_0")]
+    #[test_case(1 ; "of_an_older_build")]
+    fn a_database_of_another_format_is_refused(version: u32) {
+        let (dir, store) = store();
         let conn = store.conn.lock_unpoisoned();
-        conn.pragma_update(None, "user_version", newer).unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
         drop(conn);
         drop(store);
-        let refused = UkaiStore::open(&dir.path().join("ukai")).err();
-        assert!(matches!(refused, Some(StoreError::SchemaTooNew { found, .. }) if found == newer));
+        let refused = UkaiStore::open(&dir.path().join("ukai")).err().unwrap();
+        assert!(refused.to_string().ends_with(OTHER_FORMAT), "{refused}");
     }
 
     #[cfg(unix)]

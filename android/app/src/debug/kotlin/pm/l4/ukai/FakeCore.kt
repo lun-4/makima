@@ -276,7 +276,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
         /** As the core does, over what the user has there. */
         private fun write(text: String) {
             written = field(text)
-            tell(ThreadPart.Draft(Draft(written, emptyList(), emptyList(), false)))
+            tell(ThreadPart.Draft(Draft(written, emptyList(), emptyList(), false, false)))
         }
 
         private fun notice(text: String, isError: Boolean = false) = show(View.Notice(Notice(text, isError, null, false)))

@@ -7,8 +7,10 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use ed25519_dalek::SigningKey;
 use makima_json::record;
 use serde::{Deserialize, Serialize};
+use ukai_directory::{Body, Entry, Key as EntryKey, NodeId, Stamp};
 use ukai_protocol::NewThread;
 
 use makima_client::{BETWEEN, MAIN, Time};
@@ -98,6 +100,26 @@ pub(crate) struct Enrolling {
     /// Its secret.
     pub(crate) ticket: String,
     pub(crate) key: Key,
+    /// What it signed with the key that it is. Whoever lets it in keeps that.
+    #[serde(default)]
+    pub(crate) kind: Option<SignedEntry>,
+}
+
+/// What a device signs with a key when it makes it: that it is a phone or a browser, and so only
+/// asks.
+pub(crate) fn kind_of(key: &Key, now: Time) -> Option<SignedEntry> {
+    let signing = SigningKey::from_bytes(&key.0);
+    let entry = Entry {
+        key: EntryKey::Kind,
+        body: Body::Kind { client_only: true },
+        stamp: Stamp {
+            wall_ms: now.0,
+            counter: 0,
+        },
+        author: NodeId::of(&signing),
+    };
+    let signed = ukai_directory::SignedEntry::sign(&entry, &signing).ok()?;
+    serde_json::from_value(serde_json::to_value(signed).ok()?).ok()
 }
 
 pub(crate) struct Loaded {
@@ -208,6 +230,7 @@ fn of_browser(slots: &BTreeMap<String, String>) -> Result<Stored, String> {
         Ok::<_, String>(Enrolling {
             ticket: kept.secret,
             key: unhex(&kept.key)?,
+            kind: None,
         })
     });
     Ok(Stored {

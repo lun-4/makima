@@ -16,9 +16,9 @@ pub(crate) type Edge = (NodeId, NodeId);
 /// Some did so because another node asked them to. Such a way is open only while there is also a way
 /// to whoever asked, so a stolen phone takes along whom it had others let in.
 ///
-/// A way to a phone says that it is one, and there it ends. A phone is lost more easily than a
-/// machine, so nobody is trusted or out because of what it writes. Who is a machine for one is a
-/// machine for all: otherwise a stolen laptop could silence the others by calling them phones.
+/// A way to a phone ends there. A phone is lost more easily than a machine, so nobody is trusted or
+/// out because of what it writes. Each node says itself what it is, and every way to it says the
+/// same: otherwise a stolen laptop could silence the others by calling them phones.
 ///
 /// This alone tells whom the owner trusts, who has a say in who is out, and who goes along with a
 /// revoked node, so that these cannot disagree.
@@ -80,30 +80,33 @@ impl Ways {
         found
     }
 
-    /// What the machines among the `reached` say `node` is.
-    pub(crate) fn says(&self, reached: &Reached, node: NodeId, to_a_phone: bool) -> bool {
-        let said = reached.machines.iter().flat_map(|by| self.0.get(by));
-        said.flatten().any(|way| {
-            let is_open = way
-                .asked_by
-                .is_none_or(|asker| reached.all.contains(&asker));
-            way.to == node && way.to_a_phone == to_a_phone && is_open
-        })
-    }
-
     /// Those of the `authors` that have a say if `counting` counts: nobody revoked them, and there
     /// is a way to them past everybody who was. Whom they revoked themselves is not in their way,
     /// because a machine may throw out the one that let it in.
+    ///
+    /// Fewer that are out only open more ways, so whoever is found past all of them has a say. Only
+    /// one of the others whose own word is in its way needs a walk of its own.
     fn heard(
         &self,
         owner: NodeId,
         authors: &BTreeSet<NodeId>,
         counting: &BTreeSet<Edge>,
     ) -> BTreeSet<NodeId> {
+        let mut revokers: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
+        for (by, target) in counting {
+            revokers.entry(*target).or_default().insert(*by);
+        }
+        let past_all = self.reach(owner, &revokers.keys().copied().collect());
         let has_a_say = |author: &NodeId| {
-            let by_others = counting.iter().filter(|(by, _)| by != author);
-            let out: BTreeSet<NodeId> = by_others.map(|(_, target)| *target).collect();
-            !out.contains(author) && self.reach(owner, &out).machines.contains(author)
+            let by_others = |target: &NodeId| revokers[target].iter().any(|by| by != author);
+            if revokers.contains_key(author) && by_others(author) {
+                return false;
+            }
+            if past_all.machines.contains(author) {
+                return true;
+            }
+            let out: BTreeSet<NodeId> = revokers.keys().copied().filter(by_others).collect();
+            out.len() < revokers.len() && self.reach(owner, &out).machines.contains(author)
         };
         authors.iter().copied().filter(has_a_say).collect()
     }

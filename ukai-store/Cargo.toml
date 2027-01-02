@@ -16,6 +16,8 @@ makima-storage = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+ukai-protocol = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+test-case = { workspace = true }

@@ -896,6 +896,7 @@ fn test_params(model: Model, cwd: PathBuf) -> AcpParams {
         command_registry: test_registry(&[]),
         trust_mode: TrustMode::Consult,
         trust_policy: Arc::default(),
+        inherit_mcp: false,
         elsewhere: None,
     }
 }

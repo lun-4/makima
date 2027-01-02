@@ -13,8 +13,10 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentMode, ToolOutput};
 use makima_config::AgentConfig;
-use makima_lua::test_support::{InMemoryFs, PluginHostGuard, spawn_host_with_fs_for_tests};
-use makima_lua::{CompletionCtx, EventHandle};
+use makima_lua::test_support::{
+    HANG_GUARD, InMemoryFs, PluginHostGuard, spawn_host_with_fs_for_tests,
+};
+use makima_lua::{CompletionCtx, EventHandle, UiAction};
 use makima_providers::{Model, ModelId};
 
 const SKILL_PLUGIN: &str = "skill";
@@ -37,6 +39,21 @@ const UNKNOWN: &str = "nope";
 const NOT_FOUND: &str = "skill not found: nope";
 const SKILLS_TAG: &str = "<available_skills>";
 const OUT_OF_LIST_HINT: &str = "even if it is not in the list below";
+/// Skills whose frontmatter cannot be listed, as `/inherit` once wrote one,
+/// and the field at fault.
+const BROKEN: &[(&str, &str, &str)] = &[
+    (
+        "empty-description",
+        "name: empty-description\ndescription: \n",
+        "description",
+    ),
+    (
+        "list-description",
+        "name: list-description\ndescription: [a, b]\n",
+        "description",
+    ),
+    ("number-name", "name: 7\ndescription: d\n", "name"),
+];
 
 fn skill_markdown(name: &str, description: &str, invocation: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n{invocation}---\n\n{body}\n")
@@ -71,6 +88,9 @@ fn boot() -> (EventHandle, PluginHostGuard) {
             SPELLING_BODY,
         ),
     );
+    for (name, frontmatter, _) in BROKEN {
+        seed(name, format!("---\n{frontmatter}---\n\nbody\n"));
+    }
     spawn_host_with_fs_for_tests(BUNDLE, &[SKILL_PLUGIN], fs, None)
 }
 
@@ -131,6 +151,32 @@ fn description_lists_visible_skill_only() {
         "got: {description}"
     );
     assert!(description.contains(OUT_OF_LIST_HINT), "got: {description}");
+}
+
+/// A skill that cannot be listed is left out and named, and the others load.
+#[test]
+fn a_broken_skill_is_skipped_with_a_notice() {
+    let (handle, guard) = boot();
+    let description = skill_description(&guard.host().registry());
+    let items = handle.collect_completion_items(&CompletionCtx::default());
+    let actions = guard.host().ui_action_rx();
+    let mut unreported: Vec<_> = BROKEN.iter().collect();
+    while !unreported.is_empty() {
+        if let UiAction::Notice { text, .. } = actions.recv_timeout(HANG_GUARD).expect("no notice")
+        {
+            unreported.retain(|(name, _, field)| {
+                !(text.contains(&format!("{name}/{SKILL_FILE}")) && text.contains(field))
+            });
+        }
+    }
+    assert!(description.contains(VISIBLE), "got: {description}");
+    for (name, _, _) in BROKEN {
+        assert!(!description.contains(name), "got: {description}");
+        assert!(
+            !items.iter().any(|item| item.label.contains(name)),
+            "{name} is offered"
+        );
+    }
 }
 
 #[test]

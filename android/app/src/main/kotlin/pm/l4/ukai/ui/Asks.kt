@@ -72,7 +72,7 @@ fun AskPanel(ask: Ask, more: Int, thread: OpenThread, tallest: Dp, modifier: Mod
             if (more > 0) Text("$more more after this", style = Look.label, color = Look.colors.dim)
             when (ask) {
                 is Ask.Permission -> Permission(ask, tallest, listens) { thread.answer(ask, it) }
-                is Ask.Question -> Questions(ask, tallest, listens) { thread.answer(ask, it) }
+                is Ask.Question -> Questions(ask, tallest, listens) { answers, feedback -> thread.answer(ask, answers, feedback) }
                 is Ask.Other -> {
                     Text(ask.text)
                     Pair("Stop", { thread.cancel(ask) }, "Try again", Kind.NEEDS, listens) { thread.answer(ask) }
@@ -156,8 +156,12 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
 }
 
 @Composable
-private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: (List<List<String>>?) -> Unit) {
+private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, send: (List<List<String>>?, String?) -> Unit) {
     val questions = ask.questions
+    // As on the Review tab of makima: only where the answers are looked over before they are sent.
+    val hasReview = questions.size > 1 || questions.firstOrNull()?.takesMany == true
+    var feedback by remember { mutableStateOf("") }
+    val answer = { answers: List<List<String>>? -> send(answers, feedback.takeIf { hasReview }) }
     val chosen = remember { mutableStateListOf(*Array(questions.size) { emptyList<String>() }) }
     val own = remember { mutableStateListOf(*Array(questions.size) { "" }) }
     val answers = questions.indices.map { chosen[it] + listOf(own[it].trim()).filter(String::isNotEmpty) }
@@ -190,6 +194,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
                 )
             }
         }
+        if (hasReview) Field(feedback, { feedback = it }, "Feedback for the model (optional)")
     }
     if (isQuick && !isWhole) {
         Action("Dismiss", Kind.QUIET, Modifier.fillMaxWidth(), listens) { answer(null) }

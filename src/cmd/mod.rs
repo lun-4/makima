@@ -20,7 +20,7 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::env::ClientEnv;
 use makima_config::project::ProjectConfig;
-use makima_config::{AgentConfig, Config, PermissionsConfig, is_valid_wire_name, load_permissions};
+use makima_config::{Config, PermissionsConfig, is_valid_wire_name, load_permissions};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -65,9 +65,10 @@ fn apply_cli_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
     }
     seed_automode(config, cli.automode || config.always_automode);
     cli.apply_tool_flags(&mut config.agent)?;
-    // A turn cap would cut an interactive session short, so only headless runs take it.
+    // A cap would cut an interactive session short, so only headless runs take one.
     if cli.print {
         config.agent.max_turns = cli.max_turns;
+        config.agent.max_budget_usd = cli.max_budget_usd;
     }
     if let Some(secs) = cli.background_timeout {
         config.agent.background_wait_timeout_secs = secs;
@@ -169,13 +170,14 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
 /// known only once it connects, so they are checked in the session. A broken
 /// `mcp.toml` may be why a server is missing, so its errors come along.
 fn check_disallowed_servers(
-    agent: &AgentConfig,
+    config: &Config,
     registry: &ToolRegistry,
     cwd: &Path,
     project_config: &ProjectConfig,
 ) -> Result<()> {
-    let (config, config_errors) = load_mcp_config(cwd, project_config.clone());
-    check_configured_servers(&agent.disabled_tools, registry, &config, &config_errors)
+    let (mcp, config_errors) =
+        load_mcp_config(cwd, project_config.clone(), config.plugins.inherits_mcp());
+    check_configured_servers(&config.agent.disabled_tools, registry, &mcp, &config_errors)
         .map_err(|error| eyre!(error))
 }
 
@@ -236,9 +238,14 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Mcp { action }) => {
             let storage = select_store(&cli)?;
             match action {
-                McpAction::Auth { server } => {
-                    subcmd::mcp_auth(&startup_cwd()?, &server, &storage, trust_mode)?
-                }
+                McpAction::Auth { server } => subcmd::mcp_auth(
+                    &startup_cwd()?,
+                    &server,
+                    &storage,
+                    trust_mode,
+                    cli.no_plugins,
+                    cli.no_jit,
+                )?,
                 McpAction::Logout { server } => subcmd::mcp_logout(&server, &storage)?,
             }
         }
@@ -497,6 +504,28 @@ mod tests {
         assert_eq!(config.agent.max_turns, expected, "{global:?}");
     }
 
+    #[test_case(&[], &[], None ; "tui")]
+    #[test_case(&["--print"], &[], Some(0.5) ; "print")]
+    #[test_case(&["--print", "--input-format", "stream-json"], &[], Some(0.5) ; "sdk")]
+    #[test_case(&[], &["acp"], None ; "acp")]
+    fn max_budget_reaches_only_headless_modes(
+        global: &[&str],
+        subcommand: &[&str],
+        expected: Option<f64>,
+    ) {
+        let config = overridden(global, subcommand, &["--max-budget-usd", "0.5"]);
+        assert_eq!(config.agent.max_budget_usd, expected);
+    }
+
+    #[test_case("0" ; "zero")]
+    #[test_case("-1" ; "negative")]
+    #[test_case("nan" ; "not_a_number")]
+    #[test_case("inf" ; "infinite")]
+    fn max_budget_refuses_a_cap_that_cannot_work(value: &str) {
+        let flag = format!("--max-budget-usd={value}");
+        assert!(Cli::try_parse_from(["makima", "--print", &flag]).is_err());
+    }
+
     #[test]
     fn cli_flags_apply_on_top_of_config_defaults() {
         let mut config = default_config();
@@ -615,7 +644,7 @@ mod tests {
         let mcp_file = project.gated_path(GatedFile::Mcp).expect("trusted project");
         fs::write(&mcp_file, mcp_source).expect("mcp.toml");
         let config = overridden(&[], &[], &["--disallowed-tools", names]);
-        check_disallowed_servers(&config.agent, &separator_registry(), dir.path(), &project)
+        check_disallowed_servers(&config, &separator_registry(), dir.path(), &project)
     }
 
     /// A registry with a plugin's {SEPARATOR_TOOL}, which also reads as the

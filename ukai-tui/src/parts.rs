@@ -345,13 +345,36 @@ impl Revoking {
             return boxed(frame, area, REVOKE_TITLE, &text, CONFIRM_HINT);
         }
         let mut foot: Vec<Line> = REVOKE_HELP.iter().copied().map(Line::raw).collect();
-        foot.push(Line::raw(format!("  {}", self.shown.goes_on)));
+        foot.push(Line::raw(format!("{GAP}{}", self.shown.goes_on)));
+        let width = usize::from(Modal::inner_width(area)).saturating_sub(GAP.len());
+        let after_keeping = self.shown.after_keeping.iter();
+        let rows = after_keeping.flat_map(|text| word_rows(text, width));
+        foot.extend(rows.map(|row| Line::raw(format!("{GAP}{row}"))));
         foot.push(match self.shown.is_asking {
             true => Line::raw(REVOKE_ASKING),
             false => hint_line(REVOKE_HINT),
         });
         self.picker.view_with_footer_lines(frame, area, foot);
     }
+}
+
+/// {text} in rows of at most {width} columns, broken between words.
+fn word_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        if !row.is_empty() && row.width() + 1 + word.width() > width {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 fn kept(revocation: &Revocation) -> Vec<bool> {

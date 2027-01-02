@@ -38,6 +38,8 @@ pub struct AcpParams {
     pub command_registry: CommandRegistry,
     pub trust_mode: TrustMode,
     pub trust_policy: Arc<TrustConfig>,
+    /// `plugins.inherit.mcp`.
+    pub inherit_mcp: bool,
     /// May have a session that cannot be opened here.
     pub elsewhere: Option<Arc<dyn SessionsElsewhere>>,
 }

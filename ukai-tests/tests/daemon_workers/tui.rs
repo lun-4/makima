@@ -467,6 +467,57 @@ fn a_question_is_answered_in_the_tui() {
     desk.stop();
 }
 
+/// `/history` of the worker's machine, in a window of the plugin: one entry is deleted, and the one
+/// after it goes out again.
+#[test]
+fn an_earlier_prompt_is_deleted_and_sent_again_from_the_tui() {
+    const FIRST: &str = "alpha one";
+    const GONE: &str = "beta two";
+    const BROWSE: &[u8] = b"\x12";
+    const DELETE: &[u8] = b"\x04";
+    const END: &[u8] = b"\x1b[F";
+    let mut desk = Machine::new();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    desk.home.provider.next_turn().finish(ANSWER);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    for text in [FIRST, GONE] {
+        tui.type_keys(text.as_bytes());
+        tui.type_keys(ENTER);
+        desk.home.provider.next_turn().finish(ANSWER);
+        tui.wait_for_text(text);
+    }
+    fn shown(text: &'static str, times: usize) -> impl Fn(&[u8]) -> bool {
+        let text = text.as_bytes();
+        move |frame| frame.windows(text.len()).filter(|it| *it == text).count() == times
+    }
+    tui.type_keys(BROWSE);
+    tui.wait_for_text("Prompt history");
+    tui.type_keys(DELETE);
+    tui.wait_for_text("Press Ctrl+D again");
+    tui.type_keys(DELETE);
+    tui.wait_until("the prompt to go from the list", shown(GONE, 1));
+    tui.type_keys(ENTER);
+    tui.wait_for_frame("Prompt history", false);
+    tui.wait_until("the prompt in the field", shown(FIRST, 2));
+    // Right behind the Enter that chose it, an Enter would not send it.
+    tui.type_keys(END);
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    assert_eq!(turn.request.matches(FIRST).count(), 2, "{}", turn.request);
+    assert_eq!(turn.request.matches(GONE).count(), 1, "{}", turn.request);
+    turn.finish(ANSWER);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
 /// The form asks the daemon where a message goes, and shows it.
 #[test]
 fn routing() {
@@ -755,7 +806,8 @@ fn ui_bridge_in_makima() {
         let top = rows(frame).into_iter().find(|row| row.starts_with("Main"));
         top.is_some_and(|row| !row.contains(|letter| ('\u{2801}'..='\u{28ff}').contains(&letter)))
     });
-    tui.type_keys(INTERRUPT);
+    // With nothing to cancel and nothing typed, one quits. Another would reach the terminal after
+    // makima gave it back, as a signal.
     tui.type_keys(INTERRUPT);
     assert!(tui.wait().success());
 }

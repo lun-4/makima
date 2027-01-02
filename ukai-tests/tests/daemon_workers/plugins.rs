@@ -12,6 +12,9 @@ use super::rc::DaemonProcess;
 use super::*;
 
 const MARK: &str = "SPAWNED_BY";
+/// Long enough for a spawner that answers, and one that never does is waited for four times.
+const SPAWNER_PATIENCE: Duration = Duration::from_secs(3);
+const NEVER_ANSWERS: &str = "too long";
 pub(super) const SANDBOX: &str = "sandbox";
 /// Starts workers through `env`, which leaves a mark on them. It needs `rules`, and with `stuck` it
 /// cannot clean up.
@@ -164,7 +167,7 @@ impl Cli {
 
 /// Who started a worker, or `None` for makima itself.
 pub(super) fn mark(host: &Host, session: &str) -> Option<String> {
-    let environ = fs::read(format!("/proc/{}/environ", host.pid(session))).unwrap();
+    let environ = processes::environment(host.pid(session)).unwrap();
     let environ = String::from_utf8_lossy(&environ).into_owned();
     environ
         .split('\0')
@@ -174,6 +177,9 @@ pub(super) fn mark(host: &Host, session: &str) -> Option<String> {
 
 #[test]
 fn spawner_swap() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
@@ -388,7 +394,7 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case(&replaced("", "disable = { 'rules' }"), "test/rules" ; "what it needs is not there")]
 #[test_case(&replaced("", "").replace("'marking'", "'greedy'"), "not granted" ; "it lacks a grant")]
 #[test_case(&replaced("wrong = 'raise'", ""), "no idea how" ; "its answer is an error")]
-#[test_case(&replaced("wrong = 'wait'", ""), "too long" ; "it never answers")]
+#[test_case(&replaced("wrong = 'wait'", ""), NEVER_ANSWERS ; "it never answers")]
 #[test_case(&replaced("wrong = 'shape'", ""), "not as declared" ; "its answer has the wrong shape")]
 #[test_case(&replaced("wrong = 'mounts'", ""), "leaves out" ; "its answer lacks a folder")]
 #[test_case(&replaced("", "").replace("'marking'", "'torn'"), "could not be applied" ; "it does not parse")]
@@ -397,10 +403,25 @@ fn what_runs_in_the_sandbox_of_the_guide_cannot_take_it_away() {
 #[test_case("return {", "could not be applied" ; "the file does not parse")]
 #[test_case("error 'no composition'", "no composition" ; "the file does not evaluate")]
 fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     write(&home, "plugins/greedy.luau", &greedy());
     write(&home, "plugins/torn.luau", "return {");
-    let host = Host::start(&home.place);
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let mut pace = Pace::default();
+    if why == NEVER_ANSWERS {
+        pace.call = SPAWNER_PATIENCE;
+    }
+    let host = Host::start_paced(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        pace,
+    );
     let (resting, turn) = host.asking(&home);
     turn.finish(ANSWER);
     host.wait_idle(&resting);
@@ -442,6 +463,9 @@ fn no_worker_starts_without_the_spawner_of_the_user(text: &str, why: &str) {
 
 #[test]
 fn recovery_waits_for_the_spawner_of_the_user() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     compose(&home, &replaced("", ""));
     let host = Host::start(&home.place);
@@ -467,6 +491,9 @@ fn recovery_waits_for_the_spawner_of_the_user() {
 /// The spawner of the user is known then, so it goes on as it was.
 #[test]
 fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let good = replaced("", "");
     compose(&home, &good);
@@ -523,6 +550,9 @@ fn a_file_that_breaks_or_goes_away_leaves_the_spawner_of_the_user() {
 /// The folder with the configuration may not be there yet when the daemon starts.
 #[test]
 fn a_daemon_that_misses_the_file_starts_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let good = replaced("", "");
     compose(&home, &good);
@@ -581,6 +611,9 @@ fn a_daemon_that_misses_the_file_starts_no_worker() {
 
 #[test]
 fn realm_spawner() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let host = Host::start(&home.place);
     let mut cli = Cli::new(&home);
@@ -669,6 +702,9 @@ fn realm_spawner() {
 /// The user may count on a sandbox, so a file that never ran starts nothing.
 #[test]
 fn a_daemon_that_starts_with_a_broken_composition_starts_no_worker() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     compose(&home, "return {");
     let host = Host::start(&home.place);
@@ -1056,6 +1092,9 @@ fn a_plugin_operates_threads_within_its_narrowing() {
 
 #[test]
 fn reload_plugins_watch_reloads_what_changed() {
+    if !can_look_into_workers() {
+        return;
+    }
     let home = home();
     let marked = |mark: &str| replaced(&format!("mark = '{mark}'"), "");
     compose(&home, &marked("one"));
