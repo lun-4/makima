@@ -140,7 +140,8 @@ local LATE_REPORTS =
 
 local SAVED_OUTPUT = "inspect with read or grep; use bash for long lines"
 
-local CHANGED_VALUES = "These values changed since your system prompt was written. Each replaces what the system prompt says about it."
+local CHANGED_VALUES =
+  "These values changed since your system prompt was written. Each replaces what the system prompt says about it."
 
 local RETIRED_TOOL = "Do not call it again."
 

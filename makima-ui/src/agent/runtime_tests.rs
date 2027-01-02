@@ -2056,8 +2056,11 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
             let canonical_path = instruction_path.canonicalize().unwrap();
             let host =
                 makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
-            host.load_source(PROMPTS_PLUGIN, BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap())
-                .unwrap();
+            host.load_source(
+                PROMPTS_PLUGIN,
+                BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap(),
+            )
+            .unwrap();
             let (mut backend, mut events) = BackendFixture::at(directory.path().to_path_buf());
             backend.options.prompt_slots = host.event_handle().prompt_slot_source();
             let (requests_tx, requests) = flume::bounded(1);

@@ -598,7 +598,11 @@ mod tests {
         let prefix = prefix(&frame(FIRST_DATE), &[]);
         let earlier = self::prefix(&frame(FIRST_DATE), &[]);
         let before_rebuild = earlier.note(&[], &frame(SECOND_DATE), None).unwrap();
-        assert!(prefix.note(&[before_rebuild], &frame(SECOND_DATE), None).is_none());
+        assert!(
+            prefix
+                .note(&[before_rebuild], &frame(SECOND_DATE), None)
+                .is_none()
+        );
         assert_eq!(
             told(&prefix.note(&[], &frame(SECOND_DATE), None).unwrap()),
             [DATE]
@@ -658,29 +662,75 @@ mod tests {
         for template in [TEST_TEMPLATE, RESEARCH_TEMPLATE] {
             hint(&mut slots, template, MANY_SLOT, SHARED_NAME, SHARED_HINT);
         }
-        hint(&mut slots, RESEARCH_TEMPLATE, OTHER_SLOT, OWN_NAME, RESEARCH_HINT);
-        hint(&mut slots, TEST_TEMPLATE, SINGLE_SLOT, SHADOWED_NAME, SHADOWED_HINT);
-        hint(&mut slots, TEST_TEMPLATE, SINGLE_SLOT, OWN_NAME, WINNING_HINT);
+        hint(
+            &mut slots,
+            RESEARCH_TEMPLATE,
+            OTHER_SLOT,
+            OWN_NAME,
+            RESEARCH_HINT,
+        );
+        hint(
+            &mut slots,
+            TEST_TEMPLATE,
+            SINGLE_SLOT,
+            SHADOWED_NAME,
+            SHADOWED_HINT,
+        );
+        hint(
+            &mut slots,
+            TEST_TEMPLATE,
+            SINGLE_SLOT,
+            OWN_NAME,
+            WINNING_HINT,
+        );
         let frame = template_frame(&slots);
         let values: Vec<&str> = frame.0.values().map(String::as_str).collect();
         assert_eq!(
-            values.iter().filter(|value| value.contains(SHARED_HINT)).count(),
+            values
+                .iter()
+                .filter(|value| value.contains(SHARED_HINT))
+                .count(),
             1
         );
         assert!(!values.iter().any(|value| value.contains(RESEARCH_HINT)));
         assert!(!values.iter().any(|value| value.contains(SHADOWED_HINT)));
         assert_eq!(
-            frame.0.get(&format!("{SLOT_KEY} {SINGLE_SLOT}")).map(String::as_str),
+            frame
+                .0
+                .get(&format!("{SLOT_KEY} {SINGLE_SLOT}"))
+                .map(String::as_str),
             Some(WINNING_HINT)
         );
         let mut shadowed_changed = two_templates();
         for template in [TEST_TEMPLATE, RESEARCH_TEMPLATE] {
-            hint(&mut shadowed_changed, template, MANY_SLOT, SHARED_NAME, SHARED_HINT);
+            hint(
+                &mut shadowed_changed,
+                template,
+                MANY_SLOT,
+                SHARED_NAME,
+                SHARED_HINT,
+            );
         }
-        hint(&mut shadowed_changed, TEST_TEMPLATE, SINGLE_SLOT, SHADOWED_NAME, WINNING_HINT);
-        hint(&mut shadowed_changed, TEST_TEMPLATE, SINGLE_SLOT, OWN_NAME, WINNING_HINT);
+        hint(
+            &mut shadowed_changed,
+            TEST_TEMPLATE,
+            SINGLE_SLOT,
+            SHADOWED_NAME,
+            WINNING_HINT,
+        );
+        hint(
+            &mut shadowed_changed,
+            TEST_TEMPLATE,
+            SINGLE_SLOT,
+            OWN_NAME,
+            WINNING_HINT,
+        );
         let prefix = prefix(&frame, &[]);
-        assert!(prefix.note(&[], &template_frame(&shadowed_changed), None).is_none());
+        assert!(
+            prefix
+                .note(&[], &template_frame(&shadowed_changed), None)
+                .is_none()
+        );
     }
 
     /// A template that changes with no hint changing reaches the model: its

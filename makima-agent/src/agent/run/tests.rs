@@ -5552,14 +5552,25 @@ fn a_resend_keeps_the_prefix() {
                 input,
             )
             .await;
-            assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
         }
         let requests: Vec<Captured> = provider.requests.drain().collect();
         assert_eq!(requests.len(), 3);
-        assert!(requests.iter().all(|request| request.system == requests[0].system));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.system == requests[0].system)
+        );
         assert!(requests[0].system.starts_with(FIRST_SYSTEM));
         let noted = notes(&requests[2].messages);
-        assert!(noted.iter().any(|note| note_text(note).contains(SECOND_DAY)));
+        assert!(
+            noted
+                .iter()
+                .any(|note| note_text(note).contains(SECOND_DAY))
+        );
     });
 }
 
@@ -5609,7 +5620,10 @@ fn a_resend_refuses_a_retired_tool_before_the_hook() {
             Some(resend(first.request_end().unwrap())),
         )
         .await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         assert!(hook.seen().is_empty());
         let expected = format!("{RETIRED_TOOL_REFUSAL} {RETIRED_TOOL_TEXT}");
         let refused = history.as_slice().iter().flat_map(|message| &message.content).any(
