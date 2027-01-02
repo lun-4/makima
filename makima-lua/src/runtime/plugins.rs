@@ -552,11 +552,13 @@ impl LuaRuntime {
                     let Some(observation) = item.observations.first() else {
                         continue;
                     };
-                    let answer = self.run_hint_callback(observation, func).await;
-                    if answer.is_none() {
-                        slots.mark_unobserved();
-                    }
-                    answer.flatten()
+                    let Some(answer) = self.run_hint_callback(observation, func).await else {
+                        item.observations
+                            .into_iter()
+                            .for_each(|observation| slots.mark_unanswered(observation));
+                        continue;
+                    };
+                    answer
                 }
                 None => None,
             };

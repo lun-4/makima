@@ -176,9 +176,9 @@ pub struct ResolvedSlots {
     failed_loads: Vec<FailedLoad>,
     /// Why the plugins could not be asked, so nothing here is what they hold.
     collection_error: Option<String>,
-    /// A hint failed before it ever answered, so what the plugins hold is
-    /// not all known, and what a session recorded stands for it.
-    unobserved: bool,
+    /// Hints that failed before they ever answered: what they hold is not
+    /// known, and what a session recorded stands for them.
+    unanswered: Vec<PromptSource>,
 }
 
 impl ResolvedSlots {
@@ -268,14 +268,18 @@ impl ResolvedSlots {
         self
     }
 
-    pub fn mark_unobserved(&mut self) {
-        self.unobserved = true;
+    pub fn mark_unanswered(&mut self, source: PromptSource) {
+        self.unanswered.push(source);
+    }
+
+    pub fn unanswered(&self) -> &[PromptSource] {
+        &self.unanswered
     }
 
     /// Whether every hint answered, so these slots say what the plugins
     /// hold.
     pub fn fully_observed(&self) -> bool {
-        !self.unobserved
+        self.unanswered.is_empty()
     }
 
     pub fn set_failed_loads(&mut self, failed: Vec<FailedLoad>) {

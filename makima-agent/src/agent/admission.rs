@@ -214,9 +214,9 @@ pub(crate) async fn resolve_prompt_inputs(
             && let Some(binding) = &context.binding
             && let Some(ready) = &mut prompt.ready
         {
-            let complete = ready.slots_error.is_none() && ready.slots.fully_observed();
+            let collected = ready.slots_error.is_none();
             let (effective, update) = binding
-                .prepare(&prompt.instructions, &ready.slots, complete, policy)
+                .prepare(&prompt.instructions, &ready.slots, collected, policy)
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
             let live = mem::replace(&mut ready.slots, Arc::clone(&effective.slots));
             context.observed = Some(Arc::new(RootContext {
@@ -227,7 +227,7 @@ pub(crate) async fn resolve_prompt_inputs(
                 // Plugins that did not all answer, or no default template
                 // (its plugin failed to load), changed nothing that was
                 // recorded: the turn still runs on the recorded template.
-                slots: if complete && live.default_template().is_some() {
+                slots: if collected && live.fully_observed() && live.default_template().is_some() {
                     live
                 } else {
                     Arc::clone(&effective.slots)
@@ -390,6 +390,8 @@ mod tests {
     const CONTEXT_SLOT: &str = "identity";
     const CONTEXT_HINT: &str = "default";
     const FAILED_ERROR: &str = "syntax error near 'end'";
+    const ANSWERED_PLUGIN: &str = "answered";
+    const ANSWERED_SLOT: &str = "answered identity";
 
     fn setup(slots: PromptSlotSource) -> TurnSetup {
         TurnSetup {
@@ -775,10 +777,105 @@ mod tests {
         slots
     }
 
+    fn unanswered_source() -> PromptSource {
+        PromptSource {
+            template: Arc::from(TEST_TEMPLATE),
+            slot: Arc::from(CONTEXT_SLOT),
+            plugin: CONTEXT_PLUGIN.into(),
+            name: CONTEXT_HINT.into(),
+            content: None,
+        }
+    }
+
     fn unanswered_hint() -> ResolvedSlots {
         let mut slots = with_test_template();
-        slots.mark_unobserved();
+        slots.mark_unanswered(unanswered_source());
         slots
+    }
+
+    fn without_template() -> ResolvedSlots {
+        ResolvedSlots::default()
+    }
+
+    /// A hint that never answered hides only itself: the templates, the
+    /// instructions and the hints that did answer are taken, in a new
+    /// session and in one saved before templates were recorded, and the
+    /// hint is not taken as gone.
+    #[test_case(None ; "new_session")]
+    #[test_case(Some(without_template as fn() -> ResolvedSlots) ; "manifest_without_template")]
+    fn an_unanswered_hint_hides_only_itself(recorded: Option<fn() -> ResolvedSlots>) {
+        smol::block_on(async {
+            let (journal, access) = root_journal();
+            if let Some(recorded) = recorded {
+                let mut recorded = recorded();
+                recorded.insert(
+                    TEST_TEMPLATE,
+                    CONTEXT_SLOT,
+                    SlotEntry {
+                        plugin: CONTEXT_PLUGIN.into(),
+                        name: CONTEXT_HINT.into(),
+                        content: RECORDED_SLOT.into(),
+                    },
+                );
+                let started = resolve_prompt_inputs(
+                    context_snapshot(&access, source_of(recorded), RECORDED_INSTRUCTIONS),
+                    true,
+                    ContextPolicy::Admission,
+                )
+                .await
+                .unwrap();
+                let (effective, update) = effective_context(&started);
+                assert_eq!(effective.slots.default_template(), None);
+                journal
+                    .commit(JournalCommit {
+                        context_updates: vec![update],
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let mut live = unanswered_hint();
+            live.insert(
+                TEST_TEMPLATE,
+                CONTEXT_SLOT,
+                SlotEntry {
+                    plugin: ANSWERED_PLUGIN.into(),
+                    name: CONTEXT_HINT.into(),
+                    content: ANSWERED_SLOT.into(),
+                },
+            );
+            let resumed = resolve_prompt_inputs(
+                context_snapshot(&access, source_of(live), RECORDED_INSTRUCTIONS),
+                true,
+                ContextPolicy::Admission,
+            )
+            .await
+            .unwrap();
+            let (effective, update) = effective_context(&resumed);
+            assert_eq!(effective.slots.default_template(), Some(TEST_TEMPLATE));
+            assert_eq!(effective.slots.missing_default_template(), None);
+            assert_eq!(effective.instructions.sources.len(), 1);
+            let contents: Vec<_> = effective
+                .slots
+                .get(TEST_TEMPLATE, CONTEXT_SLOT)
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect();
+            let expected = if recorded.is_some() {
+                vec![RECORDED_SLOT, ANSWERED_SLOT]
+            } else {
+                vec![ANSWERED_SLOT]
+            };
+            assert_eq!(contents, expected);
+            let (sender, events) = flume::unbounded();
+            journal
+                .commit(JournalCommit {
+                    context_updates: vec![update.clone()],
+                    ..Default::default()
+                })
+                .unwrap();
+            update.notify(&EventSender::new(sender));
+            assert!(events.try_recv().is_err());
+        });
     }
 
     /// A session resumed while the plugin of its template fails to load,

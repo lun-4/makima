@@ -671,6 +671,47 @@ fn incomplete_collection_preserves_all_prompt_sources(policy: ContextPolicy) {
     assert_eq!(fixture.read().slots.sources().len(), 1);
 }
 
+/// A hint that never answered keeps what was recorded for it, and
+/// nothing else waits for it: an admission does not take it as gone, and
+/// a reload takes every other source as it is now.
+#[test_case(ContextPolicy::Admission; "admission")]
+#[test_case(ContextPolicy::Reload; "reload")]
+fn an_unanswered_hint_keeps_only_its_own_record(policy: ContextPolicy) {
+    let fixture = Fixture::new();
+    let (_, update) = fixture.prepare(
+        &Instructions::default(),
+        &slots(&[("first", Some(FIRST)), ("second", Some(SECOND))]),
+        true,
+        ContextPolicy::Admission,
+    );
+    fixture.commit(update);
+    let mut live = slots(&[("second", Some(CHANGED))]);
+    live.mark_unanswered(PromptSource {
+        template: Arc::from("system"),
+        slot: Arc::from("conventions"),
+        plugin: Arc::from(PLUGIN),
+        name: "first".into(),
+        content: None,
+    });
+    let reload = matches!(policy, ContextPolicy::Reload);
+    let (effective, update) = fixture.prepare(&Instructions::default(), &live, true, policy);
+    assert_eq!(update.notice, !reload);
+    let contents: BTreeMap<_, _> = effective
+        .slots
+        .sources()
+        .iter()
+        .map(|source| (source.name.to_string(), source.content.clone()))
+        .collect();
+    let second = if reload { CHANGED } else { SECOND };
+    assert_eq!(
+        contents,
+        BTreeMap::from([
+            ("first".to_string(), Some(FIRST.to_string())),
+            ("second".to_string(), Some(second.to_string())),
+        ])
+    );
+}
+
 #[test]
 fn reload_exact_empty_manifest_drops_orphans_and_resets_notice_dedup() {
     let fixture = Fixture::new();
