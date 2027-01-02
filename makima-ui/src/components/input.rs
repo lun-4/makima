@@ -8,7 +8,7 @@ use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
 use crate::text_buffer::markers::{
-    commands_first, marker, replace_markers, with_all_markers, without_markers,
+    commands_first, marker, markers, replace_markers, with_all_markers, without_markers,
     without_markers_beyond,
 };
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
@@ -46,8 +46,6 @@ const LINE_BREAK: &str = "\n";
 const NEWLINE_PAD: &str = "  ";
 const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
-/// What an `[Image N]` marker starts with, which a paste keeps a space from.
-const MARKER_START: char = '[';
 /// The border above the text and the one below it.
 const BORDER_ROWS: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
@@ -413,8 +411,11 @@ impl InputBox {
             |c: char| -> bool { c.is_alphanumeric() || c == '_' || ")]}>".contains(c) };
 
         let needs_leading = char_before.is_some_and(is_word_boundary) && !text.starts_with(' ');
-        let needs_trailing = char_after.is_some_and(|c| is_word_boundary(c) || c == MARKER_START)
-            && !text.ends_with(' ');
+        let marker_after = markers(&line[bx..], self.buffer.images().len())
+            .next()
+            .is_some_and(|(marker, _)| marker.start == 0);
+        let needs_trailing =
+            (char_after.is_some_and(is_word_boundary) || marker_after) && !text.ends_with(' ');
 
         if !needs_leading && !needs_trailing {
             return text.to_owned();
@@ -760,6 +761,11 @@ impl InputBox {
         self.strip.given_name(source)
     }
 
+    /// Knows the names of the images that {old} knows, as its draft goes on here.
+    pub(crate) fn take_image_names(&mut self, old: &InputBox) {
+        self.strip.take_names(&old.strip);
+    }
+
     /// Gives {source} the {name} that its chip shows.
     pub(crate) fn name_image(&mut self, source: &ImageSource, name: String) {
         self.strip.name(source, name);
@@ -1003,6 +1009,10 @@ impl InputBox {
             width += w;
             x += 1;
         }
+        let wraps_on = to.index + 1 < rows_in_target;
+        let x = self
+            .buffer
+            .beside_markers_on_row(to.line, x, &to.chars, wraps_on);
         Some((to.line, x))
     }
 
@@ -1313,9 +1323,13 @@ impl InputBox {
             char_idx += 1;
         }
 
-        if hit.index + 1 < layout.line_row_count(hit.line) && char_idx == row_char_end {
+        let wraps_on = hit.index + 1 < layout.line_row_count(hit.line);
+        if wraps_on && char_idx == row_char_end {
             char_idx = row_char_end.saturating_sub(1).max(row_char_start);
         }
+        let char_idx = self
+            .buffer
+            .beside_markers_on_row(hit.line, char_idx, &hit.chars, wraps_on);
         Some((hit.line, char_idx))
     }
 }
@@ -3184,15 +3198,31 @@ abcdef"
         assert_eq!(input.pending_images().len(), 2);
     }
 
+    /// At width 20 the rows are `aaaaaaaa [Image 1]` and ` and more text ok`.
+    #[test]
+    fn up_goes_past_a_marker_that_ends_a_row() {
+        const TEXT: &str = "aaaaaaaa [Image 1] and more text ok";
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.buffer = TextBuffer::with_images(TEXT.into(), vec![image("first")]);
+        input.buffer.move_to_end();
+        render_input(&mut input, 20, 6);
+        assert!(input.move_row(false));
+        assert_eq!(input.buffer.x(), "aaaaaaaa ".len());
+        assert!(!input.move_row(false), "the first row is reached");
+    }
+
     #[test]
     fn a_marker_wraps_as_one_word() {
         const WIDTH: u16 = 30;
+        const HEIGHT: u16 = 6;
         let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("a prompt that is long ".into());
         input.buffer.move_to_end();
         input.attach_image(image("first"));
-        let terminal = render_input(&mut input, WIDTH, 6);
-        let rows: Vec<String> = (0..6).map(|row| rendered_row(&terminal, row)).collect();
+        let terminal = render_input(&mut input, WIDTH, HEIGHT);
+        let rows: Vec<String> = (0..HEIGHT)
+            .map(|row| rendered_row(&terminal, row))
+            .collect();
         assert!(
             rows.iter().any(|row| row.contains("[Image 1]")),
             "rows: {rows:?}"

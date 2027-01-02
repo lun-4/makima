@@ -310,6 +310,23 @@ impl TextBuffer {
             })
     }
 
+    /// Char {x} of line {y}, or the nearer end of the marker it lies inside of
+    /// that is on the drawn row {row}. Where the row {wraps_on}, its end is
+    /// the start of the next row.
+    pub fn beside_markers_on_row(
+        &self,
+        y: usize,
+        x: usize,
+        row: &Range<usize>,
+        wraps_on: bool,
+    ) -> usize {
+        let nearer = self.beside_markers(y, x);
+        match self.marker_over(y, x) {
+            Some(marker) if wraps_on && nearer == row.end => marker.start,
+            _ => nearer,
+        }
+    }
+
     /// Char {x} of the cursor's line, or the end of the marker it lies inside
     /// of that a motion {forward} reaches first.
     fn past_marker(&self, x: usize, forward: bool) -> usize {
@@ -612,9 +629,10 @@ impl TextBuffer {
 
     pub fn push_char(&mut self, c: char) {
         self.delete_selection();
-        let bx = self.byte_x();
+        let x = self.x();
+        let bx = Self::char_to_byte(self.current_line(), x);
         self.lines[self.cursor_y].insert(bx, c);
-        self.raw_x = self.x() + 1;
+        self.raw_x = x + 1;
         self.touch_line(self.cursor_y);
     }
 
@@ -627,9 +645,10 @@ impl TextBuffer {
                 self.split_line();
             }
             if !chunk.is_empty() {
-                let bx = self.byte_x();
+                let x = self.x();
+                let bx = Self::char_to_byte(self.current_line(), x);
                 self.lines[self.cursor_y].insert_str(bx, chunk);
-                self.raw_x = self.x() + chunk.chars().count();
+                self.raw_x = x + chunk.chars().count();
             }
         }
         self.touch_span(first, self.cursor_y);
@@ -1644,12 +1663,8 @@ mod tests {
     #[test_case(1, 6, 2 ; "from_the_line_above")]
     fn the_cursor_never_rests_inside_a_marker(y: usize, x: usize, expected: usize) {
         let images = vec![image("first"), image("second")];
-        let mut buf = TextBuffer::with_images(
-            "a [Image 1] b [Image 2]
-some words"
-                .into(),
-            images,
-        );
+        let text = "a [Image 1] b [Image 2]\nsome words";
+        let mut buf = TextBuffer::with_images(text.into(), images);
         buf.set_cursor(y, x);
         buf.move_up();
         assert_eq!((buf.y(), buf.x()), (0, expected));
@@ -1674,6 +1689,15 @@ some words"
         buf.handle_key(plain(KeyCode::Char('x')));
         assert_eq!(buf.value(), expected);
         assert_eq!(buf.images(), [image("first"), image("second")]);
+    }
+
+    #[test]
+    fn typing_that_completes_a_marker_leaves_the_cursor_behind_it() {
+        let mut buf = TextBuffer::with_images("[Imag 1] cd [Image 1]".into(), vec![image("only")]);
+        buf.set_cursor(0, "[Imag".len());
+        buf.handle_key(plain(KeyCode::Char('e')));
+        assert_eq!(buf.value(), "[Image 1] cd [Image 1]");
+        assert_eq!(buf.x(), "[Image 1]".len());
     }
 
     #[test]

@@ -47,8 +47,8 @@ fn draft_in(session: SavedSession<'_>, chat: Chat) -> (&str, usize) {
     draft.map_or(("", 0), |draft| (draft.text(), draft.pictures().len()))
 }
 
-/// The draft that {session} has for {chat}, and the images in it.
-fn found_draft(session: SavedSession<'_>, chat: Chat) -> (Submission, Vec<DraftImage>) {
+/// The draft that {session} has for {chat}, and the names of its images that have one.
+fn found_draft(session: SavedSession<'_>, chat: Chat) -> (Submission, Vec<(ImageSource, String)>) {
     let Some(draft) = session.draft(chat) else {
         return Default::default();
     };
@@ -67,7 +67,10 @@ fn found_draft(session: SavedSession<'_>, chat: Chat) -> (Submission, Vec<DraftI
         text: draft.text().to_owned(),
         images: images.iter().map(|image| image.source.clone()).collect(),
     };
-    (submission, images)
+    let names = images
+        .into_iter()
+        .filter_map(|DraftImage { source, name }| Some((source, name?)));
+    (submission, names.collect())
 }
 
 pub(super) fn with_images(count: usize) -> String {
@@ -115,11 +118,9 @@ impl App {
     }
 
     fn find_draft(&mut self, chat: Chat) -> Submission {
-        let (found, images) = found_draft(self.saved(), chat);
-        for DraftImage { source, name } in images {
-            if let Some(name) = name {
-                self.input_box.name_image(&source, name);
-            }
+        let (found, names) = found_draft(self.saved(), chat);
+        for (source, name) in names {
+            self.input_box.name_image(&source, name);
         }
         self.drafts
             .found(chat, found.text.clone(), found.images.clone());
@@ -420,6 +421,7 @@ impl App {
     /// not get there is newer. Clearing was not meant for a draft that nobody
     /// saw here.
     pub(crate) fn take_over_input(&mut self, old: &mut Self) {
+        self.input_box.take_image_names(&old.input_box);
         let is_over = old.phase.is_over();
         if is_over {
             old.take_late_answers();
@@ -582,14 +584,12 @@ mod tests {
         assert_eq!(snapshot.draft(None).unwrap().images(), [json!(mine)]);
     }
 
-    #[test_case(Some("shot.png"), "shot.png" ; "a_named_image")]
-    #[test_case(None, "image.png" ; "a_draft_of_an_older_makima")]
-    fn a_draft_keeps_the_names_of_its_images(given: Option<&str>, shown: &str) {
+    #[test]
+    fn a_draft_keeps_the_names_of_its_images() {
+        const NAME: &str = "shot.png";
         let mut app = test_app();
         let image = screenshot("c2hvdA==");
-        if let Some(name) = given {
-            app.input_box.name_image(&image, name.into());
-        }
+        app.input_box.name_image(&image, NAME.into());
         app.input_box.attach_image(image);
         app.persist_input();
         let kept = app.journal().unwrap().projection();
@@ -600,7 +600,21 @@ mod tests {
         journal.set_draft(MakimaId::generate(), None, None, Some(images));
         reopened.follow_saved();
         reopened.restore_draft();
-        assert_eq!(reopened.input_box.image_name(0).as_deref(), Some(shown));
+        assert_eq!(reopened.input_box.image_name(0).as_deref(), Some(NAME));
+    }
+
+    #[test]
+    fn the_images_of_a_draft_of_an_older_makima_are_unnamed() {
+        const OLD_IMAGE: &str = r#"{"type":"base64","media_type":"image/png","data":"c2hvdA=="}"#;
+        const UNNAMED: &str = "image.png";
+        let mut app = test_app();
+        let journal = app.journal().unwrap();
+        let images = vec![serde_json::from_str(OLD_IMAGE).unwrap()];
+        journal.set_draft(MakimaId::generate(), None, None, Some(images));
+        app.follow_saved();
+        app.restore_draft();
+        assert_eq!(app.input_box.pending_images(), [screenshot("c2hvdA==")]);
+        assert_eq!(app.input_box.image_name(0).as_deref(), Some(UNNAMED));
     }
 
     /// Another client wrote since, and this one missed events.
@@ -725,12 +739,15 @@ mod tests {
     fn what_is_typed_goes_along_into_the_next_session(phase: Phase, stays: bool) {
         const SAVED: &str = "saved before";
         const TYPED: &str = "saved before, and more";
+        const NAME: &str = "mine.png";
         let (mut old, mut next) = (test_app(), test_app());
         if !stays {
             next.state.id = old.state.id;
             next.input_box.set_input(SAVED.into());
         }
         old.input_box.set_input(TYPED.into());
+        old.input_box
+            .name_image(&screenshot("bWluZQ=="), NAME.into());
         old.input_box.attach_image(screenshot("bWluZQ=="));
         let (read, reading) = flume::bounded(1);
         old.image_paste_rx.push(reading.into());
@@ -744,6 +761,7 @@ mod tests {
         let both = format!("[Image 1] {TYPED} [Image 2]");
         assert_eq!(next.input_box.buffer.value(), both);
         assert_eq!(next.input_box.pending_images().len(), 2);
+        assert_eq!(next.input_box.image_name(0).as_deref(), Some(NAME));
         assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
         let images = kept.draft(None).map(|draft| draft.images().len());

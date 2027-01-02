@@ -126,6 +126,15 @@ impl ImageStrip {
         }
     }
 
+    /// Knows the names that {other} knows.
+    pub fn take_names(&mut self, other: &ImageStrip) {
+        for thumbnail in &other.thumbnails {
+            if let Some(name) = &thumbnail.name {
+                self.name(&thumbnail.source, name.clone());
+            }
+        }
+    }
+
     /// The name that {source} came with, if it had one.
     pub fn given_name(&self, source: &ImageSource) -> Option<&str> {
         let thumbnail = self.thumbnails.iter().find(|it| it.source == *source);

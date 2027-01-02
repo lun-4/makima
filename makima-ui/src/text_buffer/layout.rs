@@ -399,7 +399,15 @@ mod tests {
     const RANDOM_SYNCS: usize = 3000;
     const MAX_EDITS_PER_SYNC: u64 = 5;
     const UNDO_ODDS: u64 = 5;
-    const PIECES: [&str; 6] = ["a", "wrapping words", "一二三", "\n", "x\ny\n", ""];
+    const PIECES: [&str; 7] = [
+        "a",
+        "wrapping words",
+        "一二三",
+        "\n",
+        "x\ny\n",
+        "",
+        "[Image 1]",
+    ];
 
     /// A fixed xorshift stream, so a failure replays the same edits.
     struct Rng(u64);
