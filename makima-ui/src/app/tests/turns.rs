@@ -96,13 +96,23 @@ fn undo_goes_back_through_new_words_to_a_text_cleared_by_ctrl_c() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
 
-    for expected in ["new ", "", "long prompt\nin two lines"] {
+    for expected in ["new ", "", "long prompt\n[Image 1] in two lines"] {
         app.update(Msg::Key(kb::UNDO.to_key_event()));
         assert_eq!(app.input_box.buffer.value(), expected);
     }
-    assert_eq!((app.input_box.buffer.y(), app.input_box.buffer.x()), (1, 0));
+    let behind_the_marker = "[Image 1] ".len();
+    assert_eq!(
+        (app.input_box.buffer.y(), app.input_box.buffer.x()),
+        (1, behind_the_marker)
+    );
     assert_eq!(app.input_box.take_pending_images().len(), 1);
 
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(
+        app.input_box.buffer.value(),
+        "long prompt\nin two lines",
+        "before the image"
+    );
     app.update(Msg::Key(kb::UNDO.to_key_event()));
     assert!(app.input_box.is_empty(), "the paste before the clear");
 }

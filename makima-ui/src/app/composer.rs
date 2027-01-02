@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::components::input::{InputBox, ParkedInput, Submission};
 use crate::repaint::Dirty;
+use crate::text_buffer::markers::without_markers;
 
 use super::late::Sent;
 use super::phase::Phase;
@@ -71,7 +72,7 @@ impl App {
                 .parked_inputs
                 .values()
                 .flat_map(|parked| &parked.image_pastes)
-                .any(|paste| paste.is_empty() && !paste.is_disconnected())
+                .any(|paste| paste.reading.is_empty() && !paste.reading.is_disconnected())
     }
 
     pub(crate) fn has_images(&self) -> bool {
@@ -253,11 +254,13 @@ impl App {
     }
 
     /// The fork put {prompt} into the session as the draft of this client,
-    /// without images. The ones that are pasted here stay.
+    /// without images, so the field shows it without their markers, and that
+    /// is saved. The images that are pasted here stay.
     /// Another chat than {chat} may have come to the front meanwhile.
     pub(super) fn show_rewound(&mut self, chat: Chat, prompt: String) {
         self.drafts
             .went_back(chat, prompt.clone(), MakimaId::generate());
+        let prompt = without_markers(&prompt, usize::MAX);
         if chat != self.loaded_chat {
             let text = self.change_parked(chat, |input| {
                 let Submission { text, images } = input.typed();
@@ -455,6 +458,11 @@ mod tests {
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 
+    use crate::components::input::Pasted;
+    use crate::text_buffer::markers::{with_all_markers, without_markers_beyond};
+
+    const MARKER_HEAD: &str = "[Image";
+
     use super::super::outbox::test_support::FarEnd;
     use super::super::phase::Rewind;
     use super::super::saved::saved_in;
@@ -531,7 +539,7 @@ mod tests {
         journal.set_draft(other, None, Some("caption 2".into()), Some(theirs.clone()));
         app.input_box.set_input("mine".into());
         app.persist_input();
-        assert_eq!(kept("mine"), [json!(mine)]);
+        assert_eq!(kept("mine [Image 1]"), [json!(mine)]);
         journal.set_draft(other, None, Some("caption 3".into()), None);
         assert_eq!(kept("caption 3"), theirs);
 
@@ -560,7 +568,7 @@ mod tests {
         journal.set_draft(MakimaId::generate(), None, Some(TRANSCRIPT.into()), None);
         app.redraw_session();
         app.persist_input();
-        assert_eq!(app.input_box.buffer.value(), "mine");
+        assert_eq!(app.input_box.buffer.value(), "[Image 1] mine");
         assert_eq!(app.input_box.pending_images().len(), 1);
         let kept = journal.projection();
         assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(TRANSCRIPT));
@@ -601,7 +609,7 @@ mod tests {
                 assert_eq!(told, "");
                 assert!(told_if_unsaved.join("\n").contains("mine"));
                 let kept = kept.draft(None).unwrap();
-                assert_eq!((kept.text(), kept.images().len()), ("mine", 1));
+                assert_eq!((kept.text(), kept.images().len()), ("[Image 1] mine", 1));
             }
             Rewind::Commits => {
                 assert!(told.contains("mine") && told.contains("images: 1"));
@@ -625,6 +633,19 @@ mod tests {
         assert_eq!(images, [json!(screenshot("bmV4dA=="))]);
     }
 
+    /// Its images do not come back, so neither do their markers, and the draft
+    /// without them is saved.
+    #[test]
+    fn a_rewound_prompt_comes_back_without_markers() {
+        const PROMPT: &str = "went back to this";
+        let mut app = test_app();
+        app.finish_root_rewind(format!("{PROMPT} [Image 1]"));
+        assert_eq!(app.input_box.buffer.value(), PROMPT);
+        app.persist_input();
+        let kept = app.journal().unwrap().projection();
+        assert_eq!(kept.draft(None).map(|draft| draft.text()), Some(PROMPT));
+    }
+
     #[test]
     fn what_was_typed_before_a_rewind_is_shown_and_its_image_stays() {
         const PROMPT: &str = "went back to this";
@@ -632,7 +653,7 @@ mod tests {
         app.input_box.set_input("mine".into());
         app.input_box.attach_image(screenshot("bWluZQ=="));
         app.finish_root_rewind(PROMPT.into());
-        assert_eq!(app.input_box.buffer.value(), PROMPT);
+        assert_eq!(app.input_box.buffer.value(), format!("{PROMPT} [Image 1]"));
         assert_eq!(app.input_box.pending_images().len(), 1);
         assert!(app.last_notice().unwrap().contains("mine"));
     }
@@ -665,15 +686,16 @@ mod tests {
         old.input_box.set_input(TYPED.into());
         old.input_box.attach_image(screenshot("bWluZQ=="));
         let (read, reading) = flume::bounded(1);
-        old.image_paste_rx.push(reading);
+        old.image_paste_rx.push(reading.into());
         old.phase = phase;
 
         next.take_over_input(&mut old);
 
         assert_eq!(next.last_notice(), Some(DRAFT_CARRIED));
-        read.send(Ok(screenshot("bGF0ZQ=="))).unwrap();
+        read.send(Ok(screenshot("bGF0ZQ==").into())).unwrap();
         let _ = next.poll_image_paste();
-        assert_eq!(next.input_box.buffer.value(), TYPED);
+        let both = format!("[Image 1] {TYPED} [Image 2]");
+        assert_eq!(next.input_box.buffer.value(), both);
         assert_eq!(next.input_box.pending_images().len(), 2);
         assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
@@ -769,9 +791,9 @@ mod tests {
         app.persist_input();
         let (read, reading) = flume::bounded(1);
         let (unread, never) = flume::bounded(1);
-        app.image_paste_rx.extend([reading, never]);
+        app.image_paste_rx.extend([reading.into(), never.into()]);
         app.swap_input(Some(AgentId::generate()));
-        read.send(Ok(screenshot("bWluZQ=="))).unwrap();
+        read.send(Ok(screenshot("bWluZQ==").into())).unwrap();
         assert!(app.reads_images(), "leaving waits for the other one");
         assert!(app.leave_input().contains(&IMAGE_NOT_KEPT.to_owned()));
         drop(unread);
@@ -814,7 +836,10 @@ mod tests {
 
         let kept = next.journal().unwrap().projection();
         let kept = kept.draft(child).unwrap();
-        assert_eq!((kept.text(), kept.images().len()), ("a caption", 1));
+        assert_eq!(
+            (kept.text(), kept.images().len()),
+            ("a caption [Image 1]", 1)
+        );
     }
 
     const REFUSED: &str = "refused";
@@ -879,7 +904,7 @@ mod tests {
         child: Option<AgentId>,
         /// The chat that is taken back.
         rewound: Option<AgentId>,
-        reading: Vec<(flume::Sender<Result<ImageSource, String>>, String)>,
+        reading: Vec<(flume::Sender<Result<Pasted, String>>, String)>,
         /// On earlier visits, and on leaving.
         shown: String,
         is_cut: bool,
@@ -895,8 +920,17 @@ mod tests {
         }
     }
 
+    /// The words of {text}, but for the `[Image N]` of its images.
     fn words(text: &str) -> impl Iterator<Item = String> {
-        text.split_whitespace().map(str::to_owned)
+        let is_marker = |word: &str| {
+            word == MARKER_HEAD
+                || word
+                    .strip_suffix(']')
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+        };
+        text.split_whitespace()
+            .filter(move |word| !is_marker(word))
+            .map(str::to_owned)
     }
 
     fn names<'a>(
@@ -1080,7 +1114,7 @@ mod tests {
             if !self.app.phase.is_rewinding() {
                 let image = self.name("image");
                 let (read, reading) = flume::bounded(1);
-                self.app.image_paste_rx.push(reading);
+                self.app.image_paste_rx.push(reading.into());
                 self.images.push(image.clone());
                 self.reading.push((read, image));
             }
@@ -1088,7 +1122,7 @@ mod tests {
 
         fn finish_image(&mut self) {
             if let Some((read, image)) = self.random.choice(&self.reading) {
-                let _ = read.try_send(Ok(screenshot(image)));
+                let _ = read.try_send(Ok(screenshot(image).into()));
             }
         }
 
@@ -1358,7 +1392,12 @@ mod tests {
             self.app.hold_draft();
             self.write_both(MakimaId::generate, drafts);
             self.app.restore_resumed_session();
-            assert!(self.app.input_box.typed() == drafts[0], "{}", self.story());
+            let found = &drafts[0];
+            let count = found.images.len();
+            let marked = with_all_markers(without_markers_beyond(&found.text, count), count);
+            let typed = self.app.input_box.typed();
+            let is_found = typed.text == marked && typed.images == found.images;
+            assert!(is_found, "{}", self.story());
             self.is_cut = false;
             self.other = MakimaId::generate();
             self.go_on_with(&both(drafts.clone()));

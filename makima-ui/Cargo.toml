@@ -36,6 +36,7 @@ wait-timeout = { workspace = true }
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
 ratatui-image = { workspace = true }
 base64 = { workspace = true }
+url = { workspace = true }
 nucleo = { workspace = true }
 nucleo-matcher = { workspace = true }
 libc = { workspace = true }

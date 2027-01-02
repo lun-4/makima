@@ -2009,6 +2009,7 @@ fn each_chat_gets_its_own_input_back() {
     app.update(Msg::Paste(TYPED_DRAFT.into()));
     app.update(Msg::Key(key(KeyCode::Left)));
     with_image(&mut app);
+    let drafted = app.input_box.buffer.value();
     let cursor = app.input_box.buffer.cursor_byte_offset();
 
     app.run_builtin(BuiltinAction::NextChat);
@@ -2016,9 +2017,15 @@ fn each_chat_gets_its_own_input_back() {
     app.update(Msg::Paste(UNSENT_DRAFT.into()));
 
     app.run_builtin(BuiltinAction::PrevChat);
-    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    assert_eq!(app.input_box.buffer.value(), drafted);
     assert_eq!(app.input_box.buffer.cursor_byte_offset(), cursor);
     assert_eq!(app.input_box.take_pending_images().len(), 1);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(
+        app.input_box.buffer.value(),
+        TYPED_DRAFT,
+        "before the image"
+    );
     app.update(Msg::Key(kb::UNDO.to_key_event()));
     assert_eq!(app.input_box.buffer.value(), "");
 
@@ -2033,6 +2040,7 @@ fn a_recall_over_a_draft_comes_back_with_its_chat() {
     app.update(Msg::Paste(TYPED_DRAFT.into()));
     app.update(Msg::Key(key(KeyCode::Left)));
     with_image(&mut app);
+    let drafted = app.input_box.buffer.value();
     let cursor = app.input_box.buffer.cursor_byte_offset();
     app.update(Msg::Key(key(KeyCode::Up)));
 
@@ -2045,9 +2053,15 @@ fn a_recall_over_a_draft_comes_back_with_its_chat() {
 
     assert_eq!(app.input_box.buffer.value(), STORED_PROMPT);
     app.update(Msg::Key(kb::UNDO.to_key_event()));
-    assert_eq!(app.input_box.buffer.value(), TYPED_DRAFT);
+    assert_eq!(app.input_box.buffer.value(), drafted);
     assert_eq!(app.input_box.buffer.cursor_byte_offset(), cursor);
     assert_eq!(app.input_box.take_pending_images().len(), 1);
+    app.update(Msg::Key(kb::UNDO.to_key_event()));
+    assert_eq!(
+        app.input_box.buffer.value(),
+        TYPED_DRAFT,
+        "before the image"
+    );
     app.update(Msg::Key(kb::UNDO.to_key_event()));
     assert_eq!(app.input_box.buffer.value(), "");
 }

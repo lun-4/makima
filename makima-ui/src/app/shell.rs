@@ -1,3 +1,5 @@
+use crate::image;
+
 /// How the client's session names the commands of the user.
 pub(crate) const SHELL_ID_PREFIX: &str = "shell-";
 
@@ -8,7 +10,11 @@ pub(crate) struct ShellPrefix {
     pub visible: bool,
 }
 
+/// A prompt that starts with the `![alt](url)` of an image is no command.
 pub(crate) fn parse_shell_prefix(text: &str) -> Option<ShellPrefix> {
+    if image::starts_with_link(text) {
+        return None;
+    }
     let (sigil_len, visible) = if text.starts_with("!!") {
         (2, false)
     } else if text.starts_with('!') {
@@ -53,5 +59,11 @@ mod tests {
     #[test_case("!  ls",                    Some(ShellPrefix { prefix_len: 2, command: "ls".into(), visible: true })           ; "extra_spaces_trimmed")]
     fn parse_shell_prefix_cases(input: &str, expected: Option<ShellPrefix>) {
         assert_eq!(parse_shell_prefix(input), expected);
+    }
+
+    #[test_case("![](https://a.b/c.png) what is it" ; "a_web_image")]
+    #[test_case("![a shot](http://a.b/c.png)" ; "with_alt")]
+    fn the_markdown_of_an_image_is_no_command(text: &str) {
+        assert_eq!(parse_shell_prefix(text), None);
     }
 }

@@ -7,6 +7,10 @@ use crate::highlight;
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
+use crate::text_buffer::markers::{
+    commands_first, marker, replace_markers, with_all_markers, without_markers,
+    without_markers_beyond,
+};
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
 use crate::theme;
 
@@ -24,14 +28,17 @@ use std::sync::Arc;
 use makima_providers::ImageSource;
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
+use super::image_strip::ImageStrip;
 use super::keybindings::key;
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
+use crate::click::HitTarget;
+use crate::repaint::Cadence;
 use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
@@ -39,6 +46,8 @@ const LINE_BREAK: &str = "\n";
 const NEWLINE_PAD: &str = "  ";
 const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
+/// The border above the text and the one below it.
+const BORDER_ROWS: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
     "fix a bug",
@@ -111,51 +120,112 @@ impl KnownFiles {
 }
 
 /// What the user typed. A recall that nobody edited is still in the history, so
-/// it is what the recall covers.
+/// it is what the recall covers, with the images that went with the recall.
 #[derive(Clone, Copy)]
 struct Draft<'a> {
     buffer: &'a TextBuffer,
-    /// Those under a recall, and those attached to the input on screen.
-    images: [&'a [ImageSource]; 2],
+    /// Those that went with an untouched recall.
+    carried: &'a [ImageSource],
 }
 
 impl<'a> Draft<'a> {
-    fn new(
-        buffer: &'a TextBuffer,
-        recalled: Option<&'a Recall>,
-        images: &'a [ImageSource],
-    ) -> Self {
+    fn new(buffer: &'a TextBuffer, recalled: Option<&'a Recall>) -> Self {
         match recalled.filter(|recall| recall.is_untouched_in(buffer)) {
             Some(recall) => Self {
                 buffer: &recall.draft,
-                images: [&recall.images, images],
+                carried: buffer.images(),
             },
             None => Self {
                 buffer,
-                images: [&[], images],
+                carried: &[],
             },
         }
     }
 
     fn images(self) -> impl Iterator<Item = &'a ImageSource> + Clone {
-        self.images.into_iter().flatten()
+        self.buffer.images().iter().chain(self.carried)
     }
 
     fn typed(self) -> Submission {
+        let images: Vec<ImageSource> = self.images().cloned().collect();
         Submission {
-            text: self.buffer.value(),
-            images: self.images().cloned().collect(),
+            text: with_all_markers(self.buffer.value(), images.len()),
+            images,
         }
     }
 }
 
-/// An image on its way from the clipboard or a file.
-pub(crate) type ImagePaste = flume::Receiver<Result<ImageSource, String>>;
+/// What another client, an older save or a message that came back left: the
+/// markers of images that are not there go, as the next image would take them.
+fn from_elsewhere(typed: Submission) -> TextBuffer {
+    let text = without_markers_beyond(&typed.text, typed.images.len());
+    TextBuffer::with_images(text, typed.images)
+}
+
+/// Whether {buffer} has images and nothing else but their markers.
+fn holds_only_images(buffer: &TextBuffer) -> bool {
+    let count = buffer.images().len();
+    let (rest, _) = replace_markers(&buffer.value(), count, 0, |_| String::new());
+    count > 0 && rest.trim().is_empty()
+}
+
+/// {typed} with {stopped} behind it, whose markers count on from those of
+/// {typed}.
+pub(crate) fn joined(typed: Submission, stopped: Submission, between: &str) -> Submission {
+    let count = typed.images.len();
+    let (below, _) = replace_markers(&stopped.text, stopped.images.len(), 0, |n| {
+        marker(n + count)
+    });
+    let images = [typed.images, stopped.images].concat();
+    Submission {
+        text: with_all_markers(typed.text + between + &below, images.len()),
+        images,
+    }
+}
+
+/// An image on its way from the clipboard, a file or the web.
+pub(crate) struct ImagePaste {
+    pub(crate) reading: flume::Receiver<Result<Pasted, String>>,
+    /// The web address it comes from.
+    pub(crate) url: Option<String>,
+    /// The `![alt](url)` in the prompt that wait for it.
+    pub(crate) links: Vec<String>,
+}
+
+/// An image that was read, with its name for the chip, and the text of the
+/// prompt that it takes the place of, if any.
+#[derive(Clone, Debug)]
+pub(crate) struct Pasted {
+    pub(crate) source: ImageSource,
+    pub(crate) name: String,
+    pub(crate) replaces: Option<String>,
+}
+
+#[cfg(test)]
+impl From<flume::Receiver<Result<Pasted, String>>> for ImagePaste {
+    fn from(reading: flume::Receiver<Result<Pasted, String>>) -> Self {
+        Self {
+            reading,
+            url: None,
+            links: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<ImageSource> for Pasted {
+    fn from(source: ImageSource) -> Self {
+        Self {
+            source,
+            name: String::new(),
+            replaces: None,
+        }
+    }
+}
 
 /// The input of a chat while another chat is in front.
 pub(crate) struct ParkedInput {
     buffer: TextBuffer,
-    images: Vec<ImageSource>,
     recalled: Option<Recall>,
     stopped: String,
     pub(crate) image_pastes: Vec<ImagePaste>,
@@ -163,11 +233,10 @@ pub(crate) struct ParkedInput {
 
 impl ParkedInput {
     pub(crate) fn new(typed: Submission) -> Self {
-        let mut buffer = TextBuffer::new(typed.text);
+        let mut buffer = from_elsewhere(typed);
         buffer.move_to_end();
         Self {
             buffer,
-            images: typed.images,
             recalled: None,
             stopped: String::new(),
             image_pastes: Vec::new(),
@@ -175,7 +244,7 @@ impl ParkedInput {
     }
 
     fn draft(&self) -> Draft<'_> {
-        Draft::new(&self.buffer, self.recalled.as_ref(), &self.images)
+        Draft::new(&self.buffer, self.recalled.as_ref())
     }
 
     /// See [`InputBox::typed`].
@@ -215,7 +284,9 @@ pub struct InputBox {
     scroll_y: u32,
     follow_cursor: bool,
     placeholder_hint: &'static str,
-    pending_images: Vec<ImageSource>,
+    strip: ImageStrip,
+    /// What the images that are read from the web are named, while they are.
+    loading: Vec<String>,
     max_input_lines: u16,
     last_total_lines: u32,
     last_content_height: u16,
@@ -231,6 +302,9 @@ impl InputBox {
     /// is selecting. `Esc` with a selection only drops it.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
         self.follow_cursor = true;
+        if self.image_key(key) {
+            return InputAction::PaletteSync(self.buffer.value());
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         if matches!(key.code, KeyCode::Up | KeyCode::Down)
@@ -293,24 +367,17 @@ impl InputBox {
     fn undo(&mut self) -> InputAction {
         match self.buffer.undo() {
             Some(None) => {}
-            Some(Some(Replaced::Cleared { images, recalled })) => {
-                self.pending_images.splice(0..0, images);
-                self.recalled = recalled;
-            }
+            Some(Some(Replaced::Cleared(recalled))) => self.recalled = recalled,
             Some(Some(Replaced::Prompt(prompt))) => {
                 if let Some(recall) = &mut self.recalled {
                     recall.prompt = prompt;
                 }
             }
-            Some(Some(Replaced::Cover {
-                prompt,
-                buffer,
-                own_images,
-            })) => self.cover_draft(prompt, buffer, own_images),
+            Some(Some(Replaced::Cover { prompt, buffer })) => self.cover_draft(prompt, buffer),
             // An edited prompt without a step left has lost its older ones. The
             // draft would take the typed words with it, so only down leaves it.
             None if self.untouched_recall().is_none() => return InputAction::None,
-            None => _ = self.uncover_draft(),
+            None => _ = self.uncover_draft(true),
         }
         InputAction::PaletteSync(self.buffer.value())
     }
@@ -318,6 +385,7 @@ impl InputBox {
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         self.follow_cursor = true;
         self.preferred_column = None;
+        self.strip.unfocus();
         self.buffer
             .edit(EditKind::Single, |buf| buf.insert_text(text));
         InputAction::PaletteSync(self.buffer.value())
@@ -326,6 +394,13 @@ impl InputBox {
     /// Inserting a file path mid-word looks broken ("read/tmp/x" instead of
     /// "read /tmp/x"). This adds spaces around the paste only when needed.
     pub fn handle_paste_with_spaces(&mut self, text: &str) -> InputAction {
+        let spaced = self.spaced(text);
+        self.handle_paste(&spaced)
+    }
+
+    /// {text} with a space before or after it where it would touch a word at
+    /// the cursor.
+    fn spaced(&self, text: &str) -> String {
         let line = &self.buffer.lines()[self.buffer.y()];
         let bx = TextBuffer::char_to_byte(line, self.buffer.x());
 
@@ -339,7 +414,7 @@ impl InputBox {
         let needs_trailing = char_after.is_some_and(is_word_boundary) && !text.ends_with(' ');
 
         if !needs_leading && !needs_trailing {
-            return self.handle_paste(text);
+            return text.to_owned();
         }
 
         let mut spaced = String::with_capacity(
@@ -353,11 +428,10 @@ impl InputBox {
         if needs_trailing {
             spaced.push(' ');
         }
-
-        self.handle_paste(&spaced)
+        spaced
     }
 
-    pub fn new(history: InputHistory, max_input_lines: u32) -> Self {
+    pub fn new(history: InputHistory, max_input_lines: u32, inline_images: bool) -> Self {
         let max_input_lines = max_input_lines.clamp(1, u16::MAX as u32 - 2) as u16;
         Self {
             buffer: TextBuffer::new(String::new()),
@@ -372,7 +446,8 @@ impl InputBox {
             scroll_y: 0,
             follow_cursor: true,
             placeholder_hint: random_placeholder_hint(),
-            pending_images: Vec::new(),
+            strip: ImageStrip::new(inline_images),
+            loading: Vec::new(),
             max_input_lines,
             last_total_lines: 1,
             last_content_height: 1,
@@ -418,12 +493,21 @@ impl InputBox {
     }
 
     pub fn height(&self, width: u16) -> u16 {
-        let mut visual_lines = self.layout(width).total_rows() as usize;
-        if !self.pending_images.is_empty() {
-            visual_lines += 1;
-        }
-        let capped = visual_lines.min(self.max_input_lines as usize);
-        (capped + 2) as u16
+        let visual_lines = self.layout(width).total_rows() as usize;
+        let capped = visual_lines.min(self.max_input_lines as usize) as u16;
+        let strip = self
+            .strip
+            .height(self.buffer.images(), &self.loading, width);
+        capped + strip + BORDER_ROWS
+    }
+
+    /// Rows of the images above the text in a box {height} rows tall, which
+    /// always leaves a row for the text.
+    pub fn strip_rows(&self, width: u16, height: u16) -> u16 {
+        let strip = self
+            .strip
+            .height(self.buffer.images(), &self.loading, width);
+        strip.min(height.saturating_sub(BORDER_ROWS + 1))
     }
 
     pub fn is_at_first_line(&self) -> bool {
@@ -452,13 +536,14 @@ impl InputBox {
     }
 
     pub(crate) fn current_submission(&self) -> Option<Submission> {
-        let text = self.buffer.value().trim().to_string();
-        if text.is_empty() && self.pending_images.is_empty() {
+        let count = self.buffer.images().len();
+        let text = commands_first(self.buffer.value().trim().to_string(), count);
+        if text.is_empty() && self.buffer.images().is_empty() {
             return None;
         }
         Some(Submission {
             text,
-            images: self.pending_images.clone(),
+            images: self.buffer.images().to_vec(),
         })
     }
 
@@ -467,8 +552,7 @@ impl InputBox {
             let recalled = self.untouched_recall().is_some();
             self.record(sub.text.clone());
             if recalled {
-                self.pending_images.clear();
-                self.uncover_draft();
+                self.uncover_draft(false);
             } else {
                 self.discard();
             }
@@ -483,7 +567,10 @@ impl InputBox {
         self.discard();
     }
 
+    /// The history keeps no images, so it keeps none of the markers of those
+    /// that are attached either.
     fn record(&mut self, entry: String) {
+        let entry = without_markers(&entry, self.buffer.images().len());
         if let Some(prompt) = self.history.push(entry)
             && let Some(worker) = &self.worker
         {
@@ -506,8 +593,8 @@ impl InputBox {
 
     /// Trades places with the input of another chat.
     pub(crate) fn swap(&mut self, parked: &mut ParkedInput) {
+        self.strip.unfocus();
         mem::swap(&mut self.buffer, &mut parked.buffer);
-        mem::swap(&mut self.pending_images, &mut parked.images);
         mem::swap(&mut self.recalled, &mut parked.recalled);
         mem::swap(&mut self.stopped, &mut parked.stopped);
         self.preferred_column = None;
@@ -537,11 +624,11 @@ impl InputBox {
     }
 
     pub(crate) fn pending_images(&self) -> &[ImageSource] {
-        &self.pending_images
+        self.buffer.images()
     }
 
     fn draft(&self) -> Draft<'_> {
-        Draft::new(&self.buffer, self.recalled.as_ref(), &self.pending_images)
+        Draft::new(&self.buffer, self.recalled.as_ref())
     }
 
     /// All that the user typed, as it is. Under a prompt that came from the
@@ -562,75 +649,171 @@ impl InputBox {
 
     /// Starts over with {typed}, and the caret behind it.
     pub(crate) fn replace(&mut self, typed: Submission) {
+        self.strip.unfocus();
         self.recalled = None;
-        self.set_input(typed.text);
+        self.preferred_column = None;
+        self.buffer = from_elsewhere(typed);
         self.buffer.move_to_end();
-        self.pending_images = typed.images;
     }
 
     /// Takes what waited when the user stopped the agent below what is typed, and the caret stays where it
     /// was. If the user typed nothing, they go on in a new line behind it.
     pub(crate) fn put_stopped(&mut self, stopped: Submission) {
-        if stopped.text.is_empty() {
-            return self.pending_images.extend(stopped.images);
-        }
         let caret = self.draft().buffer.cursor_byte_offset();
-        let Submission { text, mut images } = self.typed();
-        images.extend(stopped.images);
-        let below = stopped.text;
-        if text.trim().is_empty() || text == self.stopped {
-            let text = text.trim_start().to_owned() + &below + LINE_BREAK;
-            self.stopped.clone_from(&text);
-            return self.replace(Submission { text, images });
+        let typed = self.typed();
+        if typed.text.trim().is_empty() || typed.text == self.stopped {
+            let text = typed.text.trim_start();
+            // Images alone go on the line of what was stopped before them.
+            let text = match stopped.text.is_empty() {
+                true => text.strip_suffix(LINE_BREAK).unwrap_or(text),
+                false => text,
+            };
+            let typed = Submission {
+                text: text.to_owned(),
+                ..typed
+            };
+            let mut all = joined(typed, stopped, "");
+            all.text.push_str(LINE_BREAK);
+            self.stopped.clone_from(&all.text);
+            return self.replace(all);
         }
-        let text = text + LINE_BREAK + &below;
-        self.replace(Submission { text, images });
+        let between = if stopped.text.is_empty() {
+            ""
+        } else {
+            LINE_BREAK
+        };
+        self.replace(joined(typed, stopped, between));
         self.buffer.set_cursor_byte_offset(caret);
     }
 
+    /// Takes the images and their markers out of the prompt, with no undo
+    /// step.
+    #[cfg(test)]
     pub(crate) fn take_pending_images(&mut self) -> Vec<ImageSource> {
-        mem::take(&mut self.pending_images)
+        let images = self.buffer.images().to_vec();
+        self.buffer.drop_images_from(0);
+        images
     }
 
     /// Clears the input as one undo step, unlike [`Self::discard`].
     pub fn clear(&mut self) {
-        let images = mem::take(&mut self.pending_images);
-        self.empty_text(images);
+        self.empty_text(String::new());
     }
 
-    /// Empties the text and leaves the images, which a copy does not take.
+    /// Empties the text and leaves the images with their markers, which a copy
+    /// does not take.
     pub fn clear_text(&mut self) {
-        self.empty_text(Vec::new());
+        self.empty_text(with_all_markers(String::new(), self.buffer.images().len()));
     }
 
-    /// Undo gives back the text and {images}.
-    fn empty_text(&mut self, images: Vec<ImageSource>) {
-        let cleared = Replaced::Cleared {
-            images,
-            recalled: self.recalled.take(),
-        };
-        self.buffer.replace_undoable("", cleared);
+    /// Undo gives back the text and the images.
+    fn empty_text(&mut self, left: String) {
+        let cleared = Replaced::Cleared(self.recalled.take());
+        self.buffer.replace_undoable(&left, cleared);
+        self.buffer.move_to_end();
     }
 
     pub fn discard(&mut self) {
-        self.pending_images.clear();
         self.recalled = None;
         self.buffer.clear();
         self.scroll_y = 0;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffer.value().trim().is_empty() && self.pending_images.is_empty()
+        self.buffer.value().trim().is_empty() && self.buffer.images().is_empty()
     }
 
+    /// Puts the marker of {source} at the cursor, with spaces where it would
+    /// touch a word.
     pub fn attach_image(&mut self, source: ImageSource) {
-        self.pending_images.push(source);
+        self.follow_cursor = true;
+        self.preferred_column = None;
+        self.strip.unfocus();
+        let text = self.spaced(&self.buffer.next_marker());
+        self.buffer.attach_image(source, &text);
     }
 
-    /// Starts over with `s`, so undo cannot reach the text it replaces.
+    /// Attaches what was pasted: in the place of the text it replaces, or at
+    /// the cursor. Gives `false` when the text it replaces is gone.
+    pub(crate) fn attach_pasted(&mut self, pasted: Pasted) -> bool {
+        self.strip.name(&pasted.source, pasted.name);
+        match pasted.replaces {
+            Some(found) => self.buffer.replace_with_image(&found, pasted.source),
+            None => {
+                self.attach_image(pasted.source);
+                true
+            }
+        }
+    }
+
+    /// The name of image {index} for its chip and its window.
+    pub(crate) fn image_name(&self, index: usize) -> Option<String> {
+        let source = self.buffer.images().get(index)?;
+        Some(self.strip.name_of(source).unwrap_or_default().to_owned())
+    }
+
+    pub(crate) fn remove_image(&mut self, index: usize) {
+        self.follow_cursor = true;
+        self.strip.unfocus();
+        self.buffer.remove_images(|it| it == index);
+    }
+
+    /// The names of what is read from the web for this prompt.
+    pub(crate) fn set_loading(&mut self, loading: Vec<String>) {
+        self.loading = loading;
+    }
+
+    pub(crate) fn image_hits(&self) -> Vec<HitTarget> {
+        self.strip.hits()
+    }
+
+    pub(crate) fn poll_images(&mut self) -> Dirty {
+        self.strip.poll()
+    }
+
+    pub(crate) fn images_cadence(&self) -> Cadence {
+        Cadence::any([
+            Cadence::when(!self.loading.is_empty(), Cadence::SPINNER),
+            Cadence::when(self.strip.is_decoding(), Cadence::PENDING),
+        ])
+    }
+
+    /// The image that Delete takes, if the keys are on the images.
+    #[cfg(test)]
+    pub(crate) fn focused_image(&self) -> Option<usize> {
+        self.strip.focus()
+    }
+
+    /// Alt+Left and Alt+Right go over the images while the cursor is behind
+    /// all of the text, and Delete takes the one they are on. Any other key
+    /// goes back to the text. Gives whether the key was for the images.
+    fn image_key(&mut self, key: KeyEvent) -> bool {
+        let count = self.buffer.images().len();
+        let is_at_end = self.is_at_last_line()
+            && self.buffer.x() == self.buffer.line(self.buffer.y()).chars().count();
+        let sideways = matches!(key.code, KeyCode::Left | KeyCode::Right);
+        if key.modifiers == KeyModifiers::ALT && sideways && is_at_end && count > 0 {
+            return self.strip.move_focus(key.code == KeyCode::Left, count);
+        }
+        match self.strip.focus() {
+            Some(index) if key.code == KeyCode::Delete => {
+                self.remove_image(index);
+                true
+            }
+            Some(_) if key.code == KeyCode::Esc => self.strip.unfocus(),
+            _ => {
+                self.strip.unfocus();
+                false
+            }
+        }
+    }
+
+    /// Starts over with `s` and the images, so undo cannot reach the text it
+    /// replaces. A marker that `s` lacks goes to its end.
     pub fn set_input(&mut self, s: String) {
         self.preferred_column = None;
-        self.buffer = TextBuffer::new(s);
+        self.strip.unfocus();
+        self.buffer = TextBuffer::with_images(s, self.buffer.images().to_vec());
     }
 
     /// Like [`Self::set_input`], for a change to the same prompt that undo can
@@ -655,7 +838,7 @@ impl InputBox {
         };
         if let Some(newer) = self.history.newer(&recall.prompt) {
             self.show_entry(newer);
-        } else if let Some(cover) = self.uncover_draft() {
+        } else if let Some(cover) = self.uncover_draft(true) {
             let draft = self.buffer.value();
             self.buffer.replace_undoable(&draft, cover);
         }
@@ -669,46 +852,41 @@ impl InputBox {
         self.preferred_column = None;
         if let Some(recall) = &mut self.recalled {
             let left = mem::replace(&mut recall.prompt, Arc::clone(&prompt));
-            self.buffer
-                .replace_undoable(prompt.text(), Replaced::Prompt(left));
+            let text = with_all_markers(prompt.text().to_owned(), self.buffer.images().len());
+            self.buffer.replace_undoable(&text, Replaced::Prompt(left));
         } else {
-            let cover = TextBuffer::new(prompt.text().to_owned());
-            let own_images = if self.buffer.value().trim().is_empty() {
-                0
-            } else {
-                self.pending_images.len()
+            let carried = match holds_only_images(&self.buffer) {
+                true => self.buffer.images().to_vec(),
+                false => Vec::new(),
             };
-            self.cover_draft(prompt, cover, own_images);
+            let cover = TextBuffer::with_images(prompt.text().to_owned(), carried);
+            self.cover_draft(prompt, cover);
         }
     }
 
-    /// Puts the typed draft aside with its undo steps and the first
-    /// `own_images` of the images. The others stay with the prompt.
-    fn cover_draft(&mut self, prompt: Arc<Prompt>, cover: TextBuffer, own_images: usize) {
-        let own_images = own_images.min(self.pending_images.len());
-        let images = self.pending_images.drain(..own_images).collect();
-        let draft = mem::replace(&mut self.buffer, cover);
-        self.recalled = Some(Recall {
-            prompt,
-            draft,
-            images,
-        });
+    /// Puts the typed draft aside with its undo steps. The images of {cover}
+    /// went with it from the end of the draft, which keeps the others.
+    fn cover_draft(&mut self, prompt: Arc<Prompt>, cover: TextBuffer) {
+        let carried = cover.images().len();
+        let mut draft = mem::replace(&mut self.buffer, cover);
+        draft.drop_images_from(draft.images().len().saturating_sub(carried));
+        self.recalled = Some(Recall { prompt, draft });
     }
 
-    /// Brings the typed draft back, and returns what covered it. Images attached
-    /// since the recall stay.
-    fn uncover_draft(&mut self) -> Option<Replaced> {
+    /// Brings the typed draft back, and returns what covered it. With {join},
+    /// the images of the prompt that covered it go to the end of the draft.
+    fn uncover_draft(&mut self, join: bool) -> Option<Replaced> {
         let recall = self.recalled.take()?;
-        let own_images = recall.images.len();
         self.follow_cursor = true;
         self.preferred_column = None;
-        self.pending_images.splice(0..0, recall.images);
         let buffer = mem::replace(&mut self.buffer, recall.draft);
+        if join {
+            self.buffer.join_images(buffer.images());
+        }
         self.buffer.deselect();
         Some(Replaced::Cover {
             prompt: recall.prompt,
             buffer,
-            own_images,
         })
     }
 
@@ -832,7 +1010,11 @@ impl InputBox {
             self.preferred_column = None;
             self.last_width = area.width;
         }
-        let content_height = area.height.saturating_sub(2);
+        self.strip.sync(self.buffer.images());
+        let inner = area.inner(Margin::new(0, 1));
+        let strip_rows = self.strip_rows(area.width, area.height);
+        let (strip_area, text_area) = split_rows(inner, strip_rows);
+        let content_height = text_area.height;
 
         if self.follow_cursor {
             let visual_cursor_y = self.visual_cursor_y(area.width);
@@ -846,8 +1028,7 @@ impl InputBox {
             }
         }
 
-        let text_rows = self.layout(area.width).total_rows();
-        let total_rows = text_rows + u32::from(!self.pending_images.is_empty());
+        let total_rows = self.layout(area.width).total_rows();
         self.last_total_lines = total_rows;
         self.last_content_height = content_height.max(1);
         let max_scroll = self.max_scroll();
@@ -860,9 +1041,7 @@ impl InputBox {
 
         self.look_up_files(cwd, &rows);
 
-        let mut styled_lines: Vec<Line> = if self.buffer.is_empty()
-            && self.pending_images.is_empty()
-        {
+        let styled_lines: Vec<Line> = if self.buffer.is_empty() && self.buffer.images().is_empty() {
             let placeholder_base = theme::current().input_placeholder;
             let (head, tail) = match placeholder {
                 Placeholder::Suggestion => (
@@ -923,21 +1102,6 @@ impl InputBox {
             styled_lines
         };
 
-        if !self.pending_images.is_empty()
-            && text_rows >= self.scroll_y
-            && text_rows < self.scroll_y + u32::from(content_height)
-        {
-            let n = self.pending_images.len();
-            let label = match n {
-                1 => "1 image".to_string(),
-                _ => format!("{n} images"),
-            };
-            styled_lines.push(Line::from(Span::styled(
-                label,
-                theme::current().input_placeholder,
-            )));
-        }
-
         let text = Text::from(styled_lines);
         let mut block = Block::default()
             .borders(Borders::TOP | Borders::BOTTOM)
@@ -946,14 +1110,14 @@ impl InputBox {
         if let Some(hint) = top_right_hint {
             block = block.title_top(hint.right_aligned());
         }
-        let paragraph = Paragraph::new(text)
-            .style(Style::new().fg(theme::current().foreground))
-            .block(block);
-        frame.render_widget(paragraph, area);
+        let style = Style::new().fg(theme::current().foreground);
+        frame.render_widget(block.style(style), area);
+        frame.render_widget(Paragraph::new(text).style(style), text_area);
+        self.strip
+            .render(frame, strip_area, self.buffer.images(), &self.loading);
 
         self.scrollbar_hit = if max_scroll > 0 {
-            let inner = area.inner(ratatui::layout::Margin::new(0, 1));
-            render_vertical_scrollbar(frame, inner, total_rows, self.scroll_y)
+            render_vertical_scrollbar(frame, text_area, total_rows, self.scroll_y)
         } else {
             None
         };
@@ -1083,6 +1247,7 @@ impl InputBox {
     /// Move the text cursor to the position corresponding to a mouse click at
     /// the terminal coordinates (row, col) within the input content area.
     pub fn handle_click(&mut self, area: Rect, row: u16, col: u16, focused: bool) {
+        self.strip.unfocus();
         let Some((y, x)) = self.click_position(area, row, col, focused) else {
             return;
         };
@@ -1140,6 +1305,20 @@ impl InputBox {
         }
         Some((hit.line, char_idx))
     }
+}
+
+/// The first {rows} of {area}, and the rest.
+fn split_rows(area: Rect, rows: u16) -> (Rect, Rect) {
+    let top = Rect {
+        height: rows,
+        ..area
+    };
+    let rest = Rect {
+        y: area.y + rows,
+        height: area.height - rows,
+        ..area
+    };
+    (top, rest)
 }
 
 fn random_placeholder_hint() -> &'static str {
@@ -1446,6 +1625,7 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::click::ClickTarget;
     use crate::components::scrollbar::SCROLLBAR_THUMB;
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
@@ -1482,7 +1662,7 @@ mod tests {
         let worker = worker_on(&dir);
         let loading = worker.input_history(HISTORY_SIZE);
         let (stored_tx, stored) = flume::bounded(1);
-        let mut input = InputBox::new(InputHistory::new(Vec::new(), HISTORY_SIZE), 5);
+        let mut input = InputBox::new(InputHistory::new(Vec::new(), HISTORY_SIZE), 5, false);
         input.connect(worker.clone(), stored);
         for entry in EARLY {
             input.record_and_discard(entry.into());
@@ -1512,7 +1692,7 @@ mod tests {
         const FILE: &str = "probe.txt";
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_str().unwrap();
-        let mut input = InputBox::new(InputHistory::default(), 5);
+        let mut input = InputBox::new(InputHistory::default(), 5, false);
         let (_loading, stored) = flume::bounded(1);
         input.connect(LuaPort::disconnected_for_test(), stored);
         input.set_input(format!("read @{FILE}"));
@@ -1537,7 +1717,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let worker = worker_on(&StateDir::from_path(tmp.path().to_path_buf()));
         let (stored_tx, stored) = flume::bounded(1);
-        let mut input = InputBox::new(InputHistory::default(), 5);
+        let mut input = InputBox::new(InputHistory::default(), 5, false);
         input.connect(worker, stored);
         input.record_and_discard(EARLY.into());
         input.history_up();
@@ -1557,17 +1737,17 @@ mod tests {
     #[test_case(true; "with_image")]
     fn large_input_keeps_its_full_range(with_image: bool) {
         let count = usize::from(u16::MAX) + 2;
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("\n".repeat(count));
         input.buffer.move_to_end();
         if with_image {
             input.attach_image(test_image());
         }
         render_input(&mut input, 20, 6);
-        let rows = count as u32 + 1 + u32::from(with_image);
-        assert_eq!(input.content_len(), rows);
+        let rows = count as u32 + 1;
+        assert_eq!(input.content_len(), rows, "the chip is above the text");
         assert!(input.scrollbar_hit().is_some());
-        assert_eq!(input.scroll_y(), count as u32 + 1 - 4);
+        assert_eq!(input.scroll_y(), rows - 4 + u32::from(with_image));
         assert_eq!(input.buffer.lines().len(), count + 1);
     }
 
@@ -1584,7 +1764,7 @@ mod tests {
 
     #[test]
     fn visual_navigation_preserves_column_and_history_boundaries() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "history");
         input.set_input(
             "abcdefghi
@@ -1619,7 +1799,7 @@ abcdef"
         code: KeyCode,
         modifiers: KeyModifiers,
     ) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "history");
         let text = "first\nabcdefghij\nlast";
         input.set_input(text.into());
@@ -1647,7 +1827,7 @@ abcdef"
     #[test_case(KeyModifiers::CONTROL; "ctrl")]
     #[test_case(KeyModifiers::ALT; "alt")]
     fn modified_arrows_use_history_at_logical_boundaries(modifiers: KeyModifiers) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "history");
         input.set_input("abcdefghij\nsecond".into());
         input.last_width = 6;
@@ -1666,7 +1846,7 @@ abcdef"
 
     #[test]
     fn navigation_after_resize_uses_new_width_and_column() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("abcdefghijklmnop".into());
         input.buffer.set_cursor(0, 2);
         let down = KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::NONE);
@@ -1680,7 +1860,7 @@ abcdef"
 
     #[test]
     fn navigation_and_selection_include_extra_cursor_row() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "history");
         input.set_input("abcd\nnext".into());
         input.buffer.set_cursor(0, 4);
@@ -1712,7 +1892,7 @@ abcdef"
     #[test_case(|i| { i.handle_paste("two\nlines"); } ; "paste")]
     #[test_case(|i| i.edit_input("a longer\nedited prompt", 4) ; "external_editor")]
     fn undo_takes_back_one_input_edit(edit: fn(&mut InputBox)) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input(UNDO_BEFORE.into());
         input.buffer.move_to_end();
         edit(&mut input);
@@ -1726,23 +1906,24 @@ abcdef"
     }
 
     #[test]
-    fn undoing_a_clear_keeps_images_attached_after_it() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+    fn undo_takes_back_an_attach_and_then_the_clear() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.attach_image(image("cleared"));
         input.clear();
         assert!(input.is_empty(), "an image without text is cleared too");
         input.attach_image(image("since"));
 
-        input.handle_key(key::UNDO.to_key_event());
-
-        assert_eq!(input.pending_images, [image("cleared"), image("since")]);
+        assert_eq!(undo(&mut input), "");
+        assert!(input.pending_images().is_empty());
+        assert_eq!(undo(&mut input), "[Image 1]");
+        assert_eq!(input.pending_images(), [image("cleared")]);
     }
 
     /// A prompt waits here while its agent wakes up, and is sent even when
     /// the input is cleared meanwhile.
     #[test]
     fn undo_does_not_bring_back_a_prompt_sent_after_its_clear() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste("waiting");
         let sub = input.current_submission().unwrap();
         input.clear();
@@ -1757,7 +1938,7 @@ abcdef"
     #[test_case(InputBox::discard ; "discarded")]
     #[test_case(|i| i.set_input("other".into()) ; "replaced")]
     fn undo_never_reaches_past_a_replaced_input(replace: fn(&mut InputBox)) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "older");
         input.handle_paste("one");
         input.handle_paste(" two");
@@ -1772,36 +1953,40 @@ abcdef"
 
     /// The recalled prompt goes alone, and what was typed before it returns
     /// as it was. An image without text was meant for the recalled prompt.
-    #[test_case("typed", 0, 1; "typed_draft")]
-    #[test_case("", 1, 0; "only_an_image")]
-    fn sending_a_recall_brings_the_typed_draft_back(typed: &str, sent: usize, kept: usize) {
+    #[test_case("typed", "earlier prompt", "typed [Image 1]", 1; "typed_draft")]
+    #[test_case("", "earlier prompt [Image 1]", "", 0; "only_an_image")]
+    fn sending_a_recall_brings_the_typed_draft_back(
+        typed: &str,
+        sent: &str,
+        kept: &str,
+        kept_images: usize,
+    ) {
         const PROMPT: &str = "earlier prompt";
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, PROMPT);
         input.handle_paste(typed);
-        input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        let cursor = input.buffer.cursor_byte_offset();
         input.attach_image(test_image());
+        let cursor = input.buffer.cursor_byte_offset();
         input.history_up();
 
         let sub = input.submit().unwrap();
 
-        assert_eq!(sub.text, PROMPT);
-        assert_eq!(sub.images.len(), sent);
-        assert_eq!(input.buffer.value(), typed);
-        assert_eq!(input.buffer.cursor_byte_offset(), cursor);
-        assert_eq!(input.take_pending_images().len(), kept);
-        input.handle_key(key::UNDO.to_key_event());
-        assert!(input.is_empty());
+        assert_eq!(sub.text, sent);
+        assert_eq!(sub.images.len(), 1 - kept_images);
+        assert_eq!(input.buffer.value(), kept);
+        if kept_images > 0 {
+            assert_eq!(input.buffer.cursor_byte_offset(), cursor);
+        }
+        assert_eq!(input.take_pending_images().len(), kept_images);
         input.history_up();
-        assert_eq!(input.buffer.value(), PROMPT);
+        assert_eq!(input.buffer.value(), PROMPT, "the history keeps no markers");
     }
 
     /// A rewind can return the very prompt that was just recalled.
     #[test]
     fn returned_prompt_is_not_taken_for_a_recall() {
         const PROMPT: &str = "prompt";
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, PROMPT);
         input.history_up();
         assert_eq!(input.typed().text, "");
@@ -1815,7 +2000,7 @@ abcdef"
     /// through to the history and swap out the text being selected.
     #[test]
     fn shift_selects_before_history_and_esc_drops_it_first() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "history");
         input.handle_paste("draft");
 
@@ -1838,7 +2023,7 @@ abcdef"
     /// which only exists because the layout counts it.
     #[test]
     fn shift_down_selects_the_extra_row_of_a_full_line() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("abcdefgh".into());
         input.last_width = 10;
         input.buffer.set_cursor(0, 2);
@@ -1868,7 +2053,7 @@ abcdef"
 
     #[test]
     fn a_selection_paints_the_selected_chars_and_copies_them() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "hello world");
         input.buffer.set_cursor(0, 6);
         input.handle_key(shift(KeyCode::End));
@@ -1889,7 +2074,7 @@ abcdef"
 
     #[test]
     fn wide_character_wrap_counts_and_cursor_boundary() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("a界界".into());
         input.buffer.set_cursor(0, 2);
         assert_eq!(input.visual_cursor_y(5), 1);
@@ -1914,7 +2099,7 @@ abcdef"
 
     #[test]
     fn submit() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         assert!(input.submit().is_none());
 
         type_text(&mut input, " ");
@@ -1934,13 +2119,13 @@ abcdef"
 
     #[test]
     fn backslash_continuation() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "hello\\");
         assert!(input.char_before_cursor_is_backslash());
         input.continue_line();
         assert_eq!(input.buffer.lines(), &["hello", ""]);
 
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "asd\\asd");
         for _ in 0..3 {
             input.buffer.move_left();
@@ -1954,7 +2139,7 @@ abcdef"
 
     #[test]
     fn height_capped_at_max() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let base = input.height(TEST_WIDTH);
         for _ in 0..20 {
             input.buffer.add_line();
@@ -1965,7 +2150,7 @@ abcdef"
 
     #[test]
     fn height_respects_configured_max() {
-        let mut input = InputBox::new(InputHistory::default(), 3);
+        let mut input = InputBox::new(InputHistory::default(), 3, false);
         for _ in 0..10 {
             input.buffer.add_line();
         }
@@ -1974,7 +2159,7 @@ abcdef"
 
     #[test]
     fn first_last_line() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         assert!(input.is_at_first_line());
         assert!(input.is_at_last_line());
 
@@ -1991,7 +2176,7 @@ abcdef"
     fn key_history_roundtrip_and_boundaries() {
         use crossterm::event::KeyModifiers;
 
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for code in [KeyCode::Up, KeyCode::Down] {
             assert!(matches!(
@@ -2033,7 +2218,7 @@ abcdef"
     fn key_history_multiline_draft_roundtrip() {
         use crossterm::event::KeyModifiers;
 
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "previous");
         input.handle_paste("draft one\ndraft two");
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
@@ -2055,7 +2240,7 @@ abcdef"
 
     #[test]
     fn history() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
 
         input.history_up();
         input.history_down();
@@ -2128,7 +2313,7 @@ abcdef"
     #[test]
     fn recall_goes_to_an_entry_as_the_up_arrow_would() {
         const DRAFT: &str = "draft";
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, DRAFT);
         input.attach_image(test_image());
         let stored = stored(&["a", "b", "c\nc"]);
@@ -2145,7 +2330,7 @@ abcdef"
         assert_eq!(input.buffer.value(), "b");
         input.history_down();
         input.history_down();
-        assert_eq!(input.buffer.value(), DRAFT);
+        assert_eq!(input.buffer.value(), format!("{DRAFT} [Image 1]"));
         assert_eq!(input.take_pending_images().len(), 1);
     }
 
@@ -2157,7 +2342,7 @@ abcdef"
             (InputBox::history_up as fn(&mut InputBox), older),
             (InputBox::history_down, newer),
         ] {
-            let mut input = InputBox::new(InputHistory::default(), 20);
+            let mut input = InputBox::new(InputHistory::default(), 20, false);
             type_text(&mut input, "draft");
             assert!(input.recall(3, &stored(&["a", "b", "c", "d"])));
 
@@ -2172,7 +2357,7 @@ abcdef"
     #[test_case(&[3], "b" ; "newest_entry")]
     #[test_case(&[1, 2, 3], "c" ; "every_entry")]
     fn undo_can_return_to_a_deleted_entry(deleted: &[u64], older: &str) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         assert!(input.recall(3, &stored(&["a", "b", "c"])));
         input.clear();
         for id in deleted {
@@ -2195,7 +2380,7 @@ abcdef"
     fn undo_takes_back_one_recall_at_a_time() {
         const DRAFT: &str = "draft";
         const EDITED: &str = "b, edited";
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste(DRAFT);
         assert!(input.recall(2, &stored(&["a", "b", "c"])));
         input.handle_paste(", edited");
@@ -2219,22 +2404,19 @@ abcdef"
     }
 
     #[test]
-    fn undoing_a_recall_leaves_the_images_alone() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+    fn undo_takes_back_what_was_attached_to_a_recall_and_then_the_recall() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "older");
-        input.attach_image(test_image());
+        input.attach_image(image("first"));
         input.history_up();
-        input.attach_image(test_image());
+        input.attach_image(image("second"));
+        assert_eq!(input.buffer.value(), "older [Image 1] [Image 2]");
 
-        assert_eq!(undo(&mut input), "");
-
-        assert_eq!(input.pending_images.len(), 2);
-        input.clear();
-        input.history_up();
-        assert_eq!(undo(&mut input), "");
-        assert!(input.pending_images.is_empty(), "the clear took them");
-        undo(&mut input);
-        assert_eq!(input.pending_images.len(), 2);
+        assert_eq!(undo(&mut input), "older [Image 1]");
+        assert_eq!(input.pending_images(), [image("first")]);
+        assert_eq!(undo(&mut input), "[Image 1]");
+        assert_eq!(input.pending_images(), [image("first")]);
+        assert!(input.recalled.is_none());
     }
 
     const SENT: [&str; 3] = ["a", "b", "c"];
@@ -2243,22 +2425,26 @@ abcdef"
         ImageSource::new(ImageMediaType::Png, name.into())
     }
 
-    /// An input with a draft of two undo steps, an image and the cursor inside
-    /// the text.
+    /// An input with a draft of three undo steps, the last of them an image,
+    /// and the cursor inside the text.
     fn drafted() -> InputBox {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste("typed");
         input.handle_paste(" draft");
-        input.handle_key(KeyEvent::from(KeyCode::Left));
         input.attach_image(image("draft"));
+        input.buffer.set_cursor_byte_offset("typed draf".len());
         input
     }
 
-    /// Checks for the draft of [`drafted`] as it was, but for {images}.
+    /// Checks for the draft of [`drafted`] as it was, but for {images}, which
+    /// have their markers at the end.
     fn assert_drafted(input: &mut InputBox, images: &[ImageSource]) {
-        assert_eq!(input.buffer.value(), "typed draft");
+        let text = with_all_markers("typed draft".into(), images.len());
+        assert_eq!(input.buffer.value(), text);
         assert_eq!(input.buffer.cursor_byte_offset(), "typed draf".len());
-        assert_eq!(input.pending_images, images);
+        assert_eq!(input.pending_images(), images);
+        assert_eq!(undo(input), "typed draft");
+        assert!(input.pending_images().is_empty());
         assert_eq!(undo(input), "typed");
         assert_eq!(undo(input), "");
         assert!(matches!(
@@ -2268,28 +2454,32 @@ abcdef"
     }
 
     #[test]
-    fn images_attached_to_a_recall_join_those_of_the_draft() {
+    fn images_attached_to_a_recall_go_along_up_the_history() {
         let mut input = drafted();
         assert!(input.recall(3, &stored(&SENT)));
-        assert!(input.pending_images.is_empty());
+        assert!(input.pending_images().is_empty());
         input.attach_image(image("since"));
         input.history_up();
+        assert_eq!(input.buffer.value(), "b [Image 1]");
 
+        assert_eq!(undo(&mut input), "c [Image 1]");
+        assert_eq!(input.pending_images(), [image("since")]);
         assert_eq!(undo(&mut input), "c");
-        assert_eq!(input.pending_images, [image("since")]);
         undo(&mut input);
 
-        assert_drafted(&mut input, &[image("draft"), image("since")]);
+        assert_drafted(&mut input, &[image("draft")]);
     }
 
-    #[test_case(|_| () ; "undone")]
-    #[test_case(|i| { i.history_down(); undo(i); } ; "down_and_undone")]
-    #[test_case(|i| { i.clear(); undo(i); } ; "cleared_and_undone")]
-    #[test_case(|i| i.forget(3) ; "deleted")]
-    #[test_case(|i| i.buffer.forget_undo() ; "undo_steps_forgotten")]
-    #[test_case(|i| for _ in 0..100 { i.history_up(); i.history_down(); } ; "more_recalls_than_undo_steps")]
-    #[test_case(|i| i.with_parked(&mut ParkedInput::new(Submission::empty()), |_| ()) ; "parked")]
-    fn undo_goes_back_to_the_draft_after(step: fn(&mut InputBox)) {
+    /// Where the steps of the recall are gone, the image attached to it goes
+    /// along to the draft.
+    #[test_case(|_| (), 1 ; "undone")]
+    #[test_case(|i| { i.history_down(); undo(i); }, 1 ; "down_and_undone")]
+    #[test_case(|i| { i.clear(); undo(i); }, 1 ; "cleared_and_undone")]
+    #[test_case(|i| i.forget(3), 1 ; "deleted")]
+    #[test_case(|i| i.buffer.forget_undo(), 2 ; "undo_steps_forgotten")]
+    #[test_case(|i| for _ in 0..100 { i.history_up(); i.history_down(); }, 2 ; "more_recalls_than_undo_steps")]
+    #[test_case(|i| i.with_parked(&mut ParkedInput::new(Submission::empty()), |_| ()), 1 ; "parked")]
+    fn undo_goes_back_to_the_draft_after(step: fn(&mut InputBox), images: usize) {
         let mut input = drafted();
         assert!(input.recall(3, &stored(&SENT)));
         input.attach_image(image("since"));
@@ -2300,12 +2490,11 @@ abcdef"
             assert!(matches!(action, InputAction::PaletteSync(_)));
         }
 
-        assert_drafted(&mut input, &[image("draft"), image("since")]);
+        assert_drafted(&mut input, &[image("draft"), image("since")][..images]);
     }
 
     #[test]
     fn down_to_the_draft_brings_its_images_and_can_be_undone() {
-        const EDITED: &str = "c, edited";
         let mut input = drafted();
         assert!(input.recall(3, &stored(&SENT)));
         input.handle_paste(", edited");
@@ -2313,13 +2502,14 @@ abcdef"
 
         input.history_down();
 
-        assert_eq!(input.buffer.value(), "typed draft");
+        assert_eq!(input.buffer.value(), "typed draft [Image 1] [Image 2]");
         let images = [image("draft"), image("since")];
-        assert_eq!(input.pending_images, images);
-        assert_eq!(undo(&mut input), EDITED);
+        assert_eq!(input.pending_images(), images);
+        assert_eq!(undo(&mut input), "c, edited [Image 1]");
+        assert_eq!(undo(&mut input), "c, edited");
         assert_eq!(undo(&mut input), "c");
         undo(&mut input);
-        assert_drafted(&mut input, &images);
+        assert_drafted(&mut input, &images[..1]);
     }
 
     #[test]
@@ -2329,12 +2519,12 @@ abcdef"
         input.attach_image(image("for the prompt"));
 
         input.history_down();
-        assert_eq!(undo(&mut input), "c");
+        assert_eq!(undo(&mut input), "c [Image 1]");
 
-        assert_eq!(input.pending_images, [image("for the prompt")]);
+        assert_eq!(input.pending_images(), [image("for the prompt")]);
         input.handle_paste("!");
         let sent = input.submit().unwrap();
-        assert_eq!(sent.text, "c!");
+        assert_eq!(sent.text, "c [Image 1]!");
         assert_eq!(sent.images, [image("for the prompt")]);
     }
 
@@ -2351,7 +2541,7 @@ abcdef"
         let left = input.buffer.value();
         assert!(left.starts_with("c word0"), "{left:?}");
         input.history_down();
-        assert_eq!(input.buffer.value(), "typed draft");
+        assert_eq!(input.buffer.value(), "typed draft [Image 1]");
         assert_eq!(undo(&mut input), left);
     }
 
@@ -2372,9 +2562,10 @@ abcdef"
 
         rewind(&mut input, REWOUND.into());
 
-        assert_eq!(input.buffer.value(), REWOUND);
-        assert_eq!(input.pending_images, [image("draft"), image("since")]);
-        assert_eq!(undo(&mut input), REWOUND);
+        let text = with_all_markers(REWOUND.into(), 2);
+        assert_eq!(input.buffer.value(), text);
+        assert_eq!(input.pending_images(), [image("draft"), image("since")]);
+        assert_eq!(undo(&mut input), text);
     }
 
     /// What is typed is kept with the session, and a recalled prompt is not
@@ -2388,17 +2579,18 @@ abcdef"
         let seen = |typed: Submission| (typed.text, typed.images);
         let draft = || {
             let images = vec![image("draft"), image("since")];
-            ("typed draft".to_owned(), images)
+            ("typed draft [Image 1] [Image 2]".to_owned(), images)
         };
 
         assert_eq!(seen(input.typed()), draft());
-        assert_eq!(input.draft_lines(), ["typed draft"]);
+        assert_eq!(input.draft_lines(), ["typed draft [Image 1]"]);
         input.swap(&mut other);
         assert_eq!(seen(other.typed()), draft());
         input.swap(&mut other);
 
         input.handle_paste("!");
-        assert_eq!(seen(input.typed()), ("c!".into(), vec![image("since")]));
+        let edited = ("c [Image 1]!".into(), vec![image("since")]);
+        assert_eq!(seen(input.typed()), edited);
     }
 
     /// A draft from another client replaces the recall and what it covers.
@@ -2445,7 +2637,7 @@ abcdef"
     #[test_case(switch_chats_and_back ; "chat_switch")]
     #[test_case(|i| { i.history_up(); i.scroll_to_line(0); i.submit(); } ; "sent_recall")]
     fn the_cursor_is_on_screen_after(change: fn(&mut InputBox)) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         submit_text(&mut input, "sent");
         input.handle_paste(&"line\n".repeat(30));
         let _ = render_input(&mut input, 40, 6);
@@ -2460,7 +2652,7 @@ abcdef"
 
     #[test]
     fn a_chat_switch_forgets_the_column_the_arrows_kept() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste("abcdef\nx\nabcdef");
         input.last_width = 40;
         input.handle_key(KeyEvent::from(KeyCode::Up));
@@ -2481,11 +2673,11 @@ abcdef"
         if deleted {
             input.forget(2);
         }
-        assert_eq!(input.typed().text, "typed draft");
+        assert_eq!(input.typed().text, "typed draft [Image 1] [Image 2]");
 
         let sub = input.submit().unwrap();
 
-        assert_eq!(sub.text, "b");
+        assert_eq!(sub.text, "b [Image 1]");
         assert_eq!(sub.images, [image("since")]);
         assert_drafted(&mut input, &[image("draft")]);
     }
@@ -2506,7 +2698,7 @@ abcdef"
 
     #[test]
     fn a_change_to_a_parked_input_leaves_the_one_in_front_in_place() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste(&"line\n".repeat(30));
         let _ = render_input(&mut input, 40, 6);
         input.scroll_to_line(3);
@@ -2522,7 +2714,7 @@ abcdef"
     /// The second listing has a prompt more and lacks the oldest one.
     #[test]
     fn undo_of_a_recall_finds_the_place_in_a_newer_listing() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let listed = stored(&["a", "b", "c", "d"]);
         assert!(input.recall(2, &listed[..3]));
         assert!(input.recall(4, &listed[1..]));
@@ -2538,10 +2730,10 @@ abcdef"
         let width: u16 = 12;
         let ew = effective_width(width as usize);
 
-        let mut at_boundary = InputBox::new(InputHistory::default(), 20);
+        let mut at_boundary = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut at_boundary, &"x".repeat(ew));
 
-        let mut before_boundary = InputBox::new(InputHistory::default(), 20);
+        let mut before_boundary = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut before_boundary, &"x".repeat(ew - 1));
 
         assert_eq!(
@@ -2607,7 +2799,7 @@ abcdef"
     #[test_case(20, true  ; "visible_when_content_overflows")]
     #[test_case(0,  false ; "hidden_when_content_fits")]
     fn scrollbar_visibility(extra_lines: usize, expect_visible: bool) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         for _ in 0..extra_lines {
             input.buffer.add_line();
         }
@@ -2618,7 +2810,7 @@ abcdef"
     #[test_case(false; "wheel")]
     #[test_case(true; "absolute")]
     fn manual_viewport_survives_render_until_keyboard_navigation(absolute: bool) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input(
             (0..30)
                 .map(|i| format!("line {i:02}"))
@@ -2648,7 +2840,7 @@ abcdef"
     #[test]
     fn recall_shows_the_cursor_in_a_scrolled_input() {
         let text = "line\n".repeat(30);
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input(text.clone());
         let _ = render_input(&mut input, 40, 6);
         input.scroll_to_line(0);
@@ -2660,36 +2852,33 @@ abcdef"
         assert_eq!(input.scroll_y(), input.max_scroll());
     }
 
+    /// A row of chips stands above the text and takes one of its rows.
     #[test_case(false; "text")]
     #[test_case(true; "image")]
     fn scrolled_view_renders_visible_rows_and_clamps_before_render(with_image: bool) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("zero\none\ntwo\nthree\nfour\nfive".into());
         input.buffer.move_to_end();
         if with_image {
             input.attach_image(test_image());
         }
-        let terminal = render_input(&mut input, 30, 5);
-        for (row, text) in ["three", "four", "five"].iter().enumerate() {
-            assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
-        }
-        if with_image {
-            input.scroll_to_line(u32::MAX);
-            let terminal = render_input(&mut input, 30, 5);
-            for (row, text) in ["four", "five", "1 image"].iter().enumerate() {
-                assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
+        let top = 1 + u16::from(with_image);
+        let visible = 3 - usize::from(with_image);
+        let shown = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, rows: &[&str]| {
+            for (row, text) in rows.iter().enumerate() {
+                let found = rendered_row(terminal, row as u16 + top);
+                assert!(found.contains(text), "{found:?} lacks {text:?}");
             }
-        }
+        };
+        let terminal = render_input(&mut input, 30, 5);
+        shown(&terminal, &["three", "four", "five"][3 - visible..]);
         input.scroll_to_line(1);
         let terminal = render_input(&mut input, 30, 5);
-        for (row, text) in ["one", "two", "three"].iter().enumerate() {
-            assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
-        }
+        shown(&terminal, &["one", "two", "three"][..visible]);
         input.set_input("short\ntail".into());
         let terminal = render_input(&mut input, 30, 5);
         assert_eq!(input.scroll_y(), 0);
-        assert!(rendered_row(&terminal, 1).contains("short"));
-        assert!(rendered_row(&terminal, 2).contains("tail"));
+        assert!(rendered_row(&terminal, top).contains("short"));
     }
 
     #[test]
@@ -2697,7 +2886,7 @@ abcdef"
         let _guard = crate::theme::theme_test_guard();
         let previous = crate::theme::cursor_focused();
         crate::theme::set_cursor_focused(true);
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "abc");
         input.buffer.set_cursor(0, 1);
         let terminal = render_input(&mut input, 20, 4);
@@ -2719,7 +2908,7 @@ abcdef"
         let _guard = crate::theme::theme_test_guard();
         let previous = crate::theme::cursor_focused();
         crate::theme::set_cursor_focused(false);
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "abc");
         input.buffer.set_cursor(0, 1);
         let terminal = render_input(&mut input, 20, 4);
@@ -2735,7 +2924,7 @@ abcdef"
 
     #[test]
     fn newline_only_buffer_renders_without_placeholder() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("\n\n".into());
         input.buffer.move_to_end();
         let terminal = render_input(&mut input, 30, 6);
@@ -2748,7 +2937,7 @@ abcdef"
 
     #[test]
     fn scroll_clamped_on_content_shrink() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         for _ in 0..20 {
             input.buffer.add_line();
         }
@@ -2765,7 +2954,7 @@ abcdef"
     #[test_case("●\\", true  ; "after_multibyte")]
     #[test_case("●", false   ; "inside_multibyte_would_be_false")]
     fn char_before_cursor_backslash(input: &str, expected: bool) {
-        let mut input_box = InputBox::new(InputHistory::default(), 20);
+        let mut input_box = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input_box, input);
         assert_eq!(input_box.char_before_cursor_is_backslash(), expected);
     }
@@ -2784,7 +2973,7 @@ abcdef"
 
     #[test]
     fn prefix_on_single_line() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "hello");
         let terminal = render_input(&mut input, 20, 4);
         let row = rendered_row(&terminal, 1);
@@ -2794,7 +2983,7 @@ abcdef"
 
     #[test]
     fn prefix_on_multiline() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "aaa");
         input.buffer.add_line();
         type_text(&mut input, "bbb");
@@ -2807,7 +2996,7 @@ abcdef"
 
     #[test]
     fn wrapped_line_gets_no_padding() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let ew = effective_width(14);
         type_text(&mut input, &"x".repeat(ew + 3));
         let terminal = render_input(&mut input, 14, 5);
@@ -2826,10 +3015,10 @@ abcdef"
 
     #[test]
     fn copy_text_includes_prefix() {
-        let input = InputBox::new(InputHistory::default(), 20);
+        let input = InputBox::new(InputHistory::default(), 20, false);
         assert_eq!(input.copy_text(), CHEVRON);
 
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "line1");
         input.buffer.add_line();
         type_text(&mut input, "line2");
@@ -2839,7 +3028,7 @@ abcdef"
     #[test_case(false, "/cd [path]" ; "cursor_at_end")]
     #[test_case(true, "/cd" ; "cursor_inside")]
     fn ghost_follows_the_cursor_at_end(move_left: bool, expected: &str) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input("/cd".into());
         input.buffer.move_end();
         if move_left {
@@ -2867,7 +3056,7 @@ abcdef"
 
     #[test]
     fn placeholder_has_prefix() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let terminal = render_input(&mut input, 40, 4);
         let row = rendered_row(&terminal, 1);
         assert!(row.starts_with(CHEVRON), "placeholder row: {row:?}");
@@ -2881,36 +3070,24 @@ abcdef"
 
     #[test]
     fn submit_with_images() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
 
         input.attach_image(test_image());
         let sub = input.submit().unwrap();
-        assert!(sub.text.is_empty());
+        assert_eq!(sub.text, "[Image 1]");
         assert_eq!(sub.images.len(), 1);
         assert!(input.submit().is_none(), "images cleared after submit");
 
         type_text(&mut input, "describe this");
         input.attach_image(test_image());
         let sub = input.submit().unwrap();
-        assert_eq!(sub.text, "describe this");
+        assert_eq!(sub.text, "describe this [Image 1]");
         assert_eq!(sub.images.len(), 1);
-    }
-
-    const IMAGE_LABEL: &str = "1 image";
-
-    #[test]
-    fn image_label_rendered() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        input.attach_image(test_image());
-        let h = input.height(40);
-        let terminal = render_input(&mut input, 40, h);
-        let found = (0..h).any(|row| rendered_row(&terminal, row).contains(IMAGE_LABEL));
-        assert!(found, "image label not found in rendered output");
     }
 
     #[test]
     fn height_accounts_for_pending_images() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         let base_height = input.height(TEST_WIDTH);
         input.attach_image(test_image());
         assert_eq!(input.height(TEST_WIDTH), base_height + 1);
@@ -2928,7 +3105,7 @@ abcdef"
     #[test_case("$(cmd)", "src/main.rs", " src/main.rs" ; "leading_after_closing_paren")]
     #[test_case("arr[0]", "src/main.rs", " src/main.rs" ; "leading_after_closing_bracket")]
     fn paste_with_spaces_leading(before: &str, paste: &str, expected_suffix: &str) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, before);
         input.handle_paste_with_spaces(paste);
         assert_eq!(input.buffer.value(), format!("{before}{expected_suffix}"));
@@ -2945,7 +3122,7 @@ abcdef"
     #[test_case("read", 4, "file.rs", "read file.rs" ; "cursor_at_end_no_trailing")]
     #[test_case("first\nread", 10, "file.rs", "first\nread file.rs" ; "multiline_buffer_cursor_on_second_line")]
     fn paste_with_spaces_at_cursor(before: &str, cursor_at: usize, paste: &str, expected: &str) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.handle_paste(before);
         let back = before.chars().count() - cursor_at;
         for _ in 0..back {
@@ -2961,7 +3138,7 @@ abcdef"
     }
 
     fn single_line(text: &str) -> InputBox {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, text);
         input
     }
@@ -2983,7 +3160,7 @@ abcdef"
     #[test_case((1, 3) => Some((1, 1)); "second line text starts after the prefix")]
     #[test_case((1, 4) => Some((1, 2)); "second line maps last column")]
     fn click_position_second_line_prefix((row, col): (u16, u16)) -> Option<(usize, usize)> {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "abc");
         input.buffer.add_line();
         type_text(&mut input, "def");
@@ -3010,7 +3187,7 @@ abcdef"
         focused: bool,
         (row, col): (u16, u16),
     ) -> Option<(usize, usize)> {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "abcdefgh");
         input.buffer.add_line();
         type_text(&mut input, "xy");
@@ -3037,7 +3214,7 @@ abcdef"
     }
 
     fn wrapped_middle() -> InputBox {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         input.set_input(WRAPPED_MIDDLE.into());
         input
     }
@@ -3097,7 +3274,7 @@ abcdef"
 
     #[test]
     fn paste_replaces_selection() {
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, "hello world");
         input.buffer.set_cursor(0, 6);
         input.handle_key(shift(KeyCode::End));
@@ -3117,7 +3294,7 @@ abcdef"
     #[test]
     fn height_drops_the_cursor_row_when_unfocused() {
         let width: u16 = 12;
-        let mut input = InputBox::new(InputHistory::default(), 20);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
         type_text(&mut input, &"x".repeat(effective_width(width as usize)));
         let focused = input.height(width);
 
@@ -3331,6 +3508,253 @@ abcdef"
                 Span::styled("ef", AT_KNOWN_STYLE),
                 Span::styled("gh", AT_UNKNOWN_STYLE),
             ]
+        );
+    }
+
+    fn png(width: u32, height: u32) -> ImageSource {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(width, height)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let data = STANDARD.encode(bytes.get_ref());
+        ImageSource::new(ImageMediaType::Png, data.into())
+    }
+
+    fn pasted(source: ImageSource, name: &str) -> Pasted {
+        Pasted {
+            source,
+            name: name.into(),
+            replaces: None,
+        }
+    }
+
+    fn alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn attaching_puts_the_marker_at_the_cursor() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("lookhere".into());
+        input.buffer.set_cursor(0, 4);
+        input.attach_image(image("shot"));
+        assert_eq!(input.buffer.value(), "look [Image 1] here");
+        input.buffer.move_to_end();
+        input.attach_image(image("second"));
+        assert_eq!(input.buffer.value(), "look [Image 1] here [Image 2]");
+        assert_eq!(input.typed().images, [image("shot"), image("second")]);
+    }
+
+    #[test]
+    fn chips_stand_above_the_text_in_place_of_a_count() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        const WIDTH: u16 = 60;
+        let source = png(4, 6);
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        assert!(input.attach_pasted(pasted(source.clone(), "shot.png")));
+        assert_eq!(input.height(WIDTH), 4, "the chip, the text and the borders");
+
+        let terminal = render_input(&mut input, WIDTH, 4);
+
+        let bytes = STANDARD.decode(source.data.as_bytes()).unwrap().len();
+        let label = format!(
+            "[1 shot.png 4×6 {} ",
+            crate::size::format_size(bytes as u64)
+        );
+        assert_eq!(rendered_row(&terminal, 1), format!("{label}×]"));
+        assert_eq!(rendered_row(&terminal, 2), format!("{CHEVRON}[Image 1]"));
+        let hits = input.image_hits();
+        let remove = hits
+            .iter()
+            .find(|hit| hit.target == ClickTarget::PromptImageRemove(0));
+        let remove = remove.expect("the × takes a click");
+        assert_eq!(
+            (remove.rect.x, remove.rect.y),
+            (label.chars().count() as u16, 1)
+        );
+        let open = hits
+            .iter()
+            .find(|hit| hit.target == ClickTarget::PromptImage(0));
+        assert_eq!(open.map(|hit| hit.rect.x), Some(0));
+    }
+
+    #[test]
+    fn what_is_read_from_the_web_spins_among_the_chips() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_loading(vec!["shot.png".into()]);
+        let terminal = render_input(&mut input, 40, 4);
+        let row = rendered_row(&terminal, 1);
+        assert!(
+            row.starts_with('[') && row.ends_with(" shot.png]"),
+            "{row:?}"
+        );
+        assert!(input.image_hits().is_empty(), "nothing to open yet");
+    }
+
+    #[test]
+    fn alt_arrows_at_the_end_go_over_the_images_and_delete_takes_one() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("see".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        input.attach_image(image("second"));
+        let steps = [
+            (KeyCode::Left, Some(1)),
+            (KeyCode::Left, Some(0)),
+            (KeyCode::Left, Some(0)),
+            (KeyCode::Right, Some(1)),
+            (KeyCode::Right, None),
+            (KeyCode::Left, Some(1)),
+        ];
+        for (code, focus) in steps {
+            input.handle_key(alt(code));
+            assert_eq!(input.focused_image(), focus, "{code:?}");
+        }
+        input.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(input.buffer.value(), "see [Image 1]");
+        assert_eq!(input.pending_images(), [image("first")]);
+        assert_eq!(input.focused_image(), None);
+    }
+
+    #[test]
+    fn alt_arrows_in_the_text_move_by_words() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.attach_image(image("first"));
+        input.buffer.set_cursor(0, 0);
+        input.handle_key(alt(KeyCode::Right));
+        assert_eq!(input.focused_image(), None);
+        assert_eq!(input.buffer.x(), "[Image".len());
+    }
+
+    #[test]
+    fn images_alone_go_with_the_prompt_of_the_history() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        submit_text(&mut input, "older");
+        submit_text(&mut input, "newer");
+        input.attach_image(image("shot"));
+        input.history_up();
+        assert_eq!(input.buffer.value(), "newer [Image 1]");
+        input.history_up();
+        assert_eq!(input.buffer.value(), "older [Image 1]");
+        assert_eq!(input.pending_images(), [image("shot")]);
+        let typed = input.typed();
+        assert_eq!(
+            (typed.text.as_str(), typed.images),
+            ("[Image 1]", vec![image("shot")])
+        );
+        input.history_down();
+        input.history_down();
+        assert_eq!(input.buffer.value(), "[Image 1]");
+        assert_eq!(input.pending_images(), [image("shot")]);
+    }
+
+    #[test]
+    fn a_draft_with_text_keeps_its_images_under_the_history() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        submit_text(&mut input, "older");
+        input.set_input("mine".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("shot"));
+        input.history_up();
+        assert_eq!(input.buffer.value(), "older");
+        assert!(input.pending_images().is_empty());
+        input.history_down();
+        assert_eq!(input.buffer.value(), "mine [Image 1]");
+        assert_eq!(input.pending_images(), [image("shot")]);
+    }
+
+    #[test]
+    fn what_was_stopped_counts_its_markers_on_from_those_typed() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("a".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("typed"));
+        input.put_stopped(Submission {
+            text: "b [Image 1]".into(),
+            images: vec![image("stopped")],
+        });
+        assert_eq!(input.buffer.value(), "a [Image 1]\nb [Image 2]");
+        assert_eq!(input.pending_images(), [image("typed"), image("stopped")]);
+    }
+
+    #[test]
+    fn stopped_images_without_text_go_behind_what_is_typed() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("a".into());
+        input.put_stopped(Submission {
+            text: String::new(),
+            images: vec![image("stopped")],
+        });
+        assert_eq!(input.buffer.value(), "a [Image 1]");
+    }
+
+    #[test]
+    fn the_focus_on_an_image_goes_with_a_click_or_another_chat() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("ab".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        input.handle_key(alt(KeyCode::Left));
+        assert_eq!(input.focused_image(), Some(0));
+        let mut other = ParkedInput::new(Submission::empty());
+        input.swap(&mut other);
+        assert_eq!(input.focused_image(), None);
+        input.swap(&mut other);
+        input.handle_key(alt(KeyCode::Left));
+        input.handle_click(Rect::new(0, 1, 40, 1), 1, 2, true);
+        assert_eq!(input.focused_image(), None);
+        input.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(
+            input.pending_images().len(),
+            1,
+            "Delete is for the text again"
+        );
+    }
+
+    #[test]
+    fn the_images_leave_a_row_for_the_text() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("typed".into());
+        input.attach_image(image("first"));
+        let terminal = render_input(&mut input, 40, 3);
+        assert!(rendered_row(&terminal, 1).contains("typed"));
+        assert_eq!(input.strip_rows(40, 3), 0);
+        assert_eq!(input.strip_rows(40, 4), 1);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_so_the_cross_stays_on_screen() {
+        const WIDTH: u16 = 30;
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        let name = "a".repeat(80) + ".png";
+        assert!(input.attach_pasted(pasted(image("long"), &name)));
+        let terminal = render_input(&mut input, WIDTH, 4);
+        let row = rendered_row(&terminal, 1);
+        assert!(row.contains('…') && row.ends_with("×]"), "{row:?}");
+        let hits = input.image_hits();
+        let cross = hits
+            .iter()
+            .find(|hit| hit.target == ClickTarget::PromptImageRemove(0));
+        assert!(cross.is_some_and(|hit| hit.rect.right() <= WIDTH));
+    }
+
+    /// Sent without an image, the marker is text, and the history keeps it.
+    #[test]
+    fn a_recalled_prompt_keeps_a_marker_that_is_text() {
+        const PROMPT: &str = "fix the [Image 1] parser";
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        submit_text(&mut input, PROMPT);
+        input.set_input("draft".into());
+        input.history_up();
+        assert_eq!(input.buffer.value(), PROMPT);
+        assert_eq!(input.submit().map(|sub| sub.text).as_deref(), Some(PROMPT));
+        assert_eq!(
+            input.buffer.value(),
+            "draft",
+            "the draft under it comes back"
         );
     }
 }

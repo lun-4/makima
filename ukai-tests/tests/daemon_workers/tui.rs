@@ -9,6 +9,9 @@ use super::both::rows;
 use super::waiting::{self, Screen};
 use super::*;
 
+/// What each TUI draws of a picture in the field.
+const UKAI_PICTURED: &str = "1 image";
+const MAKIMA_PICTURED: &str = "[Image 1]";
 const TAB: &[u8] = b"\t";
 const SHIFT_TAB: &[u8] = b"\x1b[Z";
 /// As newer terminals send it. Two plain ones together are a single key.
@@ -668,8 +671,9 @@ fn later(home: &Home) -> PathBuf {
 }
 
 /// Everything that a worker draws and asks, with a model that sees pictures. `folder` is where the
-/// worker is, and `provider` who it asks. `found` is drawn once `/files` has looked for "needle".
-fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str) {
+/// worker is, and `provider` who it asks. `found` is drawn once `/files` has looked for "needle", and
+/// `pictured` once a picture is pasted.
+fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str, pictured: &str) {
     let command = |tui: &mut Tui, text: &str| {
         tui.type_keys(text.as_bytes());
         tui.type_keys(ENTER);
@@ -717,7 +721,7 @@ fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str
     let picture = folder.join("pixel.png");
     fs::write(&picture, super::web::PICTURE).unwrap();
     tui.type_keys(format!("\x1b[200~{}\x1b[201~", picture.display()).as_bytes());
-    tui.wait_for_text("1 image");
+    tui.wait_for_text(pictured);
     command(tui, "look at both");
     let turn = provider.next_turn();
     assert!(turn.request.contains("needle-in-there"));
@@ -755,6 +759,7 @@ fn ui_bridge() {
         Path::new(&info.cwd),
         &desk.home.provider,
         "needle-in-there",
+        UKAI_PICTURED,
     );
 
     // An editor that returns at once saves later.
@@ -800,6 +805,7 @@ fn ui_bridge_in_makima() {
         &home.place.project(),
         &home.provider,
         "m-in-there",
+        MAKIMA_PICTURED,
     );
     // While the turn still ends, the key would only cancel that.
     tui.wait_until("the agent to rest", |frame| {

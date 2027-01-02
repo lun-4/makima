@@ -43,7 +43,9 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+D` | Scroll half page down |
 | `Ctrl+Y` | Copy the whole prompt |
 | `Ctrl+Shift+Y` | Cut the whole prompt |
-| `Ctrl+V` | Paste an image from the clipboard |
+| `Ctrl+V` | Paste an image, or the image whose path is on the clipboard |
+| `Alt+←` / `Alt+→` | Go over the attached images, at the end of the text |
+| `Del` | Remove the image that is picked |
 | `Ctrl+E` | Jump to end of line |
 | `Ctrl+G` | Scroll to top |
 | `Ctrl+Alt+G` | Scroll to bottom |
