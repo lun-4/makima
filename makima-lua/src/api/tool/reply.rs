@@ -306,7 +306,6 @@ impl OutputLimitsSpec {
             ("diff_path", reply.diff_path.is_some()),
             ("diff_before", reply.diff_before.is_some()),
             ("diff_after", reply.diff_after.is_some()),
-            ("state", reply.state.is_some()),
             ("instructions", reply.instructions.is_some()),
         ];
         if let Some((field, _)) = sidecars.iter().find(|(_, present)| *present) {

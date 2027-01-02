@@ -11,6 +11,10 @@ local ACCEPT_HEADERS = {
   markdown = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
 }
 
+-- What a server sends as Markdown. JSON and plain text stay as they are, in
+-- whatever format they were asked for.
+local MARKDOWN_TYPES = { "text/markdown", "text/x-markdown" }
+
 local LT, GT, SLASH, SPACE, TAB, CR, LF = 60, 62, 47, 32, 9, 13, 10
 local function is_ws(b)
   return b == SPACE or b == TAB or b == CR or b == LF
@@ -64,6 +68,37 @@ local function strip_html(html)
   return trim(result)
 end
 
+-- Whether a body fetched as {fmt}, with the lowercase content type {ct}, is
+-- Markdown. HTML is once it {converted}.
+local function is_markdown(fmt, ct, converted)
+  if fmt ~= "markdown" then
+    return false
+  end
+  if converted then
+    return true
+  end
+  for _, markdown in ipairs(MARKDOWN_TYPES) do
+    if ct:find(markdown, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function body_view(text, markdown, ctx)
+  local view_opts = ToolView.tool_opts(ctx, "web")
+  if not markdown then
+    return ToolView.restore(text, view_opts)
+  end
+  local buf = makima.ui.buf()
+  local view = ToolView.new(buf, view_opts)
+  if not view:set_markdown(text) then
+    view:append_text(text)
+  end
+  view:finish()
+  return buf
+end
+
 local opts = makima.api.register_options(output_limits.extend({
   max_response_bytes = {
     default = 5 * 1024 * 1024,
@@ -101,8 +136,9 @@ makima.api.register_tool({
     return input.url
   end,
 
-  restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
+  restore = function(_input, output, is_error, ctx)
+    local state = ctx:state()
+    return body_view(output, not is_error and type(state) == "table" and state.markdown == true, ctx)
   end,
 
   handler = function(input, ctx)
@@ -133,33 +169,40 @@ makima.api.register_tool({
       return { llm_output = "error: HTTP " .. tostring(resp.status), is_error = true }
     end
 
-    local ct = resp.content_type or ""
+    local content_type = resp.content_type or ""
+    local ct = content_type:lower()
     if ct:find("^image/") and not ct:find("svg") then
       return { llm_output = "error: image content cannot be displayed as text", is_error = true }
     end
     -- Text never has NUL, PDFs and zips almost always do. The model can act on this error,
     -- not on a page of U+FFFD.
     if resp.body:find("\0", 1, true) then
-      return { llm_output = "error: binary content (" .. ct .. ") cannot be displayed as text", is_error = true }
+      return {
+        llm_output = "error: binary content (" .. content_type .. ") cannot be displayed as text",
+        is_error = true,
+      }
     end
 
     -- Decode before truncating, so the cut counts final bytes and not legacy ones that triple.
     local body = makima.text.to_utf8(resp.body)
     local is_html = ct:find("text/html") ~= nil
 
+    local converted = false
     if fmt == "markdown" and is_html then
-      local converted = makima.text.html_to_markdown(body)
-      body = converted or body
+      local markdown = makima.text.html_to_markdown(body)
+      converted = markdown ~= nil
+      body = markdown or body
     elseif fmt == "text" and is_html then
       body = strip_html(body)
     end
 
-    local llm_output = body
-
+    local markdown = is_markdown(fmt, ct, converted)
     return {
-      llm_output = llm_output,
+      llm_output = body,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(body, ToolView.tool_opts(ctx, "web")),
+      body = body_view(body, markdown, ctx),
+      -- What restore cannot tell from the output.
+      state = markdown and { markdown = true } or nil,
     }
   end,
 })

@@ -516,7 +516,7 @@ only in compact mode so Python and other code callers get complete text.
   - `mutable_path` (`string|function`) Schema field name (type: string) for the primary path the tool writes, or `function(input, ctx)` returning the resolved target path (nil when the call does not mutate). `ctx.cwd` is the invocation session's working directory. When dispatched through the agent, tools declaring a `mutable_path` participate in same-process per-path mutation serialization: concurrent calls mutating the same normalized path run in non-overlapping order. Recursive same-path reentry from inside a locked mutable tool is unsupported and fails with `same-path mutation is already in progress`.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
 
-  The handler can bound its model-facing output by returning `output_limits` with `llm_output`, or by passing the same reply table to `ctx:finish(reply)`. Options are `preview` ("head" or "head_tail"), `trailer` (a line that always comes last and is never cut), `lines_clipped` (the text already has long lines cut), and `max_lines` / `max_bytes` (per-tool limits; zero returns metadata only). The fixed output label is "output". Limits require plain-text `llm_output` and cannot be combined with markdown, image, diff, `state`, or `instructions` fields. Trailing newlines are removed before limiting, hashing, and saving. Longer output is saved to the session's offload store and replaced by a preview and footer; without a store it is cut instead.
+  The handler can bound its model-facing output by returning `output_limits` with `llm_output`, or by passing the same reply table to `ctx:finish(reply)`. Options are `preview` ("head" or "head_tail"), `trailer` (a line that always comes last and is never cut), `lines_clipped` (the text already has long lines cut), and `max_lines` / `max_bytes` (per-tool limits; zero returns metadata only). The fixed output label is "output". Limits require plain-text `llm_output` and cannot be combined with markdown, image, diff, or `instructions` fields. `state` is kept as it is, for `restore`. Trailing newlines are removed before limiting, hashing, and saving. Longer output is saved to the session's offload store and replaced by a preview and footer; without a store it is cut instead.
 
 
   Job exit and cancellation hooks are synchronous callbacks and cannot yield, so pass the reply table with `output_limits` to `ctx:finish(reply)`. The host applies limits after receiving the reply and preserves `is_error`. With an output hook, dispatch filters the full output before limiting. Persistence retains its absolute deadline, including any per-tool timeout or deadline set with `ctx:set_deadline`. After a cancel, [output hooks have 2 seconds](/docs/hooks/#rules) to filter it. An output that they have not filtered by then, or by the deadline, is not saved. The body is saved without trailing newlines or the protected trailer. A started worker retains its owned text, options, and store even when its caller is dropped; session cleanup closes the store before removing its files.
@@ -10435,6 +10435,13 @@ return M
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
+-- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
+ToolView.BODY_CHROME_COLS = 6
+
+-- The narrowest a body is drawn, however small the terminal.
+ToolView.MIN_BODY_COLS = 20
+
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.
 function ToolView.line_nr_fmt(max_line_nr)
@@ -10464,6 +10471,19 @@ function ToolView:append_text(text)
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
 
+-- Shows {text} as plain lines at once and swaps in its Markdown rendering
+-- from a background task, then calls {opts.on_rendered} so a caller that
+-- draws the view into a buf of its own redraws. Rendering hops to the
+-- highlight thread, which a busy machine can make slow, so a tool call must
+-- never wait on it. An {opts.prefix} span starts every line, narrowing the
+-- wrap width to fit it. Only the source lines the view keeps are rendered,
+-- and the rest count as omitted. Returns false when {text} is empty.
+function ToolView:set_markdown(text, opts)
+
+-- Shows {content} of the file at {path}: Markdown rendered, anything else
+-- highlighted with line numbers. Returns false when {content} is empty.
+function ToolView:set_document(content, path)
+
 -- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
 -- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
 -- that highlighted row {i} replaces and the new line, or nil to leave it;
@@ -10475,6 +10495,10 @@ function ToolView:highlight(text, ext, line_for, hl_opts)
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
 -- prints its notice first and shifts them.
 function ToolView:visible_count()
+
+-- The one hidden line, if the view kept it. Lines past the expansion cap, or
+-- omitted from the source, are not kept, and a notice tells of them instead.
+function ToolView:single_hidden_line()
 function ToolView:toggle()
 function ToolView:flush()
 function ToolView:update_line(all_idx, line)
