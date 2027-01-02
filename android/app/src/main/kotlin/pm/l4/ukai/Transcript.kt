@@ -1,9 +1,11 @@
 package pm.l4.ukai
 
 import net.ln4.ukai.core.Item
+import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.ToolState
 
 private const val FEWEST_FOLDED = 2
+private const val THOUGHT_LINES = 3
 
 /** The items from [first] on. The core has the ones before, and shows them when it is asked to. */
 data class Conversation(val first: Int = 0, val items: List<Item> = emptyList()) {
@@ -73,3 +75,12 @@ data class Follow(val isFollowing: Boolean = true, val hasNews: Boolean = false)
 
     fun grew(): Follow = if (isFollowing) this else copy(hasNews = true)
 }
+
+/** A thought that is being written: who thinks it, once a plugin names them, over its last lines. */
+data class ThoughtSoFar(val thinker: String?, val lines: String)
+
+val Live.thought
+    get() = ThoughtSoFar(
+        thinker,
+        thinking.trim().replace("**", "").lines().filter(String::isNotBlank).takeLast(THOUGHT_LINES).joinToString("\n"),
+    )

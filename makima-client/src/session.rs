@@ -1407,7 +1407,7 @@ impl Session {
             journal.name(&agent, &described.name);
             self.calls.described(described);
         }
-        self.lives.happened(turn.out, &agent, &happened);
+        self.lives.happened(turn.out, journal, &agent, &happened);
         self.setups.happened(&agent, &happened.event);
         let change = journal.happened(&agent, &happened.event);
         self.calls.recorded(&change);

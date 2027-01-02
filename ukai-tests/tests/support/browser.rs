@@ -44,6 +44,8 @@ const PICTURES_ENV: &str = "MAKIMA_TEST_PICTURES";
 pub enum Screen {
     Desktop,
     Phone,
+    /// A window with little height, as a browser of a phone on its side has.
+    Low,
 }
 
 fn program() -> PathBuf {
@@ -135,6 +137,7 @@ impl Browser {
             answers: Mutex::default(),
             complaints: Mutex::default(),
             last_id: AtomicU64::new(0),
+            documents: AtomicU64::new(0),
         });
         let hears = Arc::clone(&wire);
         thread::spawn(move || smol::block_on(hears.hear(receiver)));
@@ -152,6 +155,7 @@ impl Browser {
         let (width, height, mobile) = match screen {
             Screen::Desktop => (1280, 800, false),
             Screen::Phone => (390, 844, true),
+            Screen::Low => (844, 390, false),
         };
         let metrics = json!({
             "width": width, "height": height, "mobile": mobile,
@@ -162,7 +166,9 @@ impl Browser {
             let touch = json!({ "enabled": true, "maxTouchPoints": 5 });
             page.call("Emulation.setTouchEmulationEnabled", &touch);
         }
-        page.call("Page.navigate", &json!({ "url": url }));
+        page.loads_anew(|| {
+            page.call("Page.navigate", &json!({ "url": url }));
+        });
         page
     }
 }
@@ -173,6 +179,8 @@ struct Wire {
     /// Errors of the page and what its policy blocked.
     complaints: Mutex<Vec<String>>,
     last_id: AtomicU64,
+    /// How many documents the page had.
+    documents: AtomicU64,
 }
 
 impl Wire {
@@ -190,6 +198,9 @@ impl Wire {
                 continue;
             }
             let params = &message["params"];
+            if message["method"] == "Page.frameNavigated" && params["frame"]["parentId"].is_null() {
+                self.documents.fetch_add(1, Ordering::AcqRel);
+            }
             let complaint = match message["method"].as_str() {
                 Some("Runtime.exceptionThrown") => Some(params["exceptionDetails"].to_string()),
                 Some("Log.entryAdded") if params["entry"]["level"] == "error" => {
@@ -352,8 +363,36 @@ impl Page {
         self.call("DOM.setFileInputFiles", &files);
     }
 
+    /// The file chooser that the page opens shows no dialog, and stays open until files are given
+    /// with [`Self::attach`].
+    pub fn intercept_file_chooser(&self) {
+        self.call(
+            "Page.setInterceptFileChooserDialog",
+            &json!({ "enabled": true }),
+        );
+    }
+
     pub fn reload(&self) {
-        self.call("Page.reload", &json!({}));
+        self.loads_anew(|| {
+            self.call("Page.reload", &json!({}));
+        });
+    }
+
+    /// Runs `expression`, after which the page loads anew.
+    pub fn eval_and_load(&self, expression: &str) {
+        self.loads_anew(|| {
+            self.eval(expression);
+        });
+    }
+
+    /// Waits until `navigate` brought another document. What is asked of a page while it goes
+    /// gets no answer.
+    fn loads_anew(&self, navigate: impl FnOnce()) {
+        let before = self.wire.documents.load(Ordering::Acquire);
+        navigate();
+        self.wait("another document", || {
+            (self.wire.documents.load(Ordering::Acquire) > before).then_some(())
+        });
     }
 
     pub fn complaints(&self) -> Vec<String> {

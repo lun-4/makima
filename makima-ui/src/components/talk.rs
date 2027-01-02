@@ -1601,4 +1601,31 @@ mod tests {
         assert_eq!(panel.streaming_text.prefix(), &chip_prefix(WRITER));
         assert_eq!(panel.streaming_thinking.prefix(), &label_prefix(THINKER));
     }
+
+    /// Until its record comes, what was written before a call stands as a row of its own.
+    #[test]
+    fn what_was_written_before_a_call_keeps_the_name_of_its_writer() {
+        const WRITER: &str = "writes";
+        const THINKER: &str = "thinks";
+        let mut talk = talk().with_coming_rows();
+        let named = |live: Live| Live {
+            writer: Some(WRITER.to_owned()),
+            thinker: Some(THINKER.to_owned()),
+            ..live
+        };
+        talk.live(&named(writes("", "why", false)));
+        talk.live(&named(writes("so", "", false)));
+        talk.live(&named(Live {
+            coming: vec!["bash".to_owned()],
+            ..Live::default()
+        }));
+        let labels: Vec<_> = talk.panel.messages()[2..4]
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            [Some(label_prefix(THINKER)), Some(chip_prefix(WRITER))]
+        );
+    }
 }

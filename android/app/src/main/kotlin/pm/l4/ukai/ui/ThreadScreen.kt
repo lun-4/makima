@@ -78,6 +78,7 @@ import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.ToolState
 import pm.l4.ukai.Client
+import pm.l4.ukai.Cover
 import pm.l4.ukai.Follow
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Row as Line
@@ -86,12 +87,12 @@ import pm.l4.ukai.lostWords
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.rows
 import pm.l4.ukai.shownTitle
+import pm.l4.ukai.thought
 
 private const val ASK_SHARE = 0.32f
 private const val WAITING_SHARE = 0.26f
 private const val WAITING_LINES = 2
 private const val RUNNING_LINES = 3
-private const val THOUGHT_LINES = 3
 /** The items before these are fetched while the reader is so near. */
 private const val NEAR_LINES = 8
 /** Beyond the end of any item. The list stops at its own end, but only if the item itself is there. */
@@ -102,7 +103,10 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
     val info = client.world?.threads?.find { it.id == thread.id }
     // Out here, as an ask takes the place of the composer while the user picks.
     val files = LocalContext.current.contentResolver
-    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
+    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) {
+        thread.cover(Cover.PICKER, isCovered = false)
+        client.attach(thread, files, it)
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Look.colors.background).statusBarsPadding()) {
         val tallestAsk = maxHeight * ASK_SHARE
         val tallestWaiting = maxHeight * WAITING_SHARE
@@ -119,7 +123,10 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
             Agents(thread)
             key(thread.agent) { Transcript(thread, Modifier.weight(1f)) }
             Waiting(thread, maxHeight = tallestWaiting)
-            Bottom(client, thread, info, tallestAsk) { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
+            Bottom(client, thread, info, tallestAsk) {
+                picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+                thread.cover(Cover.PICKER, isCovered = true)
+            }
         }
     }
 }
@@ -456,13 +463,13 @@ private fun Waiting(thread: OpenThread, maxHeight: Dp) {
 
 @Composable
 private fun LiveThought(live: Live) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.padding(top = 6.dp)) { Alive(8.dp) }
-        Text(
-            live.thinking.trim().replace("**", "").lines().filter(String::isNotBlank).takeLast(THOUGHT_LINES).joinToString("\n"),
-            style = Look.small.copy(fontStyle = FontStyle.Italic),
-            color = Look.colors.dim,
-        )
+    val (thinker, lines) = live.thought
+    Column {
+        thinker?.let { Text(it, style = Look.label, color = Look.colors.dim) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.padding(top = 6.dp)) { Alive(8.dp) }
+            Text(lines, style = Look.small.copy(fontStyle = FontStyle.Italic), color = Look.colors.dim)
+        }
     }
 }
 

@@ -180,7 +180,8 @@ mod tests {
         fn writes(&mut self, agent: &str, text: &str) {
             let event = json!({ "event": { "type": "text_delta", "text": text } });
             let happened: Happened = from_str(&event.to_string()).unwrap();
-            self.lives.happened(&mut Out::default(), agent, &happened);
+            self.lives
+                .happened(&mut Out::default(), &self.journal, agent, &happened);
         }
 
         fn step(&mut self) -> Vec<(String, SessionPart)> {
