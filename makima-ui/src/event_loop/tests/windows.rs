@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use strum::VariantArray;
 use test_case::test_case;
 
-use super::bars::{draw_sized, load_builtins, publish, row};
+use super::bars::{covered, draw_sized, load_builtins, publish, row};
 use super::input_history::{run_until, send_elsewhere};
 use super::views::spawn_child_chat;
 use super::*;
@@ -21,7 +21,13 @@ use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
 use crate::model_facts::ModelFacts;
 
-const PLUGINS: [&str; 6] = ["btw", "context", "history", "sessions", "thinking", "usage"];
+const DIAGRAM_REPLY: &str = "Like this:\n```mermaid\ngraph LR\n  one --> two\n```";
+const DRAWN_EDGE: &str = "│ one ├──▶│ two │";
+const GANTT_REPLY: &str = "Like this:\n```mermaid\ngantt\n  title launch plan\n```";
+const GANTT_LINE: &str = "title launch plan";
+const PLUGINS: [&str; 7] = [
+    "btw", "context", "diagram", "history", "sessions", "thinking", "usage",
+];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -184,6 +190,15 @@ fn window_rect(app: &mut App, (width, height): (u16, u16)) -> Option<Rect> {
     app.screen.pointer.hits.modal().map(|(_, rect)| rect)
 }
 
+/// Whether the window in front has {text}, and not only the rows beside it.
+fn window_shows(app: &mut App, text: &str) -> bool {
+    let screen = draw_sized(app, TALL.0, TALL.1);
+    app.screen.pointer.hits.modal().is_some_and(|(_, window)| {
+        (window.y..window.bottom())
+            .any(|y| covered(&screen, Rect::new(window.x, y, window.width, 1)).contains(text))
+    })
+}
+
 fn shows(app: &mut App, text: &str) -> bool {
     let screen = draw_sized(app, TALL.0, TALL.1);
     app.screen.pointer.hits.modal().is_some_and(|(_, window)| {
@@ -205,6 +220,14 @@ pub(super) fn click(event_loop: &mut EventLoop<'_>, x: u16, y: u16) {
 /// Runs {test} on a session with a few prompts and the plugins that open
 /// windows.
 fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Receiver<UiAction>)) {
+    with_reply(DIAGRAM_REPLY, test);
+}
+
+/// Like [`with_windows`], with {reply} as the last message.
+fn with_reply(
+    reply: &str,
+    test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Receiver<UiAction>),
+) {
     let mut harness = RuntimeHarness::new();
     load_builtins(&mut harness, &PLUGINS);
     let loopback = harness.connect_loopback();
@@ -218,6 +241,11 @@ fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Recei
                 send_elsewhere(&harness.ctx().storage, &prompt);
                 session.push_message(Message::user(prompt));
             }
+            session.push_message(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: reply.into() }],
+                ..Default::default()
+            });
             harness.runtime(session)
         },
         |event_loop, host| {
@@ -341,6 +369,17 @@ fn dialogs_fit_their_content() {
             }
             app.close_all_overlays();
         }
+    });
+}
+
+#[test_case(DIAGRAM_REPLY, DRAWN_EDGE ; "a_flowchart_is_drawn")]
+#[test_case(GANTT_REPLY, GANTT_LINE ; "a_gantt_shows_its_source")]
+fn the_diagram_of_a_reply_is_in_its_window(reply: &str, expected: &str) {
+    with_reply(reply, |event_loop, _, plugin_actions| {
+        slash(event_loop, "/diagram");
+        run_until(event_loop, plugin_actions, |app| {
+            window_shows(app, expected)
+        });
     });
 }
 

@@ -9,7 +9,7 @@ use makima_agent::AgentConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_config::{StorageConfig, UiConfig};
-use makima_domain::{LockExt, ModelPolicy};
+use makima_domain::LockExt;
 use makima_lua::{Frontend, LuaPort, SessionElsewhere, UiAction, tty_size};
 use makima_providers::ModelId;
 use makima_storage::store::StoreStatus;
@@ -46,7 +46,6 @@ pub struct WorkerSetup {
     pub ui_config: UiConfig,
     pub input_history_size: usize,
     pub env: ClientEnv,
-    pub model_policy: ModelPolicy,
     pub trust_question: Option<TrustQuestion>,
     pub needs_login: bool,
     pub notice: Option<String>,
@@ -65,7 +64,6 @@ impl WorkerSetup {
             ui_config: ui_config_elsewhere(),
             input_history_size: StorageConfig::default().input_history_size,
             env: ClientEnv::of_global_file(),
-            model_policy: ModelPolicy::default(),
             trust_question: None,
             needs_login: false,
             notice: None,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::components::SessionReplacementKind;
+use makima_domain::ModelPolicy;
 use makima_storage::sessions::{context_events_read, load_jsonl};
 use test_case::test_case;
 

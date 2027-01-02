@@ -13,7 +13,7 @@ use makima_protocol::ui::Asker;
 use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
-use strum::{EnumString, VariantNames};
+use strum::{EnumString, IntoStaticStr, VariantNames};
 
 use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
@@ -588,7 +588,7 @@ pub struct WinView {
 
 /// Lua sees these through `makima.ui.action` as the snake_case variant
 /// names, so renaming a variant breaks user configs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, VariantNames)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, IntoStaticStr, VariantNames)]
 #[strum(serialize_all = "snake_case")]
 pub enum BuiltinAction {
     FilePicker,
@@ -611,6 +611,20 @@ pub enum BuiltinAction {
     ResumeAutoScroll,
     HistoryPrev,
     HistoryNext,
+    MoveToBackground,
+    ScrollHalfUp,
+    ScrollHalfDown,
+    ScrollTop,
+    DeferInput,
+    ToggleMode,
+    CopyPrompt,
+    CutPrompt,
+    DeleteWord,
+    KillLine,
+    LineStart,
+    LineEnd,
+    Undo,
+    PasteImage,
 }
 
 /// `OpenWin`, `OpenListPicker` and `Builtin` act in the session of their

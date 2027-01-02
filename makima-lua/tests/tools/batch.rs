@@ -46,6 +46,10 @@ const SPIN_TOOL: &str = "spin";
 /// child tool mid-request. It only has to outlast the cancel that follows its
 /// start, and stay well inside the host's 5s abandon window.
 const PARK_SECS: f32 = 2.0;
+/// How often a child told to park until a file exists looks for it.
+const RELEASE_POLL_SECS: f32 = 0.05;
+/// The file the test creates to end the park of such a child.
+const RELEASE_FILE: &str = "released";
 /// Ends a batch while its `parkjob` child still parks.
 const SHORT_DEADLINE: Duration = Duration::from_millis(200);
 /// Deliberately generous: no assertion here is a race against the clock,
@@ -62,6 +66,15 @@ const STUB_PRELUDE: &str = r#"
 recorder = { calls = {}, refused = {} }
 local sem = makima.async.semaphore(1)
 local held = sem:acquire()
+
+-- Sleeps, or with `release` waits until that file exists, so that a test
+-- ends the park when it wants rather than against the clock.
+local function park_command(input)
+  if input.release then
+    return "while [ ! -e '" .. input.release .. "' ]; do sleep @RELEASE_POLL_SECS@; done"
+  end
+  return "sleep @PARK_SECS@"
+end
 
 makima.agent.call_tool = function(ctx, name, input, opts)
   recorder.calls[#recorder.calls + 1] = { tool = name, params = input }
@@ -81,12 +94,12 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     -- Parks in an await that ignores the token, like a real child tool
     -- waiting on a request.
     makima.notify("@STARTED@" .. name)
-    makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
+    makima.fn.jobwait(assert(makima.fn.jobstart(park_command(input))))
     return "@PARKJOB_OUTPUT@"
   elseif name == "partial" then
     -- Parks past the sweep, then comes back with more than "cancelled".
     makima.notify("@STARTED@" .. name)
-    makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
+    makima.fn.jobwait(assert(makima.fn.jobstart(park_command(input))))
     return nil, "@PARTIAL_ERR@"
   elseif name == "cut" then
     -- Comes back once the cancel reaches it, as bash does.
@@ -132,7 +145,8 @@ fn load_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
         .replace("@STARTED@", STARTED)
         .replace("@PARKJOB_OUTPUT@", PARKJOB_OUTPUT)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
-        .replace("@PARK_SECS@", &PARK_SECS.to_string());
+        .replace("@PARK_SECS@", &PARK_SECS.to_string())
+        .replace("@RELEASE_POLL_SECS@", &RELEASE_POLL_SECS.to_string());
     host.load_source("batch_policy", &format!("{prelude}\n{BATCH_PLUGIN_SRC}"))
         .unwrap();
     (reg, host)
@@ -310,18 +324,24 @@ fn start_batch(tool_calls: Value) -> RunningBatch {
 
 /// Children that already finished keep their own status and output. One whose
 /// call ends after the sweep trades the placeholder for how it ended: the model
-/// must not read "cancelled" about work that was done.
+/// must not read "cancelled" about work that was done. The parked ones end
+/// when the test says, well inside the host's abandon window however busy
+/// the machine is.
 #[test]
 fn cancel_mid_flight_reports_every_call_as_it_ended() {
+    let folder = tempfile::tempdir().unwrap();
+    let release = folder.path().join(RELEASE_FILE);
+    let parked = json!({ "release": release });
     let batch = start_batch(json!([
         { "tool": OK_TOOL, "parameters": { "tag": "a" } },
-        { "tool": PARKJOB_TOOL, "parameters": {} },
-        { "tool": PARTIAL_TOOL, "parameters": {} },
+        { "tool": PARKJOB_TOOL, "parameters": parked },
+        { "tool": PARTIAL_TOOL, "parameters": parked },
         { "tool": BOOM_TOOL, "parameters": {} },
     ]));
     batch.wait_for(&[PARKJOB_TOOL, PARTIAL_TOOL]);
 
     batch.trigger.cancel();
+    std::fs::write(&release, "").unwrap();
 
     let expected = format!(
         "{}{}{}{}{}",

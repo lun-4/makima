@@ -13,7 +13,7 @@ use super::gate::{
 };
 use super::hooks::run_pre_tool_call_hook;
 use super::plugins::{PluginMap, PluginOwner};
-use super::request::Request;
+use super::request::{Request, reply_to};
 use super::restore::RestoreReply;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, KillReason, SPAWN_QUEUE_NOT_INIT, TaskCell, TaskHandle,
@@ -26,6 +26,7 @@ use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
 use super::watchdog::INTERRUPT_CANCELLED_MSG;
 use super::worker::{LuaThread, SpawnConfig, spawn, splash_frame};
 use super::*;
+use crate::UiAction;
 use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 #[cfg(unix)]
@@ -33,6 +34,7 @@ use crate::api::r#fn::JobCommand;
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
 use crate::api::tool::{ToolCallReply, ToolKeys};
 use crate::api::ui::buf::{BufHandle, BufferStore, click_fn};
+use crate::api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
@@ -65,7 +67,8 @@ use makima_commands::{
     CompletionError, CompletionItem, ProducerPrecedence, Registration, TargetCapabilities,
 };
 use makima_config::Shell;
-use makima_domain::LockExt;
+use makima_domain::{LockExt, ModelId, ModelSelection, ModelSettings};
+use makima_providers::ModelReport;
 use mlua::{FromLua, Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue, WeakLua};
 #[cfg(unix)]
 use rustix::process::{Pid, test_kill_process_group};
@@ -2649,6 +2652,60 @@ fn spawn_async_task_runs_and_decrements_gate() {
         }
         panic!("gate count never reached 0 after draining");
     }));
+}
+
+/// Restoring a long session can hold every slot of the gate, and the names of messages go past it.
+#[test]
+fn a_message_label_is_answered_while_the_gate_is_full() {
+    const LABEL: &str = "m-1";
+    const FULL: &str = "every slot is held";
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = empty_runtime(Arc::new(ToolRegistry::new()), directory.path());
+    let source = format!(
+        r#"
+        held, released = 0, false
+        for _ = 1, {MAX_INFLIGHT_TOOLS} do
+          makima.defer_fn(function()
+            held = held + 1
+            if held == {MAX_INFLIGHT_TOOLS} then makima.notify("{FULL}") end
+            while not released do makima.async.sleep(1) end
+          end, 0)
+        end
+        makima.ui.set_assistant_label(function()
+          released = true
+          return "{LABEL}"
+        end)"#
+    );
+    load_plugin(&runtime, "holds", source);
+    loop {
+        let action = runtime.ui_action_rx.recv_timeout(HANG_GUARD).unwrap();
+        if matches!(action, UiAction::Notice { text, .. } if text == FULL) {
+            break;
+        }
+    }
+    let (reply, label) = flume::bounded(1);
+    let ctx = MessageLabelContext {
+        agent: MessageLabelAgent {
+            id: AgentId::generate(),
+            name: None,
+            parent: None,
+        },
+        model: ModelReport::Unresolved(ModelSelection {
+            model: ModelId::new("p", LABEL),
+            settings: ModelSettings::default(),
+        }),
+        mode: "build".into(),
+        generation: 1,
+    };
+    runtime.lanes.post(Request::MessageLabel {
+        label: MessageLabel::Assistant,
+        ctx: Box::new(ctx),
+        reply: reply_to(reply),
+    });
+    assert_eq!(
+        label.recv_timeout(HANG_GUARD).unwrap().as_deref(),
+        Some(LABEL)
+    );
 }
 
 #[test]

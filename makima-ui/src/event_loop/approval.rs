@@ -112,7 +112,6 @@ impl SessionRuntime {
             path,
             content,
             prompt,
-            model,
         } = started;
         let target = pending.target;
         self.app.follow_saved();
@@ -124,7 +123,6 @@ impl SessionRuntime {
             self.reset_run_notifications();
             self.app
                 .record_plan_implementation(run, content, path, prompt);
-            self.app.record_recent_model(&model);
         } else if let Some(chat) = self
             .app
             .chats

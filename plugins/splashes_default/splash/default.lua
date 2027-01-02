@@ -20,21 +20,46 @@ local TAGLINE = "less context, more control"
 local LOGO_DELAY = 0.2
 local LOGO_RAMP = 0.8
 
-local HELP = {
-  { "Ctrl+H", true },
-  { " help", false },
-  { " · ", false },
+-- Keys are read from the keymap, so a tip names the key the user bound, and
+-- one whose action has no key is left out.
+local HELP_ACTION = "help"
+local HELP_TAIL = {
   { "/help", true },
   { " in chat", false },
 }
-local TIPS = {
-  { "Ctrl+S", "to grab file paths with fuzzy search" },
-  { "Ctrl+X", "to see what your subagents are up to" },
-  { "Ctrl+F", "to find things in the conversation" },
+local KEY_TIPS = {
+  { "file_picker", "to grab file paths with fuzzy search" },
+  { "tasks", "to see what your subagents are up to" },
+  { "search", "to find things in the conversation" },
+}
+local COMMAND_TIPS = {
   { "/btw", "to ask something without interrupting the session" },
   { "/memory", "to view, edit, and delete persistent notes" },
   { "/cd", "to switch to a different directory" },
 }
+
+local HELP, TIPS
+local function read_keys()
+  HELP = {}
+  local help_key = makima.keymap.chord(HELP_ACTION)
+  if help_key then
+    HELP = { { help_key, true }, { " help", false }, { " · ", false } }
+  end
+  for _, seg in ipairs(HELP_TAIL) do
+    HELP[#HELP + 1] = seg
+  end
+  TIPS = {}
+  for _, tip in ipairs(KEY_TIPS) do
+    local key = makima.keymap.chord(tip[1])
+    if key then
+      TIPS[#TIPS + 1] = { key, tip[2] }
+    end
+  end
+  for _, tip in ipairs(COMMAND_TIPS) do
+    TIPS[#TIPS + 1] = tip
+  end
+end
+read_keys()
 
 local function theme_rgb(name)
   local c = makima.ui.theme_color(name)
@@ -218,6 +243,7 @@ end
 local tip_idx = 1
 makima.api.create_autocmd("SplashShown", {
   callback = function()
+    read_keys()
     tip_idx = math.random(1, #TIPS)
   end,
 })

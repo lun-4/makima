@@ -1,6 +1,6 @@
 use makima_agent::AgentId;
 use makima_agent::manager::AgentIncarnation;
-use makima_domain::{ModelId, ModelSelectionPatch};
+use makima_domain::ModelSelectionPatch;
 use makima_lua::{ConfigureChange, Configured, SaveDefaults};
 
 use crate::app::{App, Notice};
@@ -13,10 +13,6 @@ use super::{EventLoop, InternalEvent, SessionRuntime};
 /// (a permission prompt, a question) the wait is circular. The loop keeps
 /// rendering, and the follow-up work named here runs when the answer comes.
 pub(super) enum SessionOpKind {
-    /// The model the root was switched to.
-    ModelChanged {
-        model: ModelId,
-    },
     /// Nothing to tell unless it failed.
     ProviderRefreshed,
     YoloSet,
@@ -91,9 +87,6 @@ impl EventLoop<'_> {
         };
         let runtime = &mut self.sessions[idx];
         match (kind, result) {
-            (SessionOpKind::ModelChanged { model }, Ok(_)) => {
-                runtime.app.record_recent_model(&model);
-            }
             (SessionOpKind::ProviderRefreshed, Ok(_)) => {}
             (SessionOpKind::YoloSet, Ok(configured)) => {
                 if let Some(enabled) = configured.enabled {
@@ -102,8 +95,7 @@ impl EventLoop<'_> {
             }
             (SessionOpKind::ModeChanged, Ok(_)) => runtime.settle_plan_approval(),
             (
-                SessionOpKind::ModelChanged { .. }
-                | SessionOpKind::ProviderRefreshed
+                SessionOpKind::ProviderRefreshed
                 | SessionOpKind::YoloSet
                 | SessionOpKind::ModeChanged,
                 Err(error),
@@ -123,26 +115,13 @@ impl EventLoop<'_> {
     ) {
         let runtime = &mut self.sessions[idx];
         let generation = runtime.generation;
-        let root = runtime.handles.root;
-        let root_model = selection.model_id().filter(|_| {
-            target
-                .as_ref()
-                .is_some_and(|target| target.agent_id == root)
-        });
         let internal_tx = self.internal_tx.clone();
         let tell = move |_: &mut App, result: Result<Configured, String>| {
-            let tell = |kind, result| {
-                let _ = internal_tx.send(InternalEvent::SessionOp {
-                    runtime: generation,
-                    kind,
-                    result,
-                });
-            };
-            if let (Ok(configured), Some(model)) = (&result, root_model) {
-                let kind = SessionOpKind::ModelChanged { model };
-                tell(kind, Ok(configured.clone()));
-            }
-            tell(SessionOpKind::ProviderRefreshed, result);
+            let _ = internal_tx.send(InternalEvent::SessionOp {
+                runtime: generation,
+                kind: SessionOpKind::ProviderRefreshed,
+                result,
+            });
         };
         let Some(target) = target else {
             return tell(&mut runtime.app, Err(CLOSED_TARGET_ERR.to_owned()));

@@ -13,6 +13,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Tag, TagEnd};
 
 use crate::mask::mask;
+use crate::nested::{Nested, holds_document};
 use crate::parse::{ESCAPED_PIPE, code_in_span, events, has_url, link_target, parse};
 use crate::render::{Line, Source, rendered_text};
 use crate::{Block, InlineLine, InlineSpan, Row, SpanKind, code_lines, split_fence};
@@ -87,24 +88,8 @@ impl Selection {
     /// `text` is what the drawn lines were rendered from.
     pub fn copy(&self, text: &str) -> String {
         let text = rendered_text(text);
-        let blocks = parse(text);
-        let copier = Copier {
-            text,
-            range: self.range.clone(),
-            formatting: formatting(text),
-        };
-        let mut context = copier.selected(&blocks);
-        let mut depth = 0;
-        while depth < self.max_depth
-            && let [Block::Quote(inner) | Block::Item { blocks: inner, .. }] = context
-        {
-            context = copier.selected(inner);
-            depth += 1;
-        }
-        let lines = (depth < self.max_depth)
-            .then(|| copier.inside_block(context))
-            .flatten();
-        lines.unwrap_or_else(|| copier.blocks(context)).join("\n")
+        let copier = Copier::new(text, self.range.clone(), 0);
+        copier.copy(&parse(text), self.max_depth).join("\n")
     }
 }
 
@@ -171,9 +156,59 @@ struct Copier<'a> {
     /// The selected source.
     range: Range<usize>,
     formatting: Vec<Formatting>,
+    /// How many documents in code blocks are around `text`.
+    documents: usize,
 }
 
-impl Copier<'_> {
+impl<'a> Copier<'a> {
+    fn new(text: &'a str, range: Range<usize>, documents: usize) -> Self {
+        Self {
+            text,
+            range,
+            formatting: formatting(text),
+            documents,
+        }
+    }
+
+    /// The copier of the Markdown in a code block.
+    fn nested<'b>(&self, nested: &'b Nested) -> Copier<'b> {
+        let range = nested.inner_range(&self.range);
+        Copier::new(&nested.text, range, self.documents + 1)
+    }
+
+    fn holds_document(&self, fence: &Range<usize>) -> bool {
+        holds_document(&self.text[fence.clone()], self.documents)
+    }
+
+    /// The context can be `max_depth` containers deep.
+    fn copy(&self, blocks: &[Block], max_depth: usize) -> Vec<String> {
+        let mut context = self.selected(blocks);
+        let mut depth = 0;
+        while depth < max_depth {
+            match context {
+                [Block::Quote(inner) | Block::Item { blocks: inner, .. }] => {
+                    context = self.selected(inner);
+                    depth += 1;
+                }
+                [
+                    Block::Code {
+                        fence: Some(fence),
+                        code,
+                    },
+                ] if self.holds_document(fence) => {
+                    let nested = Nested::new(self.text, code);
+                    let blocks = parse(&nested.text);
+                    return self.nested(&nested).copy(&blocks, max_depth - depth - 1);
+                }
+                _ => break,
+            }
+        }
+        let lines = (depth < max_depth)
+            .then(|| self.inside_block(context))
+            .flatten();
+        lines.unwrap_or_else(|| self.blocks(context))
+    }
+
     fn is_selected(&self, range: &Range<usize>) -> bool {
         range.start < self.range.end && self.range.start < range.end
     }
@@ -235,13 +270,20 @@ impl Copier<'_> {
             match run {
                 [Block::Rule(range)] => lines.push(self.text[range.clone()].trim_end().to_owned()),
                 [Block::Code { fence, code }] => {
-                    let code = self.code(code);
-                    let Some(fence) = fence.clone().map(|fence| &self.text[fence]) else {
+                    let Some(fence) = fence.clone() else {
+                        let code = self.code(code);
                         lines.extend(code.iter().map(|line| format!("{CODE_INDENT}{line}")));
                         continue;
                     };
+                    let holds_document = self.holds_document(&fence);
+                    let fence = &self.text[fence];
                     lines.push(fence.to_owned());
-                    lines.extend(code);
+                    if holds_document {
+                        let nested = Nested::new(self.text, code);
+                        lines.extend(self.nested(&nested).blocks(&parse(&nested.text)));
+                    } else {
+                        lines.extend(self.code(code));
+                    }
                     lines.push(split_fence(fence).0.to_owned());
                 }
                 [
@@ -549,6 +591,27 @@ mod tests {
         assert_eq!(copy_drawn(markdown, 12, selected), expected);
     }
 
+    const NESTED: &str = "a\n\n```md\n# B **c**\n\nd `e` f\n- g\n```";
+    #[test_case(NESTED, "c", "**c**"; "bold")]
+    #[test_case(NESTED, "B c", "B **c**"; "heading_text")]
+    #[test_case(NESTED, "d e f", "d `e` f"; "code_span_and_text")]
+    #[test_case(NESTED, "e", "e"; "code_span")]
+    #[test_case(NESTED, "• g", "- g"; "item_from_its_bullet")]
+    #[test_case(NESTED, "f\n│ • g", "f\n- g"; "text_and_item")]
+    #[test_case(NESTED, "a\n\n│ B", "a\n\n```md\n# B\n```"; "text_and_document")]
+    #[test_case("```md\none two three\n```", "two\n│ three", "two three"; "wrapped_text")]
+    #[test_case("- x\n  ```md\n  **y** z\n  ```", "y z", "**y** z"; "in_a_list")]
+    fn copied_nested_markdown(markdown: &str, selected: &str, expected: &str) {
+        assert_eq!(copy_drawn(markdown, 12, selected), expected);
+    }
+
+    #[test]
+    fn a_long_run_of_markdown_fences_keeps_the_stack() {
+        const FENCES: usize = 5_000;
+        let markdown = format!("{}x", "```md\n".repeat(FENCES));
+        assert_eq!(copy_drawn(&markdown, NO_WRAP, "x"), "x");
+    }
+
     const TABLE: &str = "| a | b |\n|:--|---|\n| c | `d\\|e` f |\n| g | h |\ni";
     #[test_case("d|e f", "`d|e` f"; "cell")]
     #[test_case("d|e", "d|e"; "code_in_a_cell")]
@@ -564,6 +627,7 @@ mod tests {
         "Ab: **cd** `ef`.\ng *h*\n\n- i\n- **j** k\n\n  l\n  - [ ] m\n- n \\*o\\*\n\np",
         "## A `b` *c*\n\n1. d\n   ```\n   e;\n\n     f\n   ```\n2. g\n\n> h\n> - i\n>\n> **j\n> k** l\n\nm",
         "a <e> **`f` g** _h_ i~~j~~<br>k\n\n    l\n\n    m\n\n***n** o* \\_p_ q",
+        "a **b**\n\n````md\nc **d** `e`\n\n- f\n  > *g*\n\n```\nh\n```\n````\n\ni",
     ];
     /// Here, the header of a table and the URL of a link are copied without being selected.
     const TABLES_AND_LINKS: &[&str] = &[
@@ -715,10 +779,12 @@ mod tests {
         });
     }
 
-    #[test]
-    fn random_selections_lose_and_add_no_word() {
+    #[test_case(|text| text.to_owned(); "as_they_are")]
+    #[test_case(|text| format!("````md\n{text}\n````"); "in_a_markdown_block")]
+    fn random_selections_lose_and_add_no_word(document: fn(&str) -> String) {
         let mut rng = fastrand::Rng::with_seed(0xC0FFEE);
         for (text, words) in random_documents() {
+            let text = document(&text);
             let lines = Renderer::unwrapped().render(&text, NO_WRAP);
             let drawn = drawn(&lines);
             let mut place = || {

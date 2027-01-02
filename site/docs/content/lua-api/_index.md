@@ -516,7 +516,7 @@ only in compact mode so Python and other code callers get complete text.
   - `mutable_path` (`string|function`) Schema field name (type: string) for the primary path the tool writes, or `function(input, ctx)` returning the resolved target path (nil when the call does not mutate). `ctx.cwd` is the invocation session's working directory. When dispatched through the agent, tools declaring a `mutable_path` participate in same-process per-path mutation serialization: concurrent calls mutating the same normalized path run in non-overlapping order. Recursive same-path reentry from inside a locked mutable tool is unsupported and fails with `same-path mutation is already in progress`.
   - `start_annotation` (`string|table`) Schema field used to annotate the start header with a count (string) or timeout (`{ field, kind="timeout" }`).
 
-  The handler can bound its model-facing output by returning `output_limits` with `llm_output`, or by passing the same reply table to `ctx:finish(reply)`. Options are `preview` ("head" or "head_tail"), `trailer` (a line that always comes last and is never cut), `lines_clipped` (the text already has long lines cut), and `max_lines` / `max_bytes` (per-tool limits; zero returns metadata only). The fixed output label is "output". Limits require plain-text `llm_output` and cannot be combined with markdown, image, diff, `state`, or `instructions` fields. Trailing newlines are removed before limiting, hashing, and saving. Longer output is saved to the session's offload store and replaced by a preview and footer; without a store it is cut instead.
+  The handler can bound its model-facing output by returning `output_limits` with `llm_output`, or by passing the same reply table to `ctx:finish(reply)`. Options are `preview` ("head" or "head_tail"), `trailer` (a line that always comes last and is never cut), `lines_clipped` (the text already has long lines cut), and `max_lines` / `max_bytes` (per-tool limits; zero returns metadata only). The fixed output label is "output". Limits require plain-text `llm_output` and cannot be combined with markdown, image, diff, or `instructions` fields. `state` is kept as it is, for `restore`. Trailing newlines are removed before limiting, hashing, and saving. Longer output is saved to the session's offload store and replaced by a preview and footer; without a store it is cut instead.
 
 
   Job exit and cancellation hooks are synchronous callbacks and cannot yield, so pass the reply table with `output_limits` to `ctx:finish(reply)`. The host applies limits after receiving the reply and preserves `is_error`. With an output hook, dispatch filters the full output before limiting. Persistence retains its absolute deadline, including any per-tool timeout or deadline set with `ctx:set_deadline`. After a cancel, [output hooks have 2 seconds](/docs/hooks/#rules) to filter it. An output that they have not filtered by then, or by the deadline, is not saved. The body is saved without trailing newlines or the protected trailer. A started worker retains its owned text, options, and store even when its caller is dropped; session cleanup closes the store before removing its files.
@@ -5052,6 +5052,10 @@ end
 Key mappings, modeled after `vim.keymap`. If you have written a
 Neovim keymap plugin before, this will feel familiar.
 
+The built-in keys of the chat screen are in the same keymap: a
+mapping on one of their keys replaces it, and a mapping to the name of
+an action moves that action.
+
 ```lua
 makima.keymap.set("n", "<C-t>", function()
   print("hello")
@@ -5066,20 +5070,31 @@ end, { desc = "Say hello" })
 makima.keymap.set({mode}, {lhs}, {rhs}, {opts?})
 ```
 
-Bind a key to a Lua function, just like `vim.keymap.set`. Only
-normal mode (`"n"`) is supported right now. If {lhs} is already
-mapped, the old binding is replaced and a warning is logged.
+Bind a key to a Lua function or to a built-in action, just like
+`vim.keymap.set`. Only normal mode (`"n"`) is supported right now. If
+{lhs} is already mapped, the old binding is replaced and a warning is
+logged. A binding on the key of a built-in default replaces that default.
+
+With the name of an action of [`makima.ui.action`](#makima-ui-action) as
+{rhs}, the action moves to {lhs}: the key it had before does nothing
+anymore, and a text field does not get it either. An action has one key,
+so binding it again moves it again. The `name` that a plugin gave one of
+its keymaps works the same way: `makima.keymap.set("n", "<M-j>",
+"todo_toggle")` moves the todo panel to Alt+J, also from `init.lua`, which
+loads before the plugin that defines the name. What `init.lua` binds wins
+over what the bundled plugins bind after it.
 
 Without control, shift is part of the character it types: `"<S-a>"` is
 `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
 `"!"` for Shift+1 on a US layout. With alt, only letters work this way:
-terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
+terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`. With
+control, `"<C-S-y>"` and `"<C-Y>"` are the same key.
 
 **Parameters:**
 
 - `{mode}` (`string`) Mode letter. Currently only `"n"` is accepted.
 - `{lhs}` (`string`) Key in Vim notation, e.g. `"<C-t>"`, `"<Space>"`, `"a"`.
-- `{rhs}` (`function`) Called as `rhs(nil, ctx)` when the key is pressed.
+- `{rhs}` (`function|string`) A function, called as `rhs(nil, ctx)` when the key is pressed, or the name of a built-in action.
 
   `ctx` is a trusted invocation-scoped LuaCtx, or nil if the host has no
 
@@ -5093,7 +5108,8 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
   the context does not extend its authority beyond the callback.
 
 - `{opts?}` (`table?`) Options:
-  - `desc` (`string`) short description shown in the keymap list.
+  - `desc` (`string`) short description, shown in the keybindings window.
+  - `name` (`string`) names the function as an action: the user can move it to another key by this name, and `makima.keymap.chord` finds its key by it. It may not be the name of a built-in action.
   - `wakes_agent` (`boolean`) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
@@ -5104,6 +5120,8 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
 makima.keymap.set("n", "<C-t>", function()
   print("toggle!")
 end, { desc = "Toggle panel" })
+-- Copy the prompt with Alt+C. Ctrl+Y then does nothing:
+makima.keymap.set("n", "<M-c>", "copy_prompt")
 ```
 
 ---
@@ -5114,8 +5132,17 @@ end, { desc = "Toggle panel" })
 makima.keymap.del({mode}, {lhs})
 ```
 
-Remove the mapping for {lhs} in {mode}. Does nothing if no mapping
-exists for that key.
+Remove the mapping for {lhs} in {mode}. A key that a plugin bound gets
+its built-in default back, if it has one. A key that no plugin bound
+loses its default, so `del` twice frees a key of both, and more calls
+change nothing. The default comes back when the plugin that took it
+loads again.
+
+`init.lua` loads before the bundled plugins, so there one `del` already
+frees a key of both: the default, and what a bundled plugin binds to it
+later. To take a key from a bundled plugin and keep the default on it,
+bind the action instead, as `makima.keymap.set("n", "<C-t>",
+"plan_toggle")`.
 
 **Parameters:**
 
@@ -5127,7 +5154,36 @@ exists for that key.
 **Example:**
 
 ```lua
-makima.keymap.del("n", "<C-t>")
+-- Shift+Tab no longer switches the mode:
+makima.keymap.del("n", "<S-Tab>")
+```
+
+---
+
+### `makima.keymap.chord()` {#makima-keymap-chord}
+
+```lua
+makima.keymap.chord({action})
+```
+
+The key that runs {action} now, as a user reads it, such as `"Ctrl+X"`.
+{action} is the name of a built-in action (see
+[`makima.ui.action`](#makima-ui-action)) or the `name` a plugin gave its
+keymap. Use it for hints, so they follow what the user bound.
+
+**Parameters:**
+
+- `{action}` (`string`) Action name, e.g. `"tasks"`.
+
+**Returns:** string|nil The key, or nil when nothing runs the action.
+
+**Example:**
+
+```lua
+local key = makima.keymap.chord("tasks")
+if key then
+  print(key .. " to see tasks")
+end
 ```
 
 
@@ -6275,6 +6331,10 @@ The session's id comes from `key`, so importing the same `key` again
 changes nothing and returns nil and `"already imported"`. A session the user
 deleted can be imported again, so remember what you imported if it should
 stay deleted.
+
+The session begins on the model the user switched to last. In print
+(`makima -p`), which keeps no recent models, and before any session runs,
+it begins on the placeholder model `unknown/unknown`.
 
 **Parameters:**
 
@@ -8856,10 +8916,25 @@ Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
 `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
-`"history_prev"`, `"history_next"`. The thinking actions affect the
-focused chat's transcript. The history actions replace the input with the
-prompt sent before or after the one it shows, like the up and down arrows
-from the first and last line.
+`"history_prev"`, `"history_next"`, `"move_to_background"`,
+`"scroll_half_up"`, `"scroll_half_down"`, `"scroll_top"`,
+`"defer_input"`, `"toggle_mode"`, `"copy_prompt"`, `"cut_prompt"`,
+`"delete_word"`, `"kill_line"`, `"line_start"`, `"line_end"`, `"undo"`,
+`"paste_image"`.
+The thinking actions affect the focused chat's transcript. The history
+actions replace the input with the prompt sent before or after the one it
+shows, like the up and down arrows from the first and last line.
+
+`copy_prompt` puts the whole prompt on the clipboard, wherever the cursor
+is. `cut_prompt` does the same and then empties the prompt, but only when
+the copy worked, so nothing is lost. Both do nothing on an empty prompt.
+`toggle_mode` switches between the modes, as Shift+Tab does. The editing
+actions (`delete_word` to `undo`) act on the prompt. `paste_image` puts
+the image on the clipboard into the prompt, when the model takes images.
+
+Most actions have a default key. To move one to another key, bind its
+name with `makima.keymap.set`, and read its key with
+`makima.keymap.chord`.
 
 The menu actions open the menu next to `opts.anchor`, one of your
 `makima.ui.bar` items. When that item is not on screen, or you name
@@ -10440,6 +10515,13 @@ return M
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
+-- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
+ToolView.BODY_CHROME_COLS = 6
+
+-- The narrowest a body is drawn, however small the terminal.
+ToolView.MIN_BODY_COLS = 20
+
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.
 function ToolView.line_nr_fmt(max_line_nr)
@@ -10469,6 +10551,19 @@ function ToolView:append_text(text)
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
 
+-- Shows {text} as plain lines at once and swaps in its Markdown rendering
+-- from a background task, then calls {opts.on_rendered} so a caller that
+-- draws the view into a buf of its own redraws. Rendering hops to the
+-- highlight thread, which a busy machine can make slow, so a tool call must
+-- never wait on it. An {opts.prefix} span starts every line, narrowing the
+-- wrap width to fit it. Only the source lines the view keeps are rendered,
+-- and the rest count as omitted. Returns false when {text} is empty.
+function ToolView:set_markdown(text, opts)
+
+-- Shows {content} of the file at {path}: Markdown rendered, anything else
+-- highlighted with line numbers. Returns false when {content} is empty.
+function ToolView:set_document(content, path)
+
 -- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
 -- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
 -- that highlighted row {i} replaces and the new line, or nil to leave it;
@@ -10480,6 +10575,10 @@ function ToolView:highlight(text, ext, line_for, hl_opts)
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
 -- prints its notice first and shifts them.
 function ToolView:visible_count()
+
+-- The one hidden line, if the view kept it. Lines past the expansion cap, or
+-- omitted from the source, are not kept, and a notice tells of them instead.
+function ToolView:single_hidden_line()
 function ToolView:toggle()
 function ToolView:flush()
 function ToolView:update_line(all_idx, line)

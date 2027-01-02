@@ -11,7 +11,7 @@ use crossterm::event::{
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
-use makima_lua::Split;
+use makima_lua::{BuiltinAction, KeymapRhs, Split};
 use makima_providers::ImageSource;
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -31,7 +31,7 @@ use makima_ui::components::bar;
 use makima_ui::components::front::{Front, Kind, OnTop, PAUSE_TO_ANSWER};
 use makima_ui::components::hint_line;
 use makima_ui::components::input::{InputAction, InputBox, Placeholder};
-use makima_ui::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
+use makima_ui::components::keybindings::{KEYBINDS, KeyLabel, ResolvedLabel, key, key_display};
 use makima_ui::components::list_picker::{ListPicker, PickerAction};
 use makima_ui::components::lua_picker::delete_question;
 use makima_ui::components::menu::MenuAction;
@@ -66,6 +66,8 @@ use super::surfaces::{
 use super::tasks::{Done, TaskList};
 
 const WHEEL_ROWS: i32 = 3;
+/// Actions of makima's own screen that a thread has no key for.
+const NOT_IN_THREADS: &[BuiltinAction] = &[BuiltinAction::CopyPrompt, BuiltinAction::CutPrompt];
 const PAGE_OVERLAP: i32 = 2;
 const BACK_HINT: &str = "threads";
 const NOT_CONNECTED: &str = "not connected for";
@@ -673,6 +675,7 @@ impl Open {
             }
             _ => {
                 let entries = self.surfaces.keymaps.entries.iter();
+                let entries = entries.filter(|entry| entry.rhs == KeymapRhs::Callback);
                 let entries = entries.map(|entry| {
                     let name = key_display(&KeyEvent::new(entry.key, entry.modifiers));
                     let label = if entry.desc.is_empty() {
@@ -682,18 +685,21 @@ impl Open {
                     };
                     choice(label, Some(name), entry.id.to_string())
                 });
-                let own = KEYBINDS.iter().filter(|own| own.platform.is_visible());
-                let own = own.map(|own| {
-                    let keys = match own.label.resolve() {
-                        ResolvedLabel::Single(key) => key.to_owned(),
+                let own = KEYBINDS.iter().filter(|own| {
+                    own.platform.is_visible()
+                        && !matches!(own.label, KeyLabel::Action(action) if NOT_IN_THREADS.contains(&action))
+                });
+                let own = own.filter_map(|own| {
+                    let keys = match own.label.resolve()? {
+                        ResolvedLabel::Single(key) => key.into_owned(),
                         ResolvedLabel::Alt(one, other) => format!("{one} / {other}"),
                         ResolvedLabel::Multi(keys) => keys.join(" / "),
                     };
-                    Choice {
+                    Some(Choice {
                         label: own.description.to_owned(),
                         detail: Some(keys),
                         value: None,
-                    }
+                    })
                 });
                 (entries.chain(own).collect(), String::new())
             }

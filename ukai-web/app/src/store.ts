@@ -64,7 +64,7 @@ export type Shown = {
   go: Place | undefined;
 };
 
-const SILENCE = { text: "", thinking: "", writer: null, coming: [], retry: null };
+const SILENCE = { text: "", thinking: "", writer: null, thinker: null, coming: [], retry: null };
 export const OPENED: Followed = {
   link: "opening",
   title: "",

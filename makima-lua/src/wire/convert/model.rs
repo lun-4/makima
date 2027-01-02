@@ -56,6 +56,7 @@ pub(in crate::wire) fn wire_models(session_id: String, listing: ModelListing) ->
                     tier,
                     free,
                     vision,
+                    recent,
                 } = listed;
                 wire::ModelEntry {
                     model: id,
@@ -63,6 +64,7 @@ pub(in crate::wire) fn wire_models(session_id: String, listing: ModelListing) ->
                     tier: tier.map(wire_tier),
                     free,
                     vision,
+                    recent,
                 }
             })
             .collect(),
@@ -102,6 +104,7 @@ pub(in crate::wire) fn model_listing(list: wire::ModelList) -> ModelListing {
                     tier,
                     free,
                     vision,
+                    recent,
                 } = entry;
                 ListedModel {
                     id: model,
@@ -109,6 +112,7 @@ pub(in crate::wire) fn model_listing(list: wire::ModelList) -> ModelListing {
                     tier: tier.map(model_tier),
                     free,
                     vision,
+                    recent,
                 }
             })
             .collect(),
