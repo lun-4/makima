@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use super::history::History;
 use super::instructions::LoadedInstructions;
 use super::prefix::{
     PrefixSlot, PromptFrame, PromptFrames, REQUEST_PREFIX_SOURCE, RequestPrefix,
-    TOOLS_CHANGED_NOTICE, digest,
+    TOOLS_CHANGED_NOTICE, WithheldTools, digest,
 };
 use super::request_inputs::{
     ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
@@ -157,8 +157,8 @@ pub struct Agent<'h> {
     /// turns.
     prefix: Option<PrefixSlot>,
     frames: PromptFrames,
-    /// Tools the prefix still names that the agent no longer has.
-    retired_tools: Arc<BTreeSet<String>>,
+    /// Tools the prefix still names that the last request cannot run.
+    withheld_tools: Arc<WithheldTools>,
     tool_abort: ToolAbort,
     /// The strategy the agent selected; `None` uses the configured default.
     compaction: Option<String>,
@@ -332,7 +332,7 @@ impl<'h> Agent<'h> {
             frozen_inputs: None,
             prefix: None,
             frames: PromptFrames::default(),
-            retired_tools: Arc::default(),
+            withheld_tools: Arc::default(),
             tool_abort: ToolAbort::default(),
             compaction: None,
             compactions: None,
@@ -835,21 +835,41 @@ impl<'h> Agent<'h> {
         self.assemble_request_inputs()
     }
 
-    /// The one assembly every request goes through.
     fn assemble_request_inputs(&self) -> Result<RequestInputs, AgentError> {
+        Ok(self.assemble_request()?.0)
+    }
+
+    /// The one assembly every request goes through, and the tools of the
+    /// recorded prefix it sends that do not run.
+    fn assemble_request(&self) -> Result<(RequestInputs, WithheldTools), AgentError> {
         if let Some(frozen) = &self.frozen_inputs {
-            return Ok(RequestInputs {
+            let inputs = RequestInputs {
                 provider: Arc::clone(&self.provider),
                 model: Arc::clone(&self.model),
                 options: self.opts,
                 ..RequestInputs::clone(frozen)
-            });
+            };
+            return Ok((inputs, WithheldTools::new()));
         }
         let fresh = self.fresh_request_inputs()?;
         Ok(match self.held_prefix(&fresh) {
-            Some(prefix) => prefix.inputs(fresh),
-            None => fresh,
+            Some(prefix) => {
+                let withheld = prefix.withheld(&fresh, self.mode_tools());
+                (prefix.inputs(fresh), withheld)
+            }
+            None => (fresh, WithheldTools::new()),
         })
+    }
+
+    /// The tools the current mode allows, when it names them.
+    fn mode_tools(&self) -> Option<&[String]> {
+        self.mode_def.as_ref()?.tools.as_deref()
+    }
+
+    /// The id of the history's first message, which only a compaction
+    /// changes.
+    fn history_origin(&self) -> Option<MakimaId> {
+        self.history.snapshot().ids.first().copied()
     }
 
     /// The recorded prefix, while requests under {fresh} still send it.
@@ -876,8 +896,12 @@ impl<'h> Agent<'h> {
         let fresh = self.fresh_request_inputs().ok()?;
         let prefix = self
             .held_prefix(&fresh)
-            .filter(|prefix| prefix.covers(self.history.snapshot().covered))?;
-        prefix.note(self.history.as_slice(), &self.framed(&self.frames.current))
+            .filter(|prefix| prefix.holds_history(self.history_origin()))?;
+        prefix.note(
+            self.history.as_slice(),
+            &self.framed(&self.frames.current),
+            self.prompt_slots.text(TextId::ChangedValues),
+        )
     }
 
     /// Records a new prefix at a rebuild point, and lands what the model
@@ -888,13 +912,13 @@ impl<'h> Agent<'h> {
             return Ok(());
         };
         let fresh = self.fresh_request_inputs()?;
-        let covered = self.history.snapshot().covered;
+        let origin = self.history_origin();
         let held = self
             .held_prefix(&fresh)
-            .filter(|prefix| prefix.covers(covered));
+            .filter(|prefix| prefix.holds_history(origin));
         let prefix = match held {
             Some(prefix) => {
-                if prefix.untold_tool_change(&fresh) {
+                if prefix.untold_tool_change(&fresh, self.mode_tools()) {
                     self.post_notice(TOOLS_CHANGED_NOTICE);
                 }
                 prefix
@@ -903,7 +927,7 @@ impl<'h> Agent<'h> {
                 let prefix = Arc::new(RequestPrefix::new(
                     &fresh,
                     &self.framed(&self.frames.system),
-                    covered,
+                    origin,
                 ));
                 self.journal_prefix(&prefix, &fresh);
                 let previous = slot.last();
@@ -914,9 +938,11 @@ impl<'h> Agent<'h> {
                 prefix
             }
         };
-        self.retired_tools = Arc::new(prefix.retired(&fresh));
-        if let Some(note) = prefix.note(self.history.as_slice(), &self.framed(&self.frames.current))
-        {
+        if let Some(note) = prefix.note(
+            self.history.as_slice(),
+            &self.framed(&self.frames.current),
+            self.prompt_slots.text(TextId::ChangedValues),
+        ) {
             self.history.push(note).await?;
         }
         Ok(())
@@ -1250,7 +1276,8 @@ impl<'h> Agent<'h> {
         self.save_history().await?;
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
-        let mut inputs = self.assemble_request_inputs()?;
+        let (mut inputs, withheld) = self.assemble_request()?;
+        self.withheld_tools = Arc::new(withheld);
         let sent_inputs = inputs.overhead_tokens();
         if let Some(inbox) = &self.turn_inbox {
             inbox.instructions_submitted();
@@ -1668,7 +1695,7 @@ impl<'h> Agent<'h> {
             tool_claim: None,
             pre_tool_call: self.registry.pre_tool_call_hook(),
             tool_abort: Arc::clone(&self.tool_abort),
-            retired_tools: Arc::clone(&self.retired_tools),
+            withheld_tools: Arc::clone(&self.withheld_tools),
         }
     }
 

@@ -920,7 +920,7 @@ impl HeadlessBackend {
             tool_claim: None,
             pre_tool_call: self.params.registry.pre_tool_call_hook(),
             tool_abort: ToolAbort::default(),
-            retired_tools: Arc::default(),
+            withheld_tools: Arc::default(),
         }
     }
 

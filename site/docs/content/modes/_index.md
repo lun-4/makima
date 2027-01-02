@@ -67,6 +67,7 @@ Under the hood a mode is a definition in a shared registry:
   a custom mode can limit the tools available to the model. An MCP tool goes in
   as `server__tool`, together with `tool_search` if your MCP tools are
   [deferred](/docs/mcp/#tool-search). Tools can also enforce their own mode requirements, as `plan_submit` does.
+  The tool list the model got at the start of the session [stays the same](/docs/context/#a-fixed-request-prefix), so a switch to a mode with fewer tools keeps them listed and refuses a call to one as not available in this mode. A session that started in a mode with fewer tools gets the others with `/reload-context` once you switch to a mode that has them.
 
 The built-in `build` and `plan` are pre-registered entries. Overriding one is
 the same call as defining a new mode: it fully replaces the definition.

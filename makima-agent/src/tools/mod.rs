@@ -43,7 +43,7 @@ pub use truncation::{
 };
 
 use makima_domain::LockExt;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +52,7 @@ use humantime::format_duration;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+use crate::agent::prefix::{OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL, Withheld, WithheldTools};
 pub use crate::calls::CallOrigin;
 use crate::calls::{CallRef, CallScope};
 use crate::cancel::{CancelMap, CancelToken};
@@ -645,9 +646,9 @@ pub struct ToolContext {
     pub(crate) tool_claim: Option<ToolClaim>,
     pub pre_tool_call: Option<hook::InstalledPreToolCallHook>,
     pub tool_abort: ToolAbort,
-    /// Tools the agent's recorded tool list still names that it no longer
-    /// has. A call to one is refused before it runs.
-    pub retired_tools: Arc<BTreeSet<String>>,
+    /// Tools the agent's recorded tool list still names that do not run,
+    /// each with why. A call to one is refused before it runs.
+    pub withheld_tools: Arc<WithheldTools>,
 }
 
 impl ToolContext {
@@ -655,6 +656,19 @@ impl ToolContext {
     /// a plugin words it.
     pub fn saved_output_advice(&self) -> Option<&str> {
         self.prompt_slots.text(TextId::SavedOutput)
+    }
+
+    /// Why a call to {name} does not run, when the recorded tool list names
+    /// it and it does not: the fact, then what a plugin advises.
+    pub(crate) fn withheld_refusal(&self, name: &str) -> Option<String> {
+        let (fact, advice) = match self.withheld_tools.get(name)? {
+            Withheld::Retired => (RETIRED_TOOL_REFUSAL, TextId::RetiredTool),
+            Withheld::OutsideMode => (OUTSIDE_MODE_REFUSAL, TextId::OutsideModeTool),
+        };
+        Some(match self.prompt_slots.text(advice) {
+            Some(advice) => format!("{fact} {advice}"),
+            None => fact.to_owned(),
+        })
     }
 
     /// What {call}, made from this context, runs in.
@@ -882,7 +896,7 @@ fn modelless_ctx(
         tool_claim: None,
         pre_tool_call: None,
         tool_abort: ToolAbort::default(),
-        retired_tools: Arc::default(),
+        withheld_tools: Arc::default(),
     }
 }
 

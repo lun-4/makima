@@ -140,6 +140,12 @@ local LATE_REPORTS =
 
 local SAVED_OUTPUT = "inspect with read or grep; use bash for long lines"
 
+local CHANGED_VALUES = "These values changed since your system prompt was written. Each replaces what the system prompt says about it."
+
+local RETIRED_TOOL = "Do not call it again."
+
+local OUTSIDE_MODE_TOOL = "Use only the tools this mode allows."
+
 local function many(name)
   return { name = name, kind = "many" }
 end
@@ -181,3 +187,6 @@ makima.api.register_prompt_text({ name = "output_limit", text = OUTPUT_LIMIT })
 makima.api.register_prompt_text({ name = "interrupt", text = INTERRUPT })
 makima.api.register_prompt_text({ name = "late_reports", text = LATE_REPORTS })
 makima.api.register_prompt_text({ name = "saved_output", text = SAVED_OUTPUT })
+makima.api.register_prompt_text({ name = "changed_values", text = CHANGED_VALUES })
+makima.api.register_prompt_text({ name = "retired_tool", text = RETIRED_TOOL })
+makima.api.register_prompt_text({ name = "outside_mode_tool", text = OUTSIDE_MODE_TOOL })

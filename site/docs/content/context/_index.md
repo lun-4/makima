@@ -75,7 +75,7 @@ date: 2027-01-03
 cwd: /home/you/repo/api
 ```
 
-A note names only what changed, at its latest value: the date, the working directory after `/cd`, the mode and its prompt, a model of the same provider, the text of an instruction file, a plugin's prompt hint. It comes right before your next message. The TUI shows it as one dim folded row.
+A note names only what changed, at its latest value: the date, the working directory after `/cd`, the mode and its prompt, a model of the same provider, the text of an instruction file, the prompt template and what each of its slots holds. It comes right before your next message, and a value that an older note changed is told again when the prompt was built anew. The TUI shows it as one dim folded row. The `prompts` plugin words its first line (`changed_values`).
 
 The prompt and the tools are built anew at a few points, where the cache is lost anyway:
 
@@ -86,7 +86,7 @@ The prompt and the tools are built anew at a few points, where the cache is lost
 | opening a saved session | the cache is long gone |
 | a model of another provider | that provider never saw the prompt |
 
-A tool that leaves the session stays in the list until then, and a call to it is refused with a short reason. A new tool waits for `/reload-context`, and Makima tells you so once. After a rebuild a note tells the model which tools came and went. Two kinds of tools join at once, after the recorded ones: MCP tools, whose servers connect and whose tools `tool_search` loads while you work, and tools a plugin attaches to the agent. Each subagent keeps its own prompt and tools the same way, from its first request.
+A tool that leaves the session stays in the list until then, and a call to it is refused with a short reason. A new tool, or a tool whose schema changed, waits for `/reload-context`, and Makima tells you so once. A tool that the current [mode](/docs/modes/) leaves out is refused too, as not available in this mode, and comes back with the mode. After a rebuild a note tells the model which tools came and went. Two kinds of tools join at once, after the recorded ones: MCP tools, whose servers connect and whose tools `tool_search` loads while you work, and tools a plugin attaches to the agent. Each subagent keeps its own prompt and tools the same way, from its first request.
 
 ## Four places to put knowledge
 

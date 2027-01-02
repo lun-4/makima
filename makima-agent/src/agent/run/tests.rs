@@ -23,7 +23,7 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
-use crate::agent::prefix::NOTE_PREFIX;
+use crate::agent::prefix::{NOTE_PREFIX, RETIRED_TOOL_REFUSAL};
 use crate::agent::test_support::{Captured, Ended, MockProvider, dyn_provider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
@@ -35,7 +35,7 @@ use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
 use crate::prompt::test_support::{
     COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT, OUTPUT_LIMIT_TEXT,
-    TEST_TEMPLATE, with_test_prompts, with_test_template, with_test_texts,
+    RETIRED_TOOL_TEXT, TEST_TEMPLATE, with_test_prompts, with_test_template, with_test_texts,
 };
 use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
@@ -5180,6 +5180,7 @@ struct TurnSetupValues<'a> {
     system: &'a str,
     frame: PromptFrame,
     tools: &'a [&'a str],
+    hook: Option<crate::tools::test_support::ScriptedPreToolHook>,
 }
 
 fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> PromptFrame {
@@ -5235,6 +5236,23 @@ async fn framed_turn(
     model: &Model,
     setup: TurnSetupValues<'_>,
 ) -> Vec<Envelope> {
+    let (events, outcome) = framed_input(provider, history, slot, model, setup, None).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    events
+}
+
+/// {framed_turn} with {input}, or the default input, and what it came to.
+async fn framed_input(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    model: &Model,
+    setup: TurnSetupValues<'_>,
+    input: Option<AgentInput>,
+) -> (Vec<Envelope>, TurnOutcome) {
     let (mut agent, events) = make_agent(dyn_provider(provider), history);
     agent.model = Arc::new(model.clone());
     agent.prompt_slots = Arc::new(with_test_prompts());
@@ -5252,13 +5270,13 @@ async fn framed_turn(
     });
     agent = agent.with_local_tools(Arc::new(local.collect()));
     agent.tools = RequestTools::assembled(tool_schemas(setup.tools), &agent.config, &agent.model);
-    let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
-    assert!(
-        matches!(outcome, TurnOutcome::Completed { .. }),
-        "{outcome:?}"
-    );
+    if let Some(hook) = setup.hook {
+        agent.registry.set_pre_tool_call_hook(hook);
+    }
+    let input = input.unwrap_or_else(default_input);
+    let outcome = run_admitted(&mut agent, TurnId::generate(), input).await;
     drop(agent);
-    events.drain().collect()
+    (events.drain().collect(), outcome)
 }
 
 fn notes(messages: &[Message]) -> Vec<&Message> {
@@ -5299,6 +5317,7 @@ fn request_prefix_stays_the_same_while_prompt_values_change() {
                 system,
                 frame,
                 tools: &[KEPT_TOOL],
+                hook: None,
             };
             framed_turn(&provider, &mut history, &slot, &model, setup).await;
         }
@@ -5358,6 +5377,7 @@ fn a_model_switch_notes_or_rebuilds(provider_id: &str, model_id: &str, rebuilds:
                 system,
                 frame: first_frame(),
                 tools: &[KEPT_TOOL],
+                hook: None,
             };
             framed_turn(&provider, &mut history, &slot, &model, setup).await;
         }
@@ -5389,6 +5409,7 @@ fn a_rebuild_point_records_the_prefix_anew(compaction: bool) {
             system: FIRST_SYSTEM,
             frame: first_frame(),
             tools: &[KEPT_TOOL, GONE_TOOL],
+            hook: None,
         };
         framed_turn(&provider, &mut history, &slot, &model, setup).await;
         if compaction {
@@ -5461,6 +5482,7 @@ fn a_call_to_a_retired_tool_is_refused() {
                 system: FIRST_SYSTEM,
                 frame: first_frame(),
                 tools,
+                hook: None,
             };
             let events = framed_turn(&provider, &mut history, &slot, &model, setup).await;
             posted += events
@@ -5484,7 +5506,116 @@ fn a_call_to_a_retired_tool_is_refused() {
                 } => Some((content.as_str(), *is_error)),
                 _ => None,
             });
-        assert_eq!(refused, Some((tool_dispatch::RETIRED_TOOL_REJECTION, true)));
+        let expected = format!("{RETIRED_TOOL_REFUSAL} {RETIRED_TOOL_TEXT}");
+        assert_eq!(refused, Some((expected.as_str(), true)));
+    });
+}
+
+/// A resend is no compaction: the turn after it keeps the recorded prefix
+/// and hears of the new date as a note.
+#[test]
+fn a_resend_keeps_the_prefix() {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let setup = |system, frame| TurnSetupValues {
+            system,
+            frame,
+            tools: &[KEPT_TOOL],
+            hook: None,
+        };
+        let (_, first) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            setup(FIRST_SYSTEM, first_frame()),
+            None,
+        )
+        .await;
+        let end = first.request_end().unwrap();
+        for (frame, input) in [
+            (first_frame(), Some(resend(end))),
+            (
+                prompt_frame(SECOND_DAY, FIRST_CWD, false, FIRST_RULES, FIRST_HINT),
+                None,
+            ),
+        ] {
+            let (_, outcome) = framed_input(
+                &provider,
+                &mut history,
+                &slot,
+                &model,
+                setup(REBUILT_SYSTEM, frame),
+                input,
+            )
+            .await;
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.system == requests[0].system));
+        assert!(requests[0].system.starts_with(FIRST_SYSTEM));
+        let noted = notes(&requests[2].messages);
+        assert!(noted.iter().any(|note| note_text(note).contains(SECOND_DAY)));
+    });
+}
+
+/// A resend refuses a tool that left the session as any request does,
+/// before the agent's hook is asked.
+#[test]
+fn a_resend_refuses_a_retired_tool_before_the_hook() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_use_response(GONE_TOOL, serde_json::json!({})),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let hook = crate::tools::test_support::ScriptedPreToolHook::new(|_| {
+            crate::tools::hook::PreToolVerdict::Run
+        });
+        let (_, first) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL, GONE_TOOL],
+                hook: None,
+            },
+            None,
+        )
+        .await;
+        let (_, outcome) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL],
+                hook: Some(hook.clone()),
+            },
+            Some(resend(first.request_end().unwrap())),
+        )
+        .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(hook.seen().is_empty());
+        let expected = format!("{RETIRED_TOOL_REFUSAL} {RETIRED_TOOL_TEXT}");
+        let refused = history.as_slice().iter().flat_map(|message| &message.content).any(
+            |block| matches!(block, ContentBlock::ToolResult { content, is_error: true, .. } if *content == expected),
+        );
+        assert!(refused);
     });
 }
 

@@ -214,6 +214,8 @@ const MODEL_INSTRUCTION_PHRASES: &[&str] = &[
     "Reply with your complete final answer",
     "inspect with read or grep",
     "Most efficient tools",
+    "Do not call it again",
+    "Each replaces what the system prompt",
     "# Model identity",
     "# Tone and style",
     "# Tool usage",

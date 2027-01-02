@@ -61,6 +61,15 @@ pub enum TextId {
     /// After the history a compaction inside a turn installed, before the
     /// user's `post_compaction_instructions`. No variables.
     CompactionContinue,
+    /// At the top of a system note, before the prompt values that changed
+    /// since the system prompt was written. No variables.
+    ChangedValues,
+    /// After the refusal of a call to a tool that left the session but is
+    /// still in the recorded tool list. No variables.
+    RetiredTool,
+    /// After the refusal of a call to a tool the current mode leaves out.
+    /// No variables.
+    OutsideModeTool,
 }
 
 impl TextId {
@@ -407,15 +416,21 @@ pub(crate) mod test_support {
     pub(crate) const LATE_REPORTS_TEXT: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
     pub(crate) const SAVED_OUTPUT_TEXT: &str = "inspect with read or grep; use bash for long lines";
     pub(crate) const COMPACTION_CONTINUE_TEXT: &str = "Continue with the next step; do not stop just because the turn ended, and only ask for clarification if you are genuinely blocked. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+    pub(crate) const CHANGED_VALUES_TEXT: &str = "These values changed since your system prompt was written. Each replaces what the system prompt says about it.";
+    pub(crate) const RETIRED_TOOL_TEXT: &str = "Do not call it again.";
+    pub(crate) const OUTSIDE_MODE_TOOL_TEXT: &str = "Use only the tools this mode allows.";
     /// The texts that the host sends at moments of its own, as the bundled
     /// plugins word them.
-    pub(crate) const HOST_TEXTS: [(TextId, &str); 6] = [
+    pub(crate) const HOST_TEXTS: [(TextId, &str); 9] = [
         (TextId::EmptyResponse, EMPTY_RESPONSE_TEXT),
         (TextId::OutputLimit, OUTPUT_LIMIT_TEXT),
         (TextId::Interrupt, INTERRUPT_TEXT),
         (TextId::LateReports, LATE_REPORTS_TEXT),
         (TextId::SavedOutput, SAVED_OUTPUT_TEXT),
         (TextId::CompactionContinue, COMPACTION_CONTINUE_TEXT),
+        (TextId::ChangedValues, CHANGED_VALUES_TEXT),
+        (TextId::RetiredTool, RETIRED_TOOL_TEXT),
+        (TextId::OutsideModeTool, OUTSIDE_MODE_TOOL_TEXT),
     ];
     const TEXT: &str = "{{identity}}\n\n# Tone\n{{tone}}\n\n# Tools\n{{tool_usage}}\n\nMost efficient tools: {{efficient_tools}}.\n\n# Conventions\n{{conventions}}\n{{instructions}}\n\n{{after_instructions}}";
 

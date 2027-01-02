@@ -61,7 +61,6 @@ const BAD_OUTPUT_FIELDS: &str = "its diff does not parse";
 const MAY_HAVE_RUN: &str = "The call may have run all the same.";
 const DID_NOT_RUN: &str = "The call did not run.";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
-pub(crate) const RETIRED_TOOL_REJECTION: &str = "This tool was removed from this session after your tool list was written. It stays in the list until the context is reloaded, but it no longer runs. Do not call it again.";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 
 const SOURCE_NATIVE: &str = "native";
@@ -213,9 +212,9 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     if let Some(reason) = ctx.tool_abort.get() {
         return rejected(ctx, name, reason.clone());
     }
-    if ctx.retired_tools.contains(name) {
-        debug!(tool = %name, "call to a retired tool refused");
-        return rejected(ctx, name, RETIRED_TOOL_REJECTION);
+    if let Some(refusal) = ctx.withheld_refusal(name) {
+        debug!(tool = %name, "call to a withheld tool refused");
+        return rejected(ctx, name, refusal);
     }
     let unavailable = matches!(resolved.route, Route::Unknown);
     let denied = if unavailable {
