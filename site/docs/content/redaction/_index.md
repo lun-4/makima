@@ -60,6 +60,7 @@ This protects against secrets that end up in a request by accident. It is no wal
 - A command can print a secret in another form, for example as base64 or in reverse.
 - A command that you allow has the real value, and can send it anywhere. Read commands with a placeholder before you allow them.
 - What you type or paste yourself, the output of your own `!` commands, instruction files such as `AGENTS.md`, and images are not redacted.
-- Saved sessions can still hold secrets in plain text: what you typed or pasted, and whatever the plugin did not recognize as a secret.
+- Saved sessions can still hold secrets in plain text: what you typed or pasted, and whatever the plugin did not recognize as a secret. So can the files where `bash` keeps the full output of a long command.
+- Conversations that `/inherit` imports from other agents are not redacted, and neither is what the model sees when you resume them.
 - While a tool runs, the chat shows its output as it is. It is replaced when the call ends.
-- makima learns the tools of an MCP server when they are first called. If that very first answer is faster than the plugin, it gets through.
+- makima learns tools that come after startup, such as those of an MCP server or an ACP client, when they are first called. If that very first answer is faster than the plugin, it gets through.
