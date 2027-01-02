@@ -369,9 +369,11 @@ pub fn render_slot(
 }
 
 /// Fill each slot marker of {template} with its rendered content and drop
-/// the project instructions into `{{instructions}}`. The template's own
-/// text takes {vars} and a slot's default the configured name; a plugin's
-/// text stays verbatim.
+/// the project instructions into `{{instructions}}`, in one pass over the
+/// template's own text, so a contribution that holds a marker stays as it
+/// is. That text takes {vars} and a slot's default the configured name; a
+/// plugin's text stays verbatim. A slot that holds nothing also drops the
+/// line break after its marker, so it leaves no blank gap.
 pub fn assemble(
     name: &str,
     template: &PromptTemplate,
@@ -379,47 +381,36 @@ pub fn assemble(
     instructions: &str,
     vars: &Vars,
 ) -> String {
-    let mut out = apply_outside_markers(&template.text, vars);
-    for slot in &template.slots {
-        out = fill_marker(
-            &out,
-            &marker(&slot.name),
-            &render_slot(slots, name, slot, vars),
-        );
-    }
-    out.replace(&marker(INSTRUCTIONS_SLOT), instructions.trim_end())
-        .trim_end()
-        .to_owned()
-}
-
-/// {text} with {vars} applied to all that is not a `{{marker}}`, so a slot
-/// whose name is also a variable keeps its marker.
-fn apply_outside_markers(text: &str, vars: &Vars) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let filled: Vec<(String, String)> = template
+        .slots
+        .iter()
+        .map(|slot| (marker(&slot.name), render_slot(slots, name, slot, vars)))
+        .collect();
+    let instructions_marker = marker(INSTRUCTIONS_SLOT);
+    let mut out = String::with_capacity(template.text.len());
+    let mut rest = template.text.as_str();
     while let Some(start) = rest.find(MARKER_OPEN) {
         let Some(end) = rest[start..].find(MARKER_CLOSE) else {
             break;
         };
         let end = start + end + MARKER_CLOSE.len();
         out.push_str(&vars.apply(&rest[..start]));
-        out.push_str(&rest[start..end]);
+        let found = &rest[start..end];
         rest = &rest[end..];
+        if let Some((_, content)) = filled.iter().find(|(marker, _)| marker == found) {
+            out.push_str(content);
+            if content.is_empty() {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+            }
+        } else if found == instructions_marker {
+            out.push_str(instructions.trim_end());
+        } else {
+            out.push_str(found);
+        }
     }
     out.push_str(&vars.apply(rest));
+    out.truncate(out.trim_end().len());
     out
-}
-
-/// Replace a slot marker with its content. When the content is empty, also drop
-/// the marker's own line (the trailing newline) so empty slots leave no blank
-/// gap, without touching any other whitespace in the prompt.
-fn fill_marker(template: &str, marker: &str, content: &str) -> String {
-    if content.is_empty() {
-        return template
-            .replace(&format!("{marker}\n"), "")
-            .replace(marker, "");
-    }
-    template.replace(marker, content)
 }
 
 #[cfg(test)]
@@ -535,6 +526,7 @@ mod tests {
     const FAILED_PLUGIN: &str = "my_prompts";
     const FAILED_ERROR: &str = "syntax error";
     const IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
+    const INSTRUCTIONS_WITH_MARKER: &str = "Write {{after_instructions}} literally.";
 
     fn entry(plugin: &str, content: &str) -> SlotEntry {
         SlotEntry {
@@ -592,6 +584,18 @@ mod tests {
             out.contains("Most efficient tools: batch, index, foo."),
             "{out}"
         );
+    }
+
+    /// A contribution and the project instructions that hold a marker keep
+    /// it: only the template's own text has markers.
+    #[test_case("tool_usage", "{{conventions}} and {{instructions}}" ; "in_a_contribution")]
+    #[test_case("conventions", "{{after_instructions}}" ; "naming_a_later_slot")]
+    fn markers_in_contributions_stay_verbatim(slot: &str, content: &str) {
+        let s = slots(&[(slot, content), ("after_instructions", "AFTER")]);
+        let out = system(&s, INSTRUCTIONS_WITH_MARKER, &Vars::new());
+        assert!(out.contains(content), "{out}");
+        assert!(out.contains(INSTRUCTIONS_WITH_MARKER), "{out}");
+        assert_eq!(out.matches("AFTER").count(), 1, "{out}");
     }
 
     #[test]
