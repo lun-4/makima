@@ -1658,16 +1658,32 @@ const look: {
                 "path": {
                   "clear_stack": [],
                   "scopes": [
-                    "markup.raw.inline"
+                    "markup.raw.block"
                   ]
                 }
-              },
+              }
+            ]
+          },
+          "style": {
+            "background": null,
+            "font_style": null,
+            "foreground": {
+              "a": 255,
+              "b": 222,
+              "g": 222,
+              "r": 233
+            }
+          }
+        },
+        {
+          "scope": {
+            "selectors": [
               {
                 "excludes": [],
                 "path": {
                   "clear_stack": [],
                   "scopes": [
-                    "markup.raw.block"
+                    "markup.raw.inline"
                   ]
                 }
               }
