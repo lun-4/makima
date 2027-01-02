@@ -7,6 +7,7 @@
 //! We adopt new fields when Claude Code adds them but never invent our own.
 //! Check their docs before changing anything here.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -29,6 +30,7 @@ use makima_agent::session::defaults as session_defaults;
 use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
 };
+use makima_agent::stop::{Deferral, StopRequest};
 use makima_agent::tools::offload::OffloadCleanup;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
@@ -55,6 +57,26 @@ use crate::command_attachments;
 use crate::headless::{HeadlessParams, start_mcp};
 
 const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
+const RUN_STOPPED: &str = "the run was stopped before it ended";
+
+/// {wait}, or `None` once a stop request came first.
+fn unless_stopped<T>(stop: &StopRequest, wait: impl Future<Output = T>) -> Option<T> {
+    smol::block_on(futures_lite::future::or(
+        async { Some(wait.await) },
+        async {
+            stop.requested().await;
+            None
+        },
+    ))
+}
+
+/// Writes {text} for the client. One that stopped reading ends the output and
+/// not the run, as a stop request follows.
+fn write_out(mut out: impl Write, text: &str) {
+    if let Err(error) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        tracing::debug!(%error, "print output dropped");
+    }
+}
 
 /// What the events already queued charged: the spend a command settled
 /// before it replied, such as a compaction it waited for.
@@ -204,17 +226,19 @@ fn dispatch_print(
     target: &TargetHandle,
     literal: AgentInput,
     admission: &PinnedCommandTarget,
+    stop: &StopRequest,
 ) -> Result<PrintWork> {
     let content = CommandContent {
         text: Arc::from(literal.message.as_str()),
         attachments: command_attachments::from_images(&literal.images),
     };
     Ok(
-        match smol::block_on(registry.dispatch_input_with_admission(
-            target,
-            content,
-            Arc::new(admission.clone()),
-        )) {
+        match unless_stopped(
+            stop,
+            registry.dispatch_input_with_admission(target, content, Arc::new(admission.clone())),
+        )
+        .ok_or_else(|| eyre!(RUN_STOPPED))?
+        {
             InputDispatch::Dispatched(CommandOutcome::AgentTurn(turn)) => {
                 PrintWork::Turn(command_attachments::agent_input(turn)?)
             }
@@ -223,7 +247,7 @@ fn dispatch_print(
                 PrintWork::Reply(Ok(feedback.to_string()))
             }
             InputDispatch::Dispatched(CommandOutcome::Background(command)) => {
-                match smol::block_on(command.reply) {
+                match unless_stopped(stop, command.reply).ok_or_else(|| eyre!(RUN_STOPPED))? {
                     Ok(None) => PrintWork::Completed,
                     Ok(Some(reply)) => PrintWork::Reply(Ok(reply.to_string())),
                     Err(error) => PrintWork::Reply(Err(error.to_string())),
@@ -244,7 +268,9 @@ fn dispatch_print(
 impl VerboseOutput {
     fn emit(&mut self, value: &impl Serialize) -> Result<()> {
         match self {
-            Self::StreamJson => println!("{}", serde_json::to_string(value)?),
+            Self::StreamJson => {
+                write_out(io::stdout().lock(), &(serde_json::to_string(value)? + "\n"))
+            }
             Self::Json(events) => events.push(serde_json::to_value(value)?),
         }
         Ok(())
@@ -254,6 +280,7 @@ impl VerboseOutput {
 fn run_and_settle<T>(
     task: smol::Task<()>,
     cleanup: Option<OffloadCleanup>,
+    stop: &StopRequest,
     on_cancel: impl AsyncFnOnce(Instant),
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
@@ -269,7 +296,13 @@ fn run_and_settle<T>(
                         true
                     },
                     async {
-                        smol::Timer::at(deadline).await;
+                        futures_lite::future::or(
+                            async {
+                                smol::Timer::at(deadline).await;
+                            },
+                            stop.requested(),
+                        )
+                        .await;
                         false
                     },
                 )
@@ -364,10 +397,11 @@ fn start_print_session(
     })
 }
 
-/// Runs {body}, then lets the session end once its input is gone, closing
-/// the coordinator either way.
+/// Runs {body}, then lets the session end once its input is gone, or at once
+/// after a stop request, closing the coordinator either way.
 fn with_print_session<T>(
     session: PrintSession,
+    stop: &StopRequest,
     body: impl FnOnce(&PrintSession) -> Result<T>,
 ) -> Result<T> {
     let result = catch_unwind(AssertUnwindSafe(|| body(&session)));
@@ -379,6 +413,7 @@ fn with_print_session<T>(
     let settled = run_and_settle(
         task,
         offload_cleanup,
+        stop,
         async move |deadline| {
             futures_lite::future::zip(
                 manager.suspend(deadline.saturating_duration_since(Instant::now())),
@@ -437,9 +472,10 @@ struct Waiting<F> {
 /// first turns are that of the prompt, or those that a command already ran.
 /// When they succeed but leave background calls, the run goes on until the
 /// calls and the turns that their results start ended, or until no turn ran
-/// for {wait_limit}.
+/// for {wait_limit}. A stop request ends it as a failed run.
 fn collect_turns(
     session: &PrintSession,
+    stop: &StopRequest,
     from_prompt: bool,
     wait_limit: Option<Duration>,
     verbose_out: &mut Option<VerboseOutput>,
@@ -470,6 +506,7 @@ fn collect_turns(
     let mut cost = None;
     let mut num_turns = 0;
     let mut usage = TokenUsage::default();
+    let mut stopped = false;
     loop {
         let event = if let Some(Waiting { named, calls: wait }) = &mut waiting {
             let calls = manager.background_calls();
@@ -483,12 +520,23 @@ fn collect_turns(
                 *named = calls;
             }
             let mut ended: Option<Vec<StoredCall>> = None;
-            let event = wait.as_mut().and_then(|running| {
-                smol::block_on(futures_lite::future::or(events.next(), async {
-                    ended = Some(running.await);
-                    None
-                }))
-            });
+            let event = match wait.as_mut() {
+                Some(running) => {
+                    let next = unless_stopped(
+                        stop,
+                        futures_lite::future::or(events.next(), async {
+                            ended = Some(running.await);
+                            None
+                        }),
+                    );
+                    let Some(event) = next else {
+                        stopped = true;
+                        break;
+                    };
+                    event
+                }
+                None => None,
+            };
             if let Some(interrupted) = ended {
                 *wait = None;
                 if let Some(notice) = wait_limit_notice(wait_limit, &interrupted) {
@@ -498,7 +546,11 @@ fn collect_turns(
             // Work that ended has queued all its events.
             event.or_else(|| events.try_next())
         } else if from_prompt {
-            smol::block_on(events.next())
+            let Some(event) = unless_stopped(stop, events.next()) else {
+                stopped = true;
+                break;
+            };
+            event
         } else {
             events.try_next()
         };
@@ -601,15 +653,27 @@ fn collect_turns(
         }
     }
     // The last turn gives the reply, and the run's totals count every turn.
-    let state = finished.map_or(state, |(_, last)| PrintTurnState {
+    let mut state = finished.map_or(state, |(_, last)| PrintTurnState {
         num_turns,
         usage,
         ..last
     });
+    if stopped {
+        state.is_error = true;
+        state.result_text = RUN_STOPPED.into();
+        state.stop_reason = None;
+    }
     Ok((state, cost))
 }
 
-pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
+/// Takes a share in {deferral} once the prompt is read, so that a stop request
+/// lets the run end its session.
+pub fn run(
+    params: HeadlessParams,
+    prompt_arg: Option<String>,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
     let HeadlessParams {
         cli,
         cwd,
@@ -647,6 +711,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         }
     };
 
+    *deferral = Some(stop.defer());
     let images = load_images(&image_paths)?;
     let prefs = StateDir::resolve()
         .map(|state| read_prefs(&state))
@@ -661,6 +726,8 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         command_registry.clone(),
         &config.disabled_tools,
     ));
+    // A server that ignores the end of its input outlives the session else.
+    let mcp = mcp_handle.clone();
 
     let terminal_result_emitted = std::cell::Cell::new(false);
     let state_dir = makima_storage::paths::state_dir().ok();
@@ -694,12 +761,18 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
             |catalog, active| catalog.discover(active, |_| {}),
         )?;
 
-        with_print_session(session, |session| {
+        with_print_session(session, stop, |session| {
             let handle = &session.handle;
             let admission =
                 PinnedCommandTarget::pin(session.root.clone()).map_err(|error| eyre!(error))?;
             let start = Instant::now();
-            let work = dispatch_print(&command_registry, &session.commands, literal, &admission)?;
+            let work = dispatch_print(
+                &command_registry,
+                &session.commands,
+                literal,
+                &admission,
+                stop,
+            )?;
             let session_id = &handle.session_id;
             let (mut result, verbose_out) = match work {
                 PrintWork::Turn(_) | PrintWork::Completed => {
@@ -742,6 +815,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
 
                         let (state, cost) = collect_turns(
                             session,
+                            stop,
                             wait,
                             wait_limit,
                             &mut verbose_out,
@@ -772,27 +846,37 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                     (result, None)
                 }
                 PrintWork::Compaction(instructions) => {
-                    let compacted = smol::block_on(handle.control_tx.compact_to(
+                    let compacting = handle.control_tx.compact_to(
                         admission.actor().map_err(|error| eyre!(error))?,
                         instructions,
                         CancelToken::none(),
-                    ));
-                    let mut result =
-                        operation_result(compacted.result.map(|()| String::new()), session_id);
-                    result.total_cost_usd = compacted.cost.unwrap_or_default();
+                    );
+                    let result = match unless_stopped(stop, compacting) {
+                        Some(compacted) => PrintResult {
+                            total_cost_usd: compacted.cost.unwrap_or_default(),
+                            ..operation_result(compacted.result.map(|()| String::new()), session_id)
+                        },
+                        None => operation_result(Err(RUN_STOPPED.into()), session_id),
+                    };
                     (result, None)
                 }
             };
             result.duration_ms = start.elapsed().as_millis();
             match format {
-                OutputFormat::Text => print!("{}", result.result),
+                OutputFormat::Text => write_out(io::stdout().lock(), &result.result),
                 OutputFormat::Json | OutputFormat::StreamJson => {
                     match verbose_out {
                         Some(VerboseOutput::Json(mut events)) => {
                             events.push(serde_json::to_value(&result)?);
-                            println!("{}", serde_json::to_string(&events)?);
+                            write_out(
+                                io::stdout().lock(),
+                                &(serde_json::to_string(&events)? + "\n"),
+                            );
                         }
-                        _ => println!("{}", serde_json::to_string(&result)?),
+                        _ => write_out(
+                            io::stdout().lock(),
+                            &(serde_json::to_string(&result)? + "\n"),
+                        ),
                     }
                     terminal_result_emitted.set(true);
                 }
@@ -806,6 +890,9 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
             }
         })
     })();
+    if let Some(mcp) = mcp {
+        smol::block_on(mcp.shutdown());
+    }
     if let (Err(error), true, false) = (
         &outcome,
         matches!(format, OutputFormat::Json | OutputFormat::StreamJson),
@@ -823,7 +910,10 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
             total_cost_usd: 0.0,
             usage: TokenUsage::default(),
         };
-        println!("{}", serde_json::to_string(&result)?);
+        write_out(
+            io::stdout().lock(),
+            &(serde_json::to_string(&result)? + "\n"),
+        );
     }
     outcome
 }

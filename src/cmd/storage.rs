@@ -5,11 +5,9 @@ use std::io::{self, BufRead, BufWriter, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 
-use async_signal::Signals;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
-use futures_lite::StreamExt;
-use makima_cli::{SHUTDOWN_SIGNALS, is_yes, prepare_serve, print_lines};
+use makima_cli::{Front, is_yes, prepare_serve, print_lines, run_until_stopped};
 use makima_storage::StateDir;
 use makima_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
 use makima_storage::store::LOAD_PAGE_BYTES;
@@ -22,15 +20,14 @@ pub const NOTHING_TO_PRUNE_MSG: &str = "nothing to prune: there is no sessions/a
 pub const PRUNE_PROMPT: &str = "delete it? [y/N] ";
 pub const PRUNE_DECLINED_MSG: &str = "kept the archive";
 pub const PRUNED_MSG: &str = "deleted the archive, freed";
-/// `serve` with signals: runs until SIGINT or SIGTERM (Ctrl-C on Windows).
+/// `serve` until SIGINT, SIGTERM or SIGHUP (Ctrl-C on Windows).
 pub fn serve(dir: &StateDir, listen: SocketAddr, advertise: Option<String>) -> Result<()> {
-    let serving = prepare_serve(dir, listen, advertise, &mut io::stderr())?;
-    let mut signals = Signals::new(SHUTDOWN_SIGNALS).context("listen for shutdown signals")?;
-    serving.run(async move {
-        signals.next().await;
-    })?;
-    eprintln!("{STOPPED_MSG}");
-    Ok(())
+    run_until_stopped(Front::Server, |stop, _| {
+        let serving = prepare_serve(dir, listen, advertise, &mut io::stderr())?;
+        serving.run(stop.requested())?;
+        eprintln!("{STOPPED_MSG}");
+        Ok(())
+    })
 }
 
 /// Every record of the session, one JSON line each, header first: what

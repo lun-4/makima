@@ -1722,6 +1722,50 @@ fn an_unprompted_turn_cancelled_before_it_starts_has_a_result_only_for_a_message
     assert_eq!(result["num_turns"], 1);
 }
 
+/// A stop request cancels the turn in flight as an interrupt does, and its
+/// result reaches the client before the session ends.
+#[test]
+fn a_stop_request_cancels_the_turn_in_flight_and_reports_it() {
+    let session = pending_sdk_session();
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    smol::block_on(finish_unless_stopped(
+        &stop,
+        &session.shared,
+        &session.handle.manager,
+        std::future::pending(),
+    ))
+    .unwrap();
+    let result = session
+        .out_rx
+        .try_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .find(|message| message["type"] == "result")
+        .expect("the cancelled turn reported before the stop went on");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["subtype"], SDK_ERROR_RESULT_SUBTYPE);
+    smol::block_on(session.coordinator.close()).unwrap();
+}
+
+#[test]
+fn a_stop_request_ends_the_wait_for_a_line() {
+    let (_input, lines) = flume::bounded(STDIN_READ_AHEAD);
+    let stop = StopRequest::default();
+    stop.request_for_test();
+    assert!(next_line(&lines, &stop).is_none());
+}
+
+#[test]
+fn lines_are_read_until_the_input_ends() {
+    const INPUT: &[u8] = b"first\n\nlast\n";
+    let lines = read_lines(INPUT);
+    let stop = StopRequest::default();
+    let read: Vec<String> = iter::from_fn(|| next_line(&lines, &stop))
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(read, ["first", "", "last"]);
+}
+
 impl PendingSdkSession {
     fn admit(&self) {
         let input = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
@@ -1991,7 +2035,7 @@ fn session_end_closes_retired_runtimes_after_output_loss() {
     let (session, retired, _out_rx) = session_with_a_retired_runtime(&directory);
     let current = session.current();
     close_output(&current.shared);
-    end_session(session, std::future::pending()).unwrap();
+    end_session(session, std::future::pending(), &StopRequest::default()).unwrap();
     for runtime in [current, retired] {
         let id = runtime.handle.session_id.id();
         assert!(SessionCoordinatorHandle::resolve(id).is_err());
@@ -2007,7 +2051,7 @@ fn a_failed_close_still_ends_the_session() {
     let current_id = session.current().handle.session_id.id();
     smol::block_on(retired.handle.writer().unwrap().close()).unwrap();
     drop(retired);
-    assert!(end_session(session, async { Ok(()) }).is_err());
+    assert!(end_session(session, async { Ok(()) }, &StopRequest::default()).is_err());
     assert!(SessionCoordinatorHandle::resolve(current_id).is_err());
     assert!(out_rx.is_disconnected());
 }

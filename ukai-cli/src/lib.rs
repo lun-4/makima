@@ -14,7 +14,7 @@ use clap::{CommandFactory, FromArgMatches};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use makima_cli::storage_setup::{StorageServer, open_store_or_warn, select_from_env};
-use makima_cli::{logging, run_until_stopped};
+use makima_cli::{Front, logging, run_until_stopped};
 use makima_config::env::ClientEnv;
 use makima_config::{Config, StorageConfig};
 use makima_storage::StateDir;
@@ -78,7 +78,7 @@ fn threads(state: StateDir, storage_server: Option<StorageServer>) -> Result<()>
     open_store_or_warn(&select_from_env(storage_server)?, &state)?;
     logging::init(&StorageConfig::default(), &ClientEnv::default());
     let cwd = env::current_dir().context(CWD_ERR)?;
-    run_until_stopped(|stop, deferral| {
+    run_until_stopped(Front::Terminal, |stop, deferral| {
         *deferral = Some(stop.defer());
         let stop = stop.clone();
         let params = UkaiParams { state, cwd, stop };

@@ -103,15 +103,17 @@ If both `--yolo` and `--permission-mode` are set, the explicit mode wins. Unknow
 
 Several other Claude Code flags are accepted and ignored so existing scripts keep parsing. Makima prints a warning when you pass one of them.
 
-## Stopping the TUI from outside
+## Stopping Makima from outside
 
 Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved (in a session that has a message), and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save. While it is open, `SIGINT` is left to it: neither Ctrl+C there nor `kill -INT` ends Makima.
 
-The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. The TUI then ends at once. What it could not save by then is lost, and a session can be opened again after a few seconds.
+The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. Makima then ends at once. What it could not save by then is lost, and a session can be opened again after a few seconds.
 
-`makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`.
+[Headless runs](/docs/headless/) and [ACP](/docs/acp/) end the same way. The turn that runs is cancelled, and the client hears of it: print mode writes its result with `is_error`, SDK mode sends a `result` for the turn, and ACP answers the open prompt with `cancelled`. On Linux a client that no longer reads the output counts as `SIGHUP`, so `makima --print | head -1` exits with 129 and without an error. The end of stdin alone is no request to stop: the work that runs still finishes.
 
-This is about the TUI on Linux and macOS. On Windows, closing the console ends Makima without a shutdown. Headless runs end at once on a signal on every system.
+`makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`. The daemon, its workers and `makima storage serve` stop in order too, and exit with 0 then; a second signal ends them at once.
+
+This is about Linux and macOS. On Windows only Ctrl+C asks Makima to stop, and closing the console ends it without a shutdown.
 
 ## Subcommands
 

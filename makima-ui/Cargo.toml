@@ -47,9 +47,6 @@ shell-words = { workspace = true }
 open = { workspace = true }
 
 
-[target.'cfg(unix)'.dependencies]
-signal-hook-registry = { workspace = true }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 

@@ -1,8 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::iter;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -53,10 +51,6 @@ use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::{StateDir, client_sessions};
-#[cfg(target_os = "linux")]
-use rustix::event::{PollFd, PollFlags, poll};
-#[cfg(target_os = "linux")]
-use rustix::io::retry_on_intr;
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -75,6 +69,9 @@ mod operations;
 use operations::{send_background_command, send_command_turn, send_manual_compaction};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
+/// How long a stop waits for what is still to be written. A client that no
+/// longer reads must not hold it up.
+const WRITE_LIMIT_ON_STOP: Duration = Duration::from_secs(3);
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
 const INVALID_REQUEST_CODE: i32 = -32600;
 const INVALID_PARAMS_CODE: i32 = -32602;
@@ -333,6 +330,7 @@ enum Step {
     Line(String),
     InputClosed,
     Dispatched(InputDispatch),
+    Stopped,
 }
 
 impl Server {
@@ -369,49 +367,81 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         .discover(params.model.id.provider.to_string(), |_| {});
     let (in_tx, in_rx) = flume::unbounded::<String>();
     let _reader_task = smol::spawn(read_stdin(in_tx));
-    let next_line = || async {
-        in_rx
-            .recv_async()
-            .await
-            .map_or(Step::InputClosed, Step::Line)
-    };
-    loop {
-        let step = match server.dispatch.as_mut() {
-            Some(dispatch) => {
-                smol::future::or(next_line(), async {
-                    Step::Dispatched((&mut dispatch.future).await)
-                })
-                .await
-            }
-            None => next_line().await,
-        };
-        match step {
-            Step::Line(line) => handle_line(&mut server, &line, &params).await,
-            Step::Dispatched(dispatched) => respond_dispatch(&mut server, dispatched).await,
-            Step::InputClosed => break,
-        }
-    }
-
-    finish(
-        &mut server,
-        smol::future::or(
-            async {
-                let _ = output_closed.recv_async().await;
-            },
-            reader_gone(std::io::stdout()),
-        ),
-        params.config.background_wait_limit(),
-    )
+    serve_input(&mut server, &in_rx, &params, async {
+        let _ = output_closed.recv_async().await;
+    })
     .await;
     drop(server);
-    writer_task.await;
+    if params.stop.is_requested() {
+        smol::future::or(writer_task, async {
+            smol::Timer::after(WRITE_LIMIT_ON_STOP).await;
+            warn!(
+                limit_secs = WRITE_LIMIT_ON_STOP.as_secs(),
+                "acp output not flushed before the stop"
+            );
+        })
+        .await;
+    } else {
+        writer_task.await;
+    }
 
     Ok(())
 }
 
+/// Serves {lines} until the client closes its input or a stop is requested,
+/// and closes the session. A stop cancels what runs instead of finishing it.
+async fn serve_input(
+    server: &mut Server,
+    lines: &Receiver<String>,
+    params: &AcpParams,
+    output_closed: impl Future<Output = ()>,
+) {
+    let stop = &params.stop;
+    let next_line = || async {
+        lines
+            .recv_async()
+            .await
+            .map_or(Step::InputClosed, Step::Line)
+    };
+    let stopped = || async {
+        stop.requested().await;
+        Step::Stopped
+    };
+    loop {
+        let step = match server.dispatch.as_mut() {
+            Some(dispatch) => {
+                smol::future::or(
+                    stopped(),
+                    smol::future::or(next_line(), async {
+                        Step::Dispatched((&mut dispatch.future).await)
+                    }),
+                )
+                .await
+            }
+            None => smol::future::or(stopped(), next_line()).await,
+        };
+        match step {
+            Step::Line(line) => handle_line(server, &line, params).await,
+            Step::Dispatched(dispatched) => respond_dispatch(server, dispatched).await,
+            Step::InputClosed => break,
+            Step::Stopped => {
+                info!("acp stop requested, closing the session");
+                return close_session(server).await;
+            }
+        }
+    }
+
+    finish(
+        server,
+        smol::future::or(output_closed, stop.requested()),
+        params.config.background_wait_limit(),
+    )
+    .await;
+}
+
 /// The client closed its input: the prompt still dispatching and the work in
-/// flight end first, unless {output_closed} disconnects, as nobody would read
-/// what they report. Then the session closes.
+/// flight end first, unless {output_gone} resolves, as nobody would read what
+/// they report or a stop was requested. Then the session closes.
 async fn finish(
     server: &mut Server,
     output_gone: impl Future<Output = ()>,
@@ -447,27 +477,6 @@ async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
             return;
         }
     }
-}
-
-/// Resolves once nobody can read {output} any more. The writer only learns
-/// that from its next write, and work that waits writes nothing.
-#[cfg(target_os = "linux")]
-async fn reader_gone(output: impl AsFd + Send + 'static) {
-    let polled = smol::unblock(move || {
-        // A lost reader is reported even when no event is asked for.
-        let mut output = [PollFd::new(&output, PollFlags::empty())];
-        retry_on_intr(|| poll(&mut output, None))
-    })
-    .await;
-    if let Err(error) = polled {
-        warn!(%error, "cannot watch the acp output");
-        smol::future::pending().await
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn reader_gone<T>(_output: T) {
-    smol::future::pending().await
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {

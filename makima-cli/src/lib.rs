@@ -12,4 +12,4 @@ pub use serving::{
     ALREADY_SERVING_ERR, DEFAULT_LISTEN, SERVING_MSG, Serving, UNSPECIFIED_LISTEN_ERR,
     prepare_serve,
 };
-pub use stopping::{SHUTDOWN_SIGNALS, flush_defaults, run_until_stopped};
+pub use stopping::{Front, flush_defaults, run_until_stopped};

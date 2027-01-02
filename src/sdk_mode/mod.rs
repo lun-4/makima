@@ -6,12 +6,14 @@
 use makima_domain::LockExt;
 use std::any::Any;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use event_listener::Event;
@@ -41,6 +43,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
     SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
+use makima_agent::stop::{Deferral, StopRequest};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
@@ -93,6 +96,12 @@ const SESSION_ID_CONFLICT: &str =
 const FORK_DESTINATION_EXISTS: &str = "--fork-session requires a new --session-id";
 const CONTINUING_PERMISSION_MODE: &str = "cannot apply --permission-mode to a continuing root turn; omit the flag or set MAKIMA_CONTINUE_ALL_AGENTS=0";
 const RESET_COMMAND: &str = "/reset";
+/// Lines read from stdin before the loop took them, as a blocking read had none.
+const STDIN_READ_AHEAD: usize = 0;
+/// How long the work that a stop request cancelled has to report its result.
+const STOP_REPORT_LIMIT: Duration = Duration::from_secs(3);
+/// How long the client has to read what was sent, once a stop request came.
+const WRITER_LIMIT: Duration = Duration::from_secs(3);
 const CHILD_SESSION_RESET: &str = "resetting the session is unsupported for child agents";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -911,11 +920,18 @@ fn sdk_command_error(error: impl ToString) -> CommandError {
     CommandError::Producer(error.to_string().into())
 }
 
-pub fn run(params: HeadlessParams) -> Result<()> {
+/// Takes a share in {deferral} before anything starts that the session ends.
+pub fn run(
+    params: HeadlessParams,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
     params.cli.warn_ignored_flags();
     let storage = StateDir::resolve().context("resolve state dir")?;
     let (out_tx, out_rx) = flume::unbounded::<String>();
-    let writer_thread = std::thread::spawn(move || {
+    let (written, writer_done) = flume::bounded::<Infallible>(0);
+    let writer_thread = thread::spawn(move || {
+        let _written = written;
         let mut stdout = io::stdout().lock();
         while let Ok(line) = out_rx.recv() {
             if writeln!(stdout, "{line}").and(stdout.flush()).is_err() {
@@ -923,10 +939,12 @@ pub fn run(params: HeadlessParams) -> Result<()> {
             }
         }
     });
+    *deferral = Some(stop.defer());
     let session = SdkSession::new(params, storage, out_tx)?;
     let (user_tx, dispatcher) = session.spawn_dispatcher();
+    let lines = read_lines(io::stdin());
     let input_result = (|| -> Result<()> {
-        for line in io::stdin().lock().lines() {
+        while let Some(line) = next_line(&lines, stop) {
             let line = line.context("read stdin")?;
             if line.is_empty() {
                 continue;
@@ -948,37 +966,97 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     })();
 
     drop(user_tx);
-    let ended = end_session(session, dispatcher);
-    if writer_thread.join().is_err() {
-        warn!("SDK stdout writer panicked");
-    }
+    let ended = end_session(session, dispatcher, stop);
+    join_writer(writer_thread, &writer_done, stop);
     input_result.and(ended)
 }
 
+/// Reads {input} on a thread of its own, so that waiting for a line does not
+/// keep a stop request waiting.
+fn read_lines(input: impl Read + Send + 'static) -> Receiver<io::Result<String>> {
+    let (line_tx, lines) = flume::bounded(STDIN_READ_AHEAD);
+    thread::spawn(move || {
+        for line in BufReader::new(input).lines() {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// The next line of {lines}, or `None` at the end of the input or once a stop
+/// request came first.
+fn next_line(
+    lines: &Receiver<io::Result<String>>,
+    stop: &StopRequest,
+) -> Option<io::Result<String>> {
+    smol::block_on(smol::future::or(
+        async { lines.recv_async().await.ok() },
+        async {
+            stop.requested().await;
+            None
+        },
+    ))
+}
+
+/// Joins {writer} once it wrote everything. After a stop request a client that
+/// stopped reading gets {WRITER_LIMIT}, and then nothing more.
+fn join_writer(writer: JoinHandle<()>, done: &Receiver<Infallible>, stop: &StopRequest) {
+    let ended = smol::block_on(smol::future::or(
+        async {
+            let _ = done.recv_async().await;
+            true
+        },
+        async {
+            stop.requested().await;
+            smol::Timer::after(WRITER_LIMIT).await;
+            false
+        },
+    ));
+    if !ended {
+        warn!(limit = ?WRITER_LIMIT, "the SDK client stopped reading, leaving its output behind");
+    } else if writer.join().is_err() {
+        warn!("SDK stdout writer panicked");
+    }
+}
+
 /// Waits for the work in flight, then closes every runtime. A failure skips
-/// none of these steps, and the first one is returned.
+/// none of these steps, and the first one is returned. A stop request cancels
+/// the work in flight instead.
 fn end_session(
     session: Arc<SdkSession>,
     dispatcher: impl Future<Output = Result<()>>,
+    stop: &StopRequest,
 ) -> Result<()> {
     session.input_closed.store(true, Ordering::Release);
     let ending = session.current();
     let wait_limit = session.params.config.background_wait_limit();
-    let dispatched = smol::block_on(finish_in_flight(
+    let dispatched = smol::block_on(finish_unless_stopped(
+        stop,
         &ending.shared,
         &ending.handle.manager,
-        &ending.handle.answers,
-        dispatcher,
-        wait_limit,
+        finish_in_flight(
+            &ending.shared,
+            &ending.handle.manager,
+            &ending.handle.answers,
+            dispatcher,
+            wait_limit,
+        ),
     ));
     drop(ending);
     let runtime = session.current();
-    let finished = smol::block_on(finish_in_flight(
+    let finished = smol::block_on(finish_unless_stopped(
+        stop,
         &runtime.shared,
         &runtime.handle.manager,
-        &runtime.handle.answers,
-        async { Ok(()) },
-        wait_limit,
+        finish_in_flight(
+            &runtime.shared,
+            &runtime.handle.manager,
+            &runtime.handle.answers,
+            async { Ok(()) },
+            wait_limit,
+        ),
     ));
     session.params.lua_handle.clear_orchestration_services();
     let drained = smol::block_on(session.drain_retired());
@@ -1554,15 +1632,52 @@ fn cancel_sdk_work(shared: &Mutex<Shared>) {
 /// Waits for the pump to report the dispatch in flight, unless it has
 /// stopped or already reported it.
 async fn end_dispatch(shared: &Mutex<Shared>, result: DispatchResult) {
+    report_through_pump(shared, result, |shared| shared.dispatching).await;
+}
+
+/// Waits for the pump to report {result} after the events queued by now, if
+/// it runs and {wanted} holds.
+async fn report_through_pump(
+    shared: &Mutex<Shared>,
+    result: DispatchResult,
+    wanted: fn(&Shared) -> bool,
+) {
     let (reported, done) = flume::bounded(1);
     {
         let shared = shared.lock_unpoisoned();
-        if shared.output_closed || !shared.dispatching {
+        if shared.output_closed || !wanted(&shared) {
             return;
         }
         let _ = shared.dispatch_end.0.send(DispatchEnd { result, reported });
     }
     let _ = done.recv_async().await;
+}
+
+/// {finishing}, unless a stop request comes first. Then the work in flight is
+/// cancelled as an interrupt does, and has {STOP_REPORT_LIMIT} to report, the
+/// results that a dispatch held included.
+async fn finish_unless_stopped(
+    stop: &StopRequest,
+    shared: &Mutex<Shared>,
+    graph: &AgentManagerHandle,
+    finishing: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    smol::future::or(finishing, async {
+        stop.requested().await;
+        cancel_sdk_work(shared);
+        smol::future::or(
+            async {
+                graph.wait_settled().await;
+                report_through_pump(shared, DispatchResult::Elsewhere, |_| true).await;
+            },
+            async {
+                smol::Timer::after(STOP_REPORT_LIMIT).await;
+            },
+        )
+        .await;
+        Ok(())
+    })
+    .await
 }
 
 /// The pump stopped (stdout broke): the work in flight can no longer report,

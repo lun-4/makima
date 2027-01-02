@@ -56,6 +56,7 @@ use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
+use makima_agent::stop::StopRequest;
 use makima_agent::test_util::{GateCall, HANG_GUARD, TINY_PNG, gated_writer};
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
@@ -897,6 +898,7 @@ fn test_params(model: Model, cwd: PathBuf) -> AcpParams {
         trust_mode: TrustMode::Consult,
         trust_policy: Arc::default(),
         elsewhere: None,
+        stop: StopRequest::default(),
     }
 }
 
@@ -7167,6 +7169,76 @@ fn input_end_drops_a_stuck_dispatch_once_the_output_is_gone() {
     });
 }
 
+#[derive(Clone, Copy)]
+enum RunningWork {
+    Turn,
+    StuckDispatch,
+}
+
+/// A stop cancels what the client waits for instead of finishing it, whether
+/// its input is still open or already ended, and closes the session.
+#[test_case(RunningWork::Turn, true ; "turn_with_input_open")]
+#[test_case(RunningWork::Turn, false ; "turn_after_input_end")]
+#[test_case(RunningWork::StuckDispatch, true ; "stuck_dispatch")]
+fn a_stop_answers_the_running_prompt_cancelled(running: RunningWork, input_open: bool) {
+    const STUCK_COMMAND: &str = "/stuck";
+    const RUNNING_PROMPT: &str = "running prompt";
+    const PROMPT_ID: i64 = 44;
+    const SERVED_WITHOUT_STOP: &str = "the server ended before the stop";
+    const STILL_SERVING: &str = "the session did not close after a stop";
+    smol::block_on(async {
+        let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+        install_command(&mut srv, STUCK_COMMAND, Arc::new(StuckCommand));
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        let id = RequestId::Number(PROMPT_ID);
+        match running {
+            RunningWork::Turn => {
+                handle_prompt(
+                    &mut srv,
+                    &prompt_request(&session_id, RUNNING_PROMPT, false),
+                    &id,
+                )
+                .await
+                .unwrap();
+                assert_eq!(turns.next_text().await, RUNNING_PROMPT);
+            }
+            RunningWork::StuckDispatch => {
+                start_prompt(
+                    &mut srv,
+                    &prompt_request(&session_id, STUCK_COMMAND, false),
+                    &id,
+                )
+                .unwrap();
+            }
+        }
+        let params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            PathBuf::from("/project"),
+        );
+        let (lines_tx, lines) = flume::unbounded::<String>();
+        let _input = input_open.then_some(lines_tx);
+        {
+            let mut serving = Box::pin(serve_input(
+                &mut srv,
+                &lines,
+                &params,
+                smol::future::pending(),
+            ));
+            assert!(
+                poll_once(&mut serving).await.is_none(),
+                "{SERVED_WITHOUT_STOP}"
+            );
+            params.stop.request_for_test();
+            within(serving, STILL_SERVING).await;
+        }
+        assert!(srv.session.is_none());
+        assert_eq!(
+            prompt_terminal(&out_rx, PROMPT_ID).await["result"]["stopReason"],
+            CANCELLED
+        );
+    });
+}
+
 #[test]
 fn completed_lua_slash_prompt_returns_without_agent_input() {
     let (mut srv, _, out_rx, turns) = server_awaiting_answer();
@@ -8179,17 +8251,4 @@ fn the_writer_ends_once_the_client_stops_reading() {
         write_messages(out_rx, ClosedOutput),
         WRITER_OUTLIVED_OUTPUT,
     ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_lost_client_is_noticed_without_a_write() {
-    const UNNOTICED: &str = "a closed output was not noticed";
-    let (client, output) = std::io::pipe().unwrap();
-    smol::block_on(async {
-        let mut gone = Box::pin(reader_gone(output));
-        assert!(smol::future::poll_once(&mut gone).await.is_none());
-        drop(client);
-        within(gone, UNNOTICED).await;
-    });
 }

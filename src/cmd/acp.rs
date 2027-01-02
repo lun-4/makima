@@ -5,7 +5,9 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use makima_agent::stop::{Deferral, StopRequest};
 use makima_agent::{command, model_tiers, tools::ToolRegistry};
+use makima_cli::{Front, run_until_stopped};
 use makima_config::load_env_files;
 use makima_config::project::{self, TrustMode};
 use makima_lua::PluginHost;
@@ -22,6 +24,19 @@ pub fn run(
     cwd: PathBuf,
     model_arg: Option<ModelId>,
     trust_mode: TrustMode,
+) -> Result<()> {
+    run_until_stopped(Front::Client, |stop, deferral| {
+        serve(cli, cwd, model_arg, trust_mode, stop, deferral)
+    })
+}
+
+fn serve(
+    cli: &Cli,
+    cwd: PathBuf,
+    model_arg: Option<ModelId>,
+    trust_mode: TrustMode,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     open_store_or_warn(&cli.storage_selection()?, &storage)?;
@@ -69,6 +84,7 @@ pub fn run(
 
     let lua_event_handle = plugin_host.event_handle();
     let yolo = config.permissions.yolo;
+    *deferral = Some(stop.defer());
 
     let result = makima_acp::run(makima_acp::AcpParams {
         model,
@@ -91,6 +107,7 @@ pub fn run(
         trust_mode,
         trust_policy: Arc::new(config.trust),
         elsewhere,
+        stop: stop.clone(),
     });
     drop(standard_commands);
     result

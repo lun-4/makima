@@ -13,8 +13,8 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
 
-use crate::stop::StopRequest;
 use crate::terminal;
+use makima_agent::stop::StopRequest;
 use ratatui::DefaultTerminal;
 
 use super::{

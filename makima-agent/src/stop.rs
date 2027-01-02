@@ -1,17 +1,48 @@
-//! Ending the TUI from outside: a signal, or a terminal that is gone.
+//! Ending a process from outside: a signal, a terminal that is gone, or a
+//! client that no longer reads. Every mode of makima stops through this.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_lock::OnceCell;
 
 /// Added to the number of a signal, as shells report a process it ended.
 const SIGNAL_EXIT_BASE: i32 = 128;
 const NO_SIGNAL: i32 = 0;
+/// The number of SIGHUP on every system that has it. A terminal or a client
+/// that is gone counts as one.
+const HANGUP: i32 = 1;
+/// `timeout` and some supervisors signal the process and then its group, so
+/// one request can arrive twice. Only a later signal is a second request.
+const REPEAT_AFTER: Duration = Duration::from_secs(1);
+/// The sum of the limits of a normal shutdown, so it only ends one that hangs
+/// where no limit holds: 3 s for what was sent, 25 s until the sessions have
+/// saved, 3 s for settings, and 29 s until they are over.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
+/// Another limit in seconds, for tests.
+const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
+/// Without any time, every signal would be a forced exit.
+const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(1);
+/// For a hangup that does not wake `poll`, and a deferral that ends.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// SIGHUP, SIGINT, SIGTERM, or a terminal that is gone, which counts as SIGHUP.
-/// Clones share one request. Windows never makes one: it has none of the
-/// signals, Ctrl+C is a key, and closing the console ends the process.
+/// What a process watches, besides the signals and its terminal.
+#[derive(Default)]
+pub struct Watching {
+    /// Standard output goes to a program that is the only client, as in print
+    /// mode, SDK mode and ACP. Once it reads no more, that counts as SIGHUP.
+    /// Only Linux tells it before the next write.
+    pub client_on_stdout: bool,
+    /// Runs on the watching thread right before a forced exit, where the other
+    /// threads may hold any lock: it must take none and must not wait.
+    pub before_forced_exit: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// SIGHUP, SIGINT, SIGTERM, a terminal that is gone, or a client that is gone.
+/// A second signal, or a shutdown that takes longer than its limit, ends the
+/// process at once. Clones share one request. Windows only has Ctrl+C, which
+/// is a key while a TUI has the console.
 #[derive(Clone, Default)]
 pub struct StopRequest(Arc<Shared>);
 
@@ -50,8 +81,8 @@ impl StopRequest {
         Deferral(self.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn request_for_test(&self) {
+    #[cfg(debug_assertions)]
+    pub fn request_for_test(&self) {
         const ANY_SIGNAL: i32 = 15;
         self.0.signal.store(ANY_SIGNAL, Ordering::Release);
         let _ = self.0.requested.set_blocking(());
@@ -71,15 +102,89 @@ impl Drop for Deferral {
     }
 }
 
+fn shutdown_limit(setting: Option<&str>) -> Duration {
+    setting
+        .and_then(|secs| secs.parse().ok())
+        .map_or(SHUTDOWN_LIMIT, Duration::from_secs)
+        .max(MIN_SHUTDOWN_LIMIT)
+}
+
+fn configured_limit() -> Duration {
+    shutdown_limit(std::env::var(SHUTDOWN_LIMIT_ENV).ok().as_deref())
+}
+
+/// Whether a signal insists on a request made {since} ago. A closing window
+/// can send SIGHUP several times, from the kernel, the shell and the
+/// terminal, so a repeated one never cuts the shutdown short.
+fn insists(signal: i32, since: Duration) -> bool {
+    signal != HANGUP && since >= REPEAT_AFTER
+}
+
 #[cfg(not(unix))]
-impl StopRequest {
-    pub fn watch() -> std::io::Result<Self> {
-        Ok(Self::default())
+mod other {
+    use std::io;
+    use std::process;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Instant;
+
+    use async_signal::{Signal, Signals};
+    use futures_lite::StreamExt;
+    use futures_lite::future::or;
+    use tracing::{info, warn};
+
+    use super::{CHECK_INTERVAL, NO_SIGNAL, StopRequest, Watching, configured_limit, insists};
+
+    const INTERRUPT: i32 = 2;
+
+    impl StopRequest {
+        /// Ctrl+C asks, as SIGINT does elsewhere.
+        pub fn watch(_watching: Watching) -> io::Result<Self> {
+            let mut signals = Signals::new([Signal::Int])?;
+            let request = Self::default();
+            let watching = request.clone();
+            let limit = configured_limit();
+            thread::Builder::new()
+                .name("stop-watch".into())
+                .spawn(move || {
+                    smol::block_on(async {
+                        if signals.next().await.is_none() {
+                            return;
+                        }
+                        let at = Instant::now();
+                        let first = &watching.0.signal;
+                        let _ = first.compare_exchange(
+                            NO_SIGNAL,
+                            INTERRUPT,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        let _ = watching.0.requested.set_blocking(());
+                        info!(signal = INTERRUPT, "signal received, shutting down");
+                        loop {
+                            let left = limit.saturating_sub(at.elapsed());
+                            if !watching.is_deferred() || left.is_zero() {
+                                break;
+                            }
+                            let again = or(async { signals.next().await.is_some() }, async {
+                                smol::Timer::after(left.min(CHECK_INTERVAL)).await;
+                                false
+                            });
+                            if again.await && insists(INTERRUPT, at.elapsed()) {
+                                break;
+                            }
+                        }
+                        warn!("exiting without a shutdown");
+                        process::exit(watching.exit_code().unwrap_or_default());
+                    })
+                })?;
+            Ok(request)
+        }
+
+        pub fn check_terminal(&self) {}
+
+        pub fn leave_interrupts_to_editor(&self, _editing: bool) {}
     }
-
-    pub fn check_terminal(&self) {}
-
-    pub(crate) fn leave_interrupts_to_editor(&self, _editing: bool) {}
 }
 
 #[cfg(unix)]
@@ -87,7 +192,6 @@ pub use unix::is_ignored;
 
 #[cfg(unix)]
 mod unix {
-    use std::env;
     use std::fs::{File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::mem;
@@ -104,27 +208,15 @@ mod unix {
     use signal_hook_registry::register;
     use tracing::{info, warn};
 
-    use super::{NO_SIGNAL, Shared, StopRequest};
-    use crate::terminal::{self, Release};
+    use super::{
+        CHECK_INTERVAL, NO_SIGNAL, Shared, StopRequest, Watching, configured_limit, insists,
+    };
 
     const STOP_SIGNALS: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
     const STANDARD_FDS: [RawFd; 3] = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
     const NULL_DEVICE: &str = "/dev/null";
     /// `poll` skips a negative descriptor.
     const NO_FD: RawFd = -1;
-    /// `timeout` and some supervisors signal the process and then its group, so
-    /// one request can arrive twice. Only a later signal is a second request.
-    const REPEAT_AFTER: Duration = Duration::from_secs(1);
-    /// The sum of the limits of a normal shutdown, so it only ends one that hangs
-    /// where no limit holds: 3 s for what was sent, 25 s until the sessions have
-    /// saved, 3 s for settings, and 29 s until they are over.
-    const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
-    /// Another limit in seconds, for tests.
-    const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
-    /// Without any time, every signal would be a forced exit.
-    const MIN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(1);
-    /// For a hangup that does not wake `poll`, and a deferral that ends.
-    const CHECK_INTERVAL: Duration = Duration::from_secs(1);
     /// The thread that gets a Ctrl+C can be so slow to handle it that the editor
     /// it ended is gone by then.
     const LATE_INTERRUPT: Duration = Duration::from_secs(2);
@@ -134,8 +226,10 @@ mod unix {
     pub(super) struct Watched {
         /// The standard descriptors that were a terminal at startup.
         terminal: Vec<RawFd>,
+        /// Standard output, while it goes to the client through a pipe or a socket.
+        client: Option<RawFd>,
         nowhere: Nowhere,
-        release: Option<Release>,
+        before_forced_exit: Option<Box<dyn Fn() + Send + Sync>>,
         start: Instant,
         /// Until when Ctrl+C is meant for an editor, in milliseconds after
         /// `start`.
@@ -144,8 +238,8 @@ mod unix {
         limit: Duration,
     }
 
-    /// Where the descriptors of a closed terminal lead: input that is never
-    /// ready, and output that is dropped.
+    /// Where the descriptors of a closed terminal or client lead: input that is
+    /// never ready, and output that is dropped.
     struct Nowhere {
         input: UnixStream,
         _writer: UnixStream,
@@ -158,6 +252,7 @@ mod unix {
         pub(super) const TERMINAL_GONE: u8 = 1;
         pub(super) const TOO_LATE: u8 = 2;
         pub(super) const EXITING: u8 = 3;
+        pub(super) const CLIENT_GONE: u8 = 4;
     }
 
     impl Watched {
@@ -166,45 +261,34 @@ mod unix {
         }
     }
 
-    fn shutdown_limit(setting: Option<&str>) -> Duration {
-        setting
-            .and_then(|secs| secs.parse().ok())
-            .map_or(SHUTDOWN_LIMIT, Duration::from_secs)
-            .max(MIN_SHUTDOWN_LIMIT)
-    }
-
-    /// Whether a signal insists on a request made {since} ago. A closing window
-    /// can send SIGHUP several times, from the kernel, the shell and the
-    /// terminal, so a repeated one never cuts the shutdown short.
-    fn insists(signal: i32, since: Duration) -> bool {
-        signal != libc::SIGHUP && since >= REPEAT_AFTER
-    }
-
     impl StopRequest {
         /// Watches on a thread of its own, since the main thread may be in an
         /// editor, a plugin load or a shutdown that hangs. A signal that is
         /// ignored, as `nohup` does, stays ignored, here and in child processes.
-        pub fn watch() -> io::Result<Self> {
+        pub fn watch(watching: Watching) -> io::Result<Self> {
             let terminal: Vec<_> = STANDARD_FDS
                 .into_iter()
                 .filter(|&fd| is_terminal(fd))
                 .collect();
+            let client = (watching.client_on_stdout && is_pipe(libc::STDOUT_FILENO))
+                .then_some(libc::STDOUT_FILENO);
             let (input, writer) = UnixStream::pair()?;
             input.set_nonblocking(true)?;
             let (news, told) = UnixStream::pair()?;
             news.set_nonblocking(true)?;
             let watched = Watched {
-                release: terminal.first().and_then(|&fd| Release::new(fd)),
                 terminal,
+                client,
                 nowhere: Nowhere {
                     input,
                     _writer: writer,
                     output: OpenOptions::new().write(true).open(NULL_DEVICE)?,
                 },
+                before_forced_exit: watching.before_forced_exit,
                 start: Instant::now(),
                 editing_until: AtomicU64::new(0),
                 news,
-                limit: shutdown_limit(env::var(SHUTDOWN_LIMIT_ENV).ok().as_deref()),
+                limit: configured_limit(),
             };
             let request = Self(Arc::new(Shared {
                 watched: Some(watched),
@@ -246,15 +330,15 @@ mod unix {
         /// before the watching thread sees why.
         pub fn check_terminal(&self) {
             // On macOS a closed terminal still counts as one, and only `poll` tells.
-            let is_gone = |fd| wait(NO_FD, Some(fd), Duration::ZERO) || !is_terminal(fd);
+            let is_gone = |fd| hung_up(fd, Duration::ZERO) || !is_terminal(fd);
             if self.terminal().is_some_and(is_gone) {
-                self.lose_terminal();
+                self.lose(news::TERMINAL_GONE);
             }
         }
 
         /// Whether the shell keeps this process in the background, where it is
         /// stopped for changing the terminal. Without job control it never is.
-        pub(crate) fn in_background(&self) -> bool {
+        pub fn in_background(&self) -> bool {
             self.terminal().is_some_and(|fd| {
                 // SAFETY: both only read process state.
                 let (owner, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
@@ -264,7 +348,7 @@ mod unix {
 
         /// While an editor has the terminal, Ctrl+C in it reaches this process
         /// too unless the editor made it a key.
-        pub(crate) fn leave_interrupts_to_editor(&self, editing: bool) {
+        pub fn leave_interrupts_to_editor(&self, editing: bool) {
             if let Some(watched) = &self.0.watched {
                 let until = if editing {
                     u64::MAX
@@ -280,7 +364,7 @@ mod unix {
             watched.is_some_and(|it| it.now() < it.editing_until.load(Ordering::Acquire))
         }
 
-        pub(crate) fn requested_within(&self, limit: Duration) -> bool {
+        pub fn requested_within(&self, limit: Duration) -> bool {
             smol::block_on(or(
                 async {
                     self.requested().await;
@@ -305,8 +389,8 @@ mod unix {
             let Some(watched) = &self.0.watched else {
                 return;
             };
-            terminal::allow_from_background();
             let mut terminal = self.terminal();
+            let mut client = watched.client;
             let mut requested_at: Option<Instant> = None;
             loop {
                 let mut limit = CHECK_INTERVAL;
@@ -321,11 +405,17 @@ mod unix {
                     }
                     limit = limit.min(left);
                 }
-                let hung_up = wait(signals.as_raw_fd(), terminal, limit);
+                let [_, terminal_hung_up, client_hung_up] =
+                    wait(signals.as_raw_fd(), [terminal, client], limit);
                 // Before the signals, since what they wake may print.
-                if terminal.is_some_and(|fd| hung_up || !is_terminal(fd)) {
+                if terminal.is_some_and(|fd| terminal_hung_up || !is_terminal(fd)) {
                     terminal = None;
-                    self.lose_terminal();
+                    self.lose(news::TERMINAL_GONE);
+                    requested_at.get_or_insert_with(Instant::now);
+                }
+                if client.is_some() && client_hung_up {
+                    client = None;
+                    self.lose(news::CLIENT_GONE);
                     requested_at.get_or_insert_with(Instant::now);
                 }
                 let mut signal = [0];
@@ -343,17 +433,25 @@ mod unix {
             }
         }
 
-        /// Leads the descriptors of the closed terminal nowhere. Otherwise
-        /// output fails, on which `eprintln!` panics, and input is at its end,
-        /// which crossterm reads again and again without a pause.
-        fn lose_terminal(&self) {
+        /// Leads the descriptors of a closed terminal or client nowhere.
+        /// Otherwise output fails, on which `eprintln!` panics, and input is at
+        /// its end, which crossterm reads again and again without a pause.
+        fn lose(&self, why: u8) {
             let Some(Watched {
-                terminal, nowhere, ..
+                terminal,
+                client,
+                nowhere,
+                ..
             }) = &self.0.watched
             else {
                 return;
             };
-            for &fd in terminal {
+            let lost = if why == news::CLIENT_GONE {
+                client.as_slice()
+            } else {
+                terminal.as_slice()
+            };
+            for &fd in lost {
                 let to = if fd == libc::STDIN_FILENO {
                     nowhere.input.as_raw_fd()
                 } else {
@@ -362,7 +460,7 @@ mod unix {
                 // SAFETY: replaces a standard descriptor, which nothing owns.
                 unsafe { libc::dup2(to, fd) };
             }
-            self.request(libc::SIGHUP, news::TERMINAL_GONE);
+            self.request(libc::SIGHUP, why);
         }
 
         fn request(&self, signal: i32, news: u8) {
@@ -388,6 +486,7 @@ mod unix {
                 match news[0] {
                     news::SIGNAL => info!(signal, "signal received, shutting down"),
                     news::TERMINAL_GONE => info!("terminal is gone, shutting down"),
+                    news::CLIENT_GONE => info!("client is gone, shutting down"),
                     news::TOO_LATE => warn!("shutdown did not end in time"),
                     _ => {
                         warn!(signal, "exiting without a shutdown");
@@ -398,19 +497,20 @@ mod unix {
         }
 
         /// Ends the process from the watching thread, wherever the others are.
-        /// The terminal comes last, since a frame may still follow until then.
-        /// Skips the exit handlers, which could wait for another thread.
+        /// What runs before the exit comes last, since a frame may still follow
+        /// until then. Skips the exit handlers, which could wait for another
+        /// thread.
         fn exit_now(&self, watched: &Watched) -> ! {
             self.tell(news::EXITING);
             let until = Instant::now() + LOG_TIMEOUT;
             loop {
                 let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() || wait(NO_FD, Some(watched.news.as_raw_fd()), left) {
+                if left.is_zero() || hung_up(watched.news.as_raw_fd(), left) {
                     break;
                 }
             }
-            if let Some(release) = &watched.release {
-                release.run();
+            if let Some(before) = &watched.before_forced_exit {
+                before();
             }
             // SAFETY: ends the process and touches no memory of it.
             unsafe { libc::_exit(self.exit_code().unwrap_or_default()) }
@@ -420,6 +520,23 @@ mod unix {
     fn is_terminal(fd: RawFd) -> bool {
         // SAFETY: only asks the kernel about the descriptor.
         unsafe { libc::isatty(fd) == 1 }
+    }
+
+    /// Whether {fd} is a pipe or a socket, whose reader `poll` can tell is gone.
+    /// Only Linux tells it for a pipe that is written to.
+    fn is_pipe(fd: RawFd) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        // SAFETY: a zeroed stat is valid, and the call only fills it.
+        unsafe {
+            let mut status: libc::stat = mem::zeroed();
+            libc::fstat(fd, &mut status) == 0
+                && matches!(
+                    status.st_mode & libc::S_IFMT,
+                    libc::S_IFIFO | libc::S_IFSOCK
+                )
+        }
     }
 
     /// Whether nothing in this process, or in what it starts, hears of {signal}.
@@ -433,22 +550,26 @@ mod unix {
         }
     }
 
-    /// Waits until `input` is ready or `peer` hangs up, and answers whether it
-    /// did. What `peer` has to read does not wake it.
-    fn wait(input: RawFd, peer: Option<RawFd>, limit: Duration) -> bool {
+    fn hung_up(fd: RawFd, limit: Duration) -> bool {
+        wait(NO_FD, [Some(fd), None], limit)[1]
+    }
+
+    /// Waits until `input` is ready or one of `peers` hangs up, or reads no
+    /// more, and answers for each of them whether it did. What a peer has to
+    /// read does not wake it.
+    fn wait(input: RawFd, peers: [Option<RawFd>; 2], limit: Duration) -> [bool; 3] {
         let watch = |fd, events| libc::pollfd {
             fd,
             events,
             revents: 0,
         };
-        let mut fds = [
-            watch(input, libc::POLLIN),
-            watch(peer.unwrap_or(NO_FD), libc::POLLHUP),
-        ];
+        let [first, second] = peers.map(|peer| watch(peer.unwrap_or(NO_FD), 0));
+        let mut fds = [watch(input, libc::POLLIN), first, second];
         let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: the pointer and the length describe `fds`.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, limit) };
-        ready > 0 && fds[1].revents & libc::POLLHUP != 0
+        let gone = libc::POLLHUP | libc::POLLERR;
+        fds.map(|fd| ready > 0 && fd.revents & gone != 0)
     }
 
     #[cfg(test)]
@@ -458,22 +579,6 @@ mod unix {
         use test_case::test_case;
 
         use super::*;
-
-        #[test_case(libc::SIGTERM, Duration::ZERO, false ; "same_request_sent_twice")]
-        #[test_case(libc::SIGTERM, REPEAT_AFTER, true ; "second_request")]
-        #[test_case(libc::SIGINT, REPEAT_AFTER, true ; "second_request_with_ctrl_c")]
-        #[test_case(libc::SIGHUP, REPEAT_AFTER, false ; "late_hangup_of_a_closing_window")]
-        fn only_a_later_signal_insists(signal: i32, since: Duration, expected: bool) {
-            assert_eq!(insists(signal, since), expected);
-        }
-
-        #[test_case(None, SHUTDOWN_LIMIT ; "unset")]
-        #[test_case(Some("abc"), SHUTDOWN_LIMIT ; "no_number")]
-        #[test_case(Some("5"), Duration::from_secs(5) ; "set")]
-        #[test_case(Some("0"), MIN_SHUTDOWN_LIMIT ; "zero_would_force_every_exit")]
-        fn the_shutdown_limit_is_never_zero(setting: Option<&str>, expected: Duration) {
-            assert_eq!(shutdown_limit(setting), expected);
-        }
 
         #[test]
         fn a_signal_to_a_child_before_its_exec_is_not_passed_on() {
@@ -511,5 +616,42 @@ mod unix {
             assert!(holder.join().is_err());
             assert!(!request.is_deferred());
         }
+
+        #[cfg(target_os = "linux")]
+        #[test_case(true ; "reader_gone")]
+        #[test_case(false ; "reader_there")]
+        fn a_pipe_tells_when_its_reader_is_gone(gone: bool) {
+            let (reader, writer) = io::pipe().unwrap();
+            if gone {
+                drop(reader);
+            }
+            assert_eq!(hung_up(writer.as_raw_fd(), Duration::ZERO), gone);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const TERMINATE: i32 = 15;
+    const INTERRUPT: i32 = 2;
+
+    #[test_case(TERMINATE, Duration::ZERO, false ; "same_request_sent_twice")]
+    #[test_case(TERMINATE, REPEAT_AFTER, true ; "second_request")]
+    #[test_case(INTERRUPT, REPEAT_AFTER, true ; "second_request_with_ctrl_c")]
+    #[test_case(HANGUP, REPEAT_AFTER, false ; "late_hangup_of_a_closing_window")]
+    fn only_a_later_signal_insists(signal: i32, since: Duration, expected: bool) {
+        assert_eq!(insists(signal, since), expected);
+    }
+
+    #[test_case(None, SHUTDOWN_LIMIT ; "unset")]
+    #[test_case(Some("abc"), SHUTDOWN_LIMIT ; "no_number")]
+    #[test_case(Some("5"), Duration::from_secs(5) ; "set")]
+    #[test_case(Some("0"), MIN_SHUTDOWN_LIMIT ; "zero_would_force_every_exit")]
+    fn the_shutdown_limit_is_never_zero(setting: Option<&str>, expected: Duration) {
+        assert_eq!(shutdown_limit(setting), expected);
     }
 }

@@ -8,7 +8,7 @@ use color_eyre::eyre::{Context, bail, eyre};
 use crossterm::style::Stylize;
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
-use makima_cli::run_until_stopped;
+use makima_cli::{Front, run_until_stopped};
 use makima_config::StorageConfig;
 use makima_config::env::ClientEnv;
 use makima_domain::id::MakimaId;
@@ -68,12 +68,16 @@ fn exit_resume_hint(id: &str, colored: bool) -> String {
 }
 
 /// The run modes without a TUI have their one session in this process: nothing
-/// is drawn meanwhile, and they end with it.
+/// is drawn meanwhile, and they end with it. The mode leaves a share in
+/// {deferral} once it has something to end, and the plugin host, which stops
+/// the commands of the agents, is gone before the share is.
 fn run_headless(
     mut cli: Cli,
     cwd: PathBuf,
     storage: &StateDir,
     warnings: Vec<String>,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
 ) -> Result<()> {
     let elsewhere = crate::ukai::sessions(&cli, storage);
     let tiers = model_tiers::load(storage);
@@ -129,9 +133,9 @@ fn run_headless(
         elsewhere,
     };
     if sdk {
-        crate::sdk_mode::run(params).context("run sdk mode")
+        crate::sdk_mode::run(params, stop, deferral).context("run sdk mode")
     } else {
-        crate::print::run(params, initial_prompt).context("run print mode")
+        crate::print::run(params, initial_prompt, stop, deferral).context("run print mode")
     }
 }
 
@@ -177,10 +181,14 @@ pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
     if cli.print || cli.is_sdk_mode() {
-        let (storage, warnings) = open_state(&cli)?;
-        return run_headless(cli, launch_cwd, &storage, warnings);
+        return run_until_stopped(Front::Client, |stop, deferral| {
+            let (storage, warnings) = open_state(&cli)?;
+            run_headless(cli, launch_cwd, &storage, warnings, stop, deferral)
+        });
     }
-    run_until_stopped(|stop, deferral| run_tui(cli, launch_cwd, stop, deferral))
+    run_until_stopped(Front::Terminal, |stop, deferral| {
+        run_tui(cli, launch_cwd, stop, deferral)
+    })
 }
 
 fn open_state(cli: &Cli) -> Result<(StateDir, Vec<String>)> {
