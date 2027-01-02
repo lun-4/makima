@@ -1217,7 +1217,7 @@ makima.api.exec_autocmds("MyEvent", {
 ### `makima.api.declare_slot()` {#makima-api-declare_slot}
 
 ```lua
-makima.api.declare_slot({name}, {default})
+makima.api.declare_slot({name}, {default}, {opts?})
 ```
 
 Create a named extension point owned by your plugin. You provide a
@@ -1227,6 +1227,10 @@ layer first, then inward, ending at {default}.
 
 Throws if another plugin already owns a slot with the same {name}, or
 if {name} starts with `"tool."`, which the host fires itself.
+
+A layer can make the slot do anything its default could. When that takes a
+permission, name it in {opts}.`requires`: the layers of plugins that do not
+hold it are left out, and the chain runs as if they were not there.
 
 The chain is async: the default and every layer may park (`makima.fs.*`,
 `makima.fn.jobwait`, `makima.agent.call_tool`, ...), and so does the
@@ -1239,6 +1243,7 @@ cancels the layers it is waiting on.
 
 - `{name}` (`string`) Unique slot name, e.g. `"myplugin.render"`.
 - `{default}` (`function`) Default implementation, called when no layers wrap it.
+- `{opts?}` (`table?`) `{ requires? }`, the permission a layer must hold, named as in `plugin.toml` (`"run"`).
 
 **Returns:** (`function`) Callable that dispatches through all layers.
 

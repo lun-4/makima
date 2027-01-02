@@ -2514,6 +2514,7 @@ fn splash_frame_survives_a_stale_cancelled_handle() {
             crate::api::slot::SlotEntry {
                 owner: Some(Arc::from("splash")),
                 default: Some(render),
+                requires: None,
                 layers: Vec::new(),
             },
         );
@@ -2547,6 +2548,7 @@ fn runaway_splash_render_is_killed_and_lua_recovers() {
                 crate::api::slot::SlotEntry {
                     owner: Some(Arc::from("splash")),
                     default: Some(runaway),
+                    requires: None,
                     layers: Vec::new(),
                 },
             );

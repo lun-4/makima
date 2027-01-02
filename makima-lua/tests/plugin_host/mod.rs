@@ -738,6 +738,7 @@ mod fs_read;
 mod in_memory_host;
 mod jobs;
 mod output_limits;
+mod redact;
 mod registration;
 mod sandbox;
 mod setup;

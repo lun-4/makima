@@ -284,6 +284,14 @@ local opts = makima.api.register_options(output_limits.extend({
   },
 }))
 
+-- Layers get the command right before it starts, after every permission check and
+-- after the chat shows it, and can stop it with nil and a reason. What they put
+-- into it nobody else sees, so only a plugin that may start processes of its own
+-- gets a layer here.
+local final_command = makima.api.declare_slot("bash.command", function(command)
+  return command
+end, { requires = "run" })
+
 local AUTO_MODE = "bash.auto_mode"
 
 makima.api.register_session_option({
@@ -530,6 +538,14 @@ makima.api.register_tool({
       command = rewritten
     end
 
+    local script = SHELL == "powershell" and command == input.command and bh.qualify_powershell_command(command)
+      or command
+    local refusal
+    script, refusal = final_command(script)
+    if not script then
+      return { llm_output = refusal or "the command was stopped by a plugin", is_error = true }
+    end
+
     local buf, view = create_bash_view(command, ctx, auto_annotation)
     view:stream()
 
@@ -592,8 +608,6 @@ makima.api.register_tool({
     ctx:set_deadline(timeout_secs, {
       expire = opts.background_on_timeout and "background" or "timeout",
     })
-    local script = SHELL == "powershell" and command == input.command and bh.qualify_powershell_command(command)
-      or command
     local id, err = makima.fn.jobstart(script, {
       cwd = workdir,
       env = { GIT_TERMINAL_PROMPT = "0" },
