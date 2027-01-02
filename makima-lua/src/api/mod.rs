@@ -75,7 +75,7 @@ pub(crate) fn create_makima_global(
         registrations.autocmds.clone(),
         Arc::clone(&plugin),
     )?;
-    slot::add_slot_methods(&api, lua, Arc::clone(&plugin))?;
+    slot::add_slot_methods(&api, lua, Arc::clone(&plugin), permissions.clone())?;
     api.set("mode", mode::create_mode_table(lua)?)?;
     makima.set("api", &api)?;
     makima.set("env", env::create_env_table(lua, permissions)?)?;

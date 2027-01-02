@@ -1058,8 +1058,9 @@ had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
-`parent_tool_id` for a call that another call made, such as one in a `batch`
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id`, `tool`, `cwd` (the
+agent's working directory, against which its tools resolve relative paths),
+and `parent_tool_id` for a call that another call made, such as one in a `batch`
 (so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
 of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
@@ -1216,7 +1217,7 @@ makima.api.exec_autocmds("MyEvent", {
 ### `makima.api.declare_slot()` {#makima-api-declare_slot}
 
 ```lua
-makima.api.declare_slot({name}, {default})
+makima.api.declare_slot({name}, {default}, {opts?})
 ```
 
 Create a named extension point owned by your plugin. You provide a
@@ -1226,6 +1227,10 @@ layer first, then inward, ending at {default}.
 
 Throws if another plugin already owns a slot with the same {name}, or
 if {name} starts with `"tool."`, which the host fires itself.
+
+A layer can make the slot do anything its default could. When that takes a
+permission, name it in {opts}.`requires`: the layers of plugins that do not
+hold it are left out, and the chain runs as if they were not there.
 
 The chain is async: the default and every layer may park (`makima.fs.*`,
 `makima.fn.jobwait`, `makima.agent.call_tool`, ...), and so does the
@@ -1238,6 +1243,7 @@ cancels the layers it is waiting on.
 
 - `{name}` (`string`) Unique slot name, e.g. `"myplugin.render"`.
 - `{default}` (`function`) Default implementation, called when no layers wrap it.
+- `{opts?}` (`table?`) `{ requires? }`, the permission a layer must hold, named as in `plugin.toml` (`"run"`).
 
 **Returns:** (`function`) Callable that dispatches through all layers.
 

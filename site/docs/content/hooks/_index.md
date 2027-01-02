@@ -449,6 +449,14 @@ end)
 Names starting with `tool.` are reserved for makima, which fires them at points
 whose ordering it guarantees.
 
+The bundled `bash` tool declares `bash.command`. Its layers get the command right
+before it starts, when permissions are decided and the chat shows it. They return
+the command to run, or `nil` and a reason to stop it. Only the layers of plugins
+that hold the permission `run` take part, since they could start the command
+themselves. Use `tool.bash.input` for anything that you should see before you
+allow it. `bash.command` is for what nobody should see:
+[`redact`](/docs/redaction/) puts secrets back there.
+
 Use `makima.api.get_slots()` to see who owns and who wraps each slot.
 
 ## Limits
