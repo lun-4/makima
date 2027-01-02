@@ -1,7 +1,10 @@
+use std::thread;
+
 use super::input_demand::{keys_in, open_popup};
 use super::*;
 use crate::app::view::QUESTION_WAITS;
 use crate::components::front::Front;
+use makima_agent::AgentContextSnapshot;
 use makima_lua::{Answered, AskNews, InputSurface, ItemSpec};
 use serde_json::from_str;
 use test_case::test_case;
@@ -84,14 +87,41 @@ fn a_popup_over_the_form_has_the_keys_until_it_closes() {
 /// Where {text} is on screen.
 fn find(app: &mut App, text: &str) -> (u16, u16) {
     let screen = rendered_area(app);
-    screen
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            let before = row.find(text)?;
-            Some((row[..before].chars().count() as u16, y as u16))
-        })
+    position(&screen, text)
         .unwrap_or_else(|| panic!("{text} is not on screen:\n{}", screen.join("\n")))
+}
+
+fn position(screen: &[String], text: &str) -> Option<(u16, u16)> {
+    screen.iter().enumerate().find_map(|(y, row)| {
+        let before = row.find(text)?;
+        Some((row[..before].chars().count() as u16, y as u16))
+    })
+}
+
+/// As [`find`], once {text} is drawn: answers that come late are taken meanwhile.
+fn find_once_drawn(app: &mut App, text: &str) -> (u16, u16) {
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        app.hear_lines();
+        app.take_late_answers();
+        let _ = app.file_completion.tick();
+        let screen = rendered_area(app);
+        if let Some(at) = position(&screen, text) {
+            return at;
+        }
+        let matches: Vec<_> = app
+            .file_completion
+            .match_items()
+            .into_iter()
+            .map(|it| it.label)
+            .collect();
+        assert!(
+            Instant::now() < deadline,
+            "{text} never came on screen; the popup has {matches:?}:\n{}",
+            screen.join("\n")
+        );
+        thread::sleep(SETTLE_POLL);
+    }
 }
 
 fn idle_tick(app: &mut App) {
@@ -383,7 +413,9 @@ fn reference(label: &str) -> ItemSpec {
 /// A form with {keys} pressed on {questions}, where the last of them opened the popup.
 fn typing_a_reference_in(questions: Value, keys: &[KeyCode]) -> (TempDir, App, PendingAnswer) {
     let (tmp, mut app, backend) = completion_app();
-    bind_root(&mut app, parked_root());
+    // Elsewhere the files of the folder would come first and hide the references.
+    let in_tmp = root_config().with_context(AgentContextSnapshot::new(tmp.path().into()));
+    bind_root(&mut app, parked_root_with(in_tmp));
     backend.register_source("model", vec![reference(EVERYWHERE)]);
     backend.register_source_in("skill", vec![reference(PROMPT_ONLY)], InputSurface::Prompt);
     let pending = register_root_answer(&mut app);
@@ -399,7 +431,8 @@ fn wait_for_references(app: &mut App) {
             app.hear_lines();
             app.take_late_answers();
             let _ = app.file_completion.tick();
-            app.file_completion.has_selectable()
+            let items = app.file_completion.match_items();
+            app.file_completion.has_selectable() && items.iter().any(|it| it.label == EVERYWHERE)
         },
         "the popup never offered a reference",
     );
@@ -429,6 +462,9 @@ fn the_own_answer_offers_what_a_question_may_hold() {
     let screen = rendered_area(&mut app).join("\n");
     assert!(screen.contains(EVERYWHERE), "{screen}");
     assert!(!screen.contains(PROMPT_ONLY), "{screen}");
+    // The files of the folder come first, so the reference is picked by name.
+    press(&mut app, &[KeyCode::Char('m')]);
+    wait_for_references(&mut app);
     press(&mut app, &[KeyCode::Enter]);
     assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
     assert_eq!(answer_of(&app, &pending), None, "Enter took the reference");
@@ -440,7 +476,7 @@ fn the_own_answer_offers_what_a_question_may_hold() {
 #[test]
 fn a_click_on_the_popup_takes_the_reference() {
     let (_tmp, mut app, pending) = typing_a_reference();
-    let (x, y) = find(&mut app, EVERYWHERE);
+    let (x, y) = find_once_drawn(&mut app, EVERYWHERE);
     for kind in [MouseEventKind::Down, MouseEventKind::Up] {
         app.update(mouse_event(kind(MouseButton::Left), x, y));
     }
@@ -473,6 +509,9 @@ fn the_feedback_offers_what_a_question_may_hold() {
     let screen = rendered_area(&mut app).join("\n");
     assert!(screen.contains(EVERYWHERE), "{screen}");
     assert!(!screen.contains(PROMPT_ONLY), "{screen}");
+    // The files of the folder come first, so the reference is picked by name.
+    press(&mut app, &[KeyCode::Char('m')]);
+    wait_for_references(&mut app);
     press(&mut app, &[KeyCode::Enter]);
     assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
     assert_eq!(answer_of(&app, &pending), None, "Enter took the reference");

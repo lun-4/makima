@@ -538,12 +538,17 @@ pub(crate) fn test_app() -> App {
 
 /// The root's runner never starts, so queued work stays put for assertions.
 fn parked_root() -> AgentRef {
+    parked_root_with(root_config())
+}
+
+/// As [`parked_root`], with {config}.
+fn parked_root_with(config: EffectiveAgentConfig) -> AgentRef {
     let (start_tx, start_rx) = flume::bounded(1);
     smol::block_on(
         AgentManagerHandle::new(Default::default())
             .unwrap()
             .create_root_deferred_with_config(
-                Some(root_config()),
+                Some(config),
                 Vec::new(),
                 None,
                 |_| Ok::<_, String>(Box::new(ParkedBackend(start_tx)) as Box<dyn ActorBackend>),
