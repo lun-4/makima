@@ -119,6 +119,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "history",
     "index",
     "inherit",
+    "keep_awake",
     "list",
     "memory",
     "mode_plan_override",
