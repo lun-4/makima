@@ -13,6 +13,8 @@ comparisons = []
 milestones = []
 # For a holder that draws from what is saved itself. The page of ukai does not, and has no code for it.
 saved = []
+# What tests of the crates that write journals read them with.
+test-support = []
 
 [dependencies]
 makima-domain = { workspace = true }

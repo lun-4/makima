@@ -42,8 +42,8 @@ fn press(app: &mut App, codes: &[KeyCode]) {
     }
 }
 
-fn answer_to(pending: &PendingAnswer) -> Value {
-    from_str(&pending.try_recv().unwrap()).unwrap()
+fn answer_to(app: &App, pending: &PendingAnswer) -> Value {
+    from_str(&answer_of(app, pending).expect("the question was answered")).unwrap()
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn the_second_enter_on_a_question_does_not_send_the_draft() {
     app.input_box.edit_input(OWN, OWN.len());
     let pending = ask_colour(&mut app, false);
     press(&mut app, &[KeyCode::Enter; 3]);
-    answer_to(&pending);
+    answer_to(&app, &pending);
     assert_eq!(app.input_box.buffer.value(), OWN);
 }
 
@@ -64,7 +64,7 @@ fn a_popup_over_the_form_has_the_keys_until_it_closes() {
     let (popup_events, popup) = open_popup(&mut app);
     press(&mut app, &[KeyCode::Down, KeyCode::Enter, KeyCode::Esc]);
     app.update(Msg::Paste("pasted".into()));
-    assert!(pending.try_recv().is_err(), "the popup has the keys");
+    assert_eq!(answer_of(&app, &pending), None, "the popup has the keys");
     assert_eq!(keys_in(&popup_events), 3);
     assert_eq!(app.front(), Front::Window);
 
@@ -73,7 +73,7 @@ fn a_popup_over_the_form_has_the_keys_until_it_closes() {
     app.pause();
     assert_eq!(app.front(), Front::Question);
     press(&mut app, &[KeyCode::Esc]);
-    assert!(pending.try_recv().is_ok());
+    assert!(answer_of(&app, &pending).is_some());
 }
 
 /// Where {text} is on screen.
@@ -114,7 +114,7 @@ fn keys_answer_the_question(multiple: bool, keys: &[KeyCode], expected: Value) {
     let pending = ask_colour(&mut app, multiple);
     assert!(app.question_active());
     press(&mut app, keys);
-    assert_eq!(answer_to(&pending), expected);
+    assert_eq!(answer_to(&app, &pending), expected);
     assert!(!app.question_active());
     assert!(!app.awaiting_input());
 }
@@ -127,7 +127,10 @@ fn an_own_answer_takes_typed_and_pasted_text() {
     press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
     app.update(Msg::Paste(OWN.into()));
     press(&mut app, &[KeyCode::Char('!'), KeyCode::Enter]);
-    assert_eq!(answer_to(&pending), json!({ "answers": [["by hand!"]] }));
+    assert_eq!(
+        answer_to(&app, &pending),
+        json!({ "answers": [["by hand!"]] })
+    );
     assert_eq!(app.input_box.buffer.value(), "", "the form took it all");
 }
 
@@ -143,7 +146,7 @@ fn a_question_waits_until_the_focused_popup_closes() {
     find(&mut app, QUESTION_WAITS);
     press(&mut app, &[KeyCode::Esc]);
     assert_eq!(keys_in(&popup_events), 1);
-    assert!(pending.is_empty());
+    assert_eq!(answer_of(&app, &pending), None);
 
     popup.send(makima_lua::WinCommand::Close).unwrap();
     let _ = app.tick();
@@ -164,7 +167,7 @@ fn an_open_question_takes_the_keyboard_and_asks_for_attention() {
     press(&mut app, &[KeyCode::Char('x'), KeyCode::Tab]);
     assert_eq!(app.input_box.buffer.value(), "");
     assert!(app.question_active());
-    assert!(pending.is_empty());
+    assert_eq!(answer_of(&app, &pending), None);
     find(&mut app, QUESTION);
 }
 
@@ -200,7 +203,7 @@ fn a_deferred_question_keeps_what_was_typed() {
     assert!(app.question_active());
     app.pause();
     press(&mut app, &[KeyCode::Enter]);
-    assert_eq!(answer_to(&pending), json!({ "answers": [[OWN]] }));
+    assert_eq!(answer_to(&app, &pending), json!({ "answers": [[OWN]] }));
 }
 
 #[test]
@@ -211,7 +214,7 @@ fn a_click_picks_an_option() {
     for kind in [MouseEventKind::Down, MouseEventKind::Up] {
         app.update(mouse_event(kind(MouseButton::Left), x, y));
     }
-    assert_eq!(answer_to(&pending), json!({ "answers": [[SECOND]] }));
+    assert_eq!(answer_to(&app, &pending), json!({ "answers": [[SECOND]] }));
 }
 
 #[test]
@@ -240,7 +243,7 @@ fn the_wheel_and_the_scrollbar_move_a_long_form() {
         bottom,
     ));
     assert!(app.scroll_line(ScrollOwner::Question) > 3);
-    assert!(pending.is_empty());
+    assert_eq!(answer_of(&app, &pending), None);
 }
 
 #[derive(Clone, Copy)]
@@ -279,8 +282,7 @@ fn an_ask_that_is_over_closes(kind: Kind, deferred: bool) {
                 client: OTHER_CLIENT.into(),
             })));
         } else {
-            drop(pending);
-            deliver_news(&mut app);
+            give_up(&mut app, pending);
         }
         assert!(!app.awaiting_input());
         assert!(app.asks.waiting.is_empty());
@@ -317,8 +319,7 @@ fn a_child_permission_survives_a_root_cancel(deferred: bool) {
         app.update(Msg::Key(alt_m()));
     }
     app.handle_cancel();
-    drop(root);
-    deliver_news(&mut app);
+    give_up(&mut app, root);
 
     idle_tick(&mut app);
     if !app.permission_active() {
@@ -328,7 +329,7 @@ fn a_child_permission_survives_a_root_cancel(deferred: bool) {
     assert_eq!(app.permission_prompt.answer_key(), Some(shown_key(&child)));
     press(&mut app, &[KeyCode::Char('y')]);
     assert_eq!(
-        child.try_recv().unwrap(),
+        answer_of(&app, &child).unwrap(),
         PermissionAnswer::AllowOnce.encode()
     );
     assert!(app.asks.waiting.is_empty());
@@ -341,7 +342,7 @@ fn a_plugin_window_waits_behind_the_question() {
     let (events, _commands) = open_question_win(&mut app, true);
     find(&mut app, QUESTION);
     press(&mut app, &[KeyCode::Enter]);
-    assert_eq!(answer_to(&pending), json!({ "answers": [[FIRST]] }));
+    assert_eq!(answer_to(&app, &pending), json!({ "answers": [[FIRST]] }));
     idle_tick(&mut app);
     assert!(app.question_active());
     assert!(!app.form_active());
@@ -360,5 +361,5 @@ fn a_question_that_cannot_be_shown_is_left_for_another_client() {
     ask(&mut app, question_event(&pending, json!([])), None);
     assert!(!app.awaiting_input());
     assert!(app.last_notice().unwrap().starts_with(UNSHOWABLE_QUESTION));
-    assert!(pending.is_empty());
+    assert_eq!(answer_of(&app, &pending), None);
 }

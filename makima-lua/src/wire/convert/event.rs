@@ -3,9 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use makima_agent::actor::{
-    ActorEvent, ChildDelivery, CompactionStatus, DeliveryEvent, DeliveryStatus,
-};
+use makima_agent::actor::CompactionStatus;
 use makima_agent::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, Answers, BufferSnapshot, CallRef,
     HistorySnapshot, SharedBuf, SubagentInfo, ToolDoneEvent, ToolRun, ToolStartEvent,
@@ -13,7 +11,7 @@ use makima_agent::{
 };
 use makima_domain::id::MakimaId;
 use makima_protocol::buffer;
-use makima_protocol::event::{self, RootNews, SessionEvent};
+use makima_protocol::event::{self, SessionEvent};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Error, Value, from_value, to_value};
@@ -638,55 +636,5 @@ pub(in crate::wire) fn agent_event(
             cache,
         },
         SessionEvent::StreamClosed => AgentEvent::StreamClosed,
-    })
-}
-
-/// `None` for what no client shows.
-pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, Error> {
-    Ok(match event {
-        ActorEvent::Delivery(DeliveryEvent {
-            delivery,
-            status: DeliveryStatus::Executed { parent_turn_id },
-        }) => {
-            let ChildDelivery { label, result } = delivery.as_ref();
-            Some(RootNews::Delivered {
-                label: label.clone(),
-                result: to_value(result)?,
-                turn: parent_turn_id,
-            })
-        }
-        ActorEvent::Idle { .. }
-        | ActorEvent::Delivery(DeliveryEvent {
-            status:
-                DeliveryStatus::Accepted | DeliveryStatus::Rejected(_) | DeliveryStatus::Discarded(_),
-            ..
-        })
-        | ActorEvent::Start { .. }
-        | ActorEvent::End { .. }
-        | ActorEvent::SubmissionConsumed(_)
-        | ActorEvent::DeliveryContinuationFailed { .. }
-        | ActorEvent::Config(_)
-        | ActorEvent::CompactionDone { .. }
-        | ActorEvent::Close { .. } => None,
-    })
-}
-
-// TODO: this goes with the typed calls, which only tests make now.
-#[cfg(test)]
-pub(in crate::wire) fn actor_event(news: RootNews) -> Result<ActorEvent, Error> {
-    Ok(match news {
-        RootNews::Delivered {
-            label,
-            result,
-            turn,
-        } => ActorEvent::Delivery(DeliveryEvent {
-            delivery: Arc::new(ChildDelivery {
-                label,
-                result: from_value(result)?,
-            }),
-            status: DeliveryStatus::Executed {
-                parent_turn_id: turn,
-            },
-        }),
     })
 }

@@ -30,7 +30,7 @@ fn typing_and_submit() {
 fn mailbox_wake_starts_without_an_empty_user_bubble() {
     const RUN_ID: u64 = 7;
     let mut app = test_app();
-    root_actor(&app).observe_presentation(RUN_ID);
+    observe_root_presentation(&mut app, RUN_ID);
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
             text: String::new(),
@@ -249,6 +249,7 @@ fn root_standalone_compaction_shows_its_row(
     let run_id = actor.reserve_presentation(app.run_id);
     actor.push_compact(run_id, None).unwrap();
     started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.hear_until_now();
     let compact = |event| {
         Msg::Agent(Box::new(Envelope {
             event,
@@ -329,7 +330,7 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     const SECOND_RUN: u64 = 8;
     let mut app = test_app();
     app.run_id = FIRST_RUN - 1;
-    root_actor(&app).observe_presentation(SECOND_RUN);
+    observe_root_presentation(&mut app, SECOND_RUN);
     let mut buffered = Vec::new();
     for (run_id, input, response) in [
         (FIRST_RUN, "input a", "response a"),
@@ -411,7 +412,7 @@ fn shown_from(app: &mut App, start: usize) -> Vec<String> {
 fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
     const RUN_ID: u64 = 7;
     let mut app = test_app();
-    root_actor(&app).observe_presentation(RUN_ID);
+    observe_root_presentation(&mut app, RUN_ID);
     let consumed = |text: &str, already_displayed| {
         agent_msg_with_run_id(
             AgentEvent::QueueItemConsumed {
@@ -449,7 +450,7 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
     const RESPONSE: &str = "explicit response";
     let mut app = test_app();
     app.run_id = RUN_ID - 1;
-    root_actor(&app).observe_presentation(RUN_ID);
+    observe_root_presentation(&mut app, RUN_ID);
     app.status = Status::Idle;
     app.update(agent_msg_with_run_id(
         AgentEvent::QueueItemConsumed {
@@ -474,9 +475,11 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
                 .iter()
                 .any(|action| matches!(action, Action::CancelAgent))
         );
+        let agent = app.selected_agent_id().unwrap();
+        hear_the_stop(&mut app, agent);
         app.stand_in_stops();
         assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
-        root_actor(&app).observe_presentation(RUN_ID + 2);
+        observe_root_presentation(&mut app, RUN_ID + 2);
         app.update(agent_msg_with_run_id(
             AgentEvent::QueueItemConsumed {
                 text: "after cancel".into(),
@@ -560,9 +563,8 @@ fn cancel_clears_pending_input() {
         None,
     );
     cancel_app(&mut app);
-    assert!(answer.is_empty());
-    drop(answer);
-    deliver_news(&mut app);
+    assert_eq!(answer_of(&app, &answer), None);
+    give_up(&mut app, answer);
     assert!(app.pending_auth.is_empty());
 }
 
@@ -573,6 +575,8 @@ fn ctrl_c_while_streaming_cancels_instead_of_quitting() {
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(matches!(&actions[0], Action::CancelAgent));
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
     assert!(app.run_id > cancelled_run);
     assert_eq!(app.status, Status::Idle);
     assert_ne!(app.exit_request, ExitRequest::Success);
@@ -762,7 +766,7 @@ fn auth_retry_sends_empty_answer(typed: &str) {
     let actions = type_and_submit(&mut app, typed);
     assert!(actions.is_empty());
     assert!(app.pending_auth.is_empty());
-    assert_eq!(answer.try_recv().unwrap(), "");
+    assert_eq!(answer_of(&app, &answer).unwrap(), "");
     assert_eq!(app.input_box.buffer.value(), typed);
 }
 
@@ -791,7 +795,7 @@ fn concurrent_auth_retries_route_distinct_keys_in_order() {
     for answer in [&child, &root, &other_child_ask] {
         assert!(app.awaiting_input());
         assert!(app.press_enter().is_empty());
-        assert_eq!(answer.try_recv().unwrap(), "");
+        assert_eq!(answer_of(&app, answer).unwrap(), "");
     }
     assert!(!app.awaiting_input());
 }

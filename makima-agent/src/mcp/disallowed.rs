@@ -201,7 +201,7 @@ impl McpHandle {
             .into_iter()
             .filter(|key| {
                 whole_server(key).is_none()
-                    && key_server(key).is_some_and(&running)
+                    && key_server(key).is_some_and(running)
                     && !state.index.tools.contains_key(*key)
             })
             .collect();

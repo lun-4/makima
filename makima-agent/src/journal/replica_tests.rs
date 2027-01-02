@@ -29,7 +29,6 @@ use super::{
     JournalChange, JournalCommit, JournalMessage, JournalPlace, JournalReplica,
     JournalSubscription, SessionJournal, SessionJournalSnapshot,
 };
-use crate::message_labels::{ConfigSeq, JournalMark, MessageConfigs};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::test_util::{GateCall, GateStore};
 use crate::{HistorySnapshot, Post, ToolOutput};
@@ -435,8 +434,6 @@ struct Subscriber {
     replica: JournalReplica,
     live: Option<JournalSubscription>,
     shown: Arc<SessionJournalSnapshot>,
-    /// Of `shown`, moved on from what was shown before.
-    labels: MessageConfigs,
 }
 
 fn crossed(message: JournalMessage) -> JournalMessage<Value, Value> {
@@ -461,7 +458,6 @@ impl Subscriber {
             replica: JournalReplica::default(),
             live: None,
             shown: SessionJournal::default().projection(),
-            labels: MessageConfigs::default(),
         }
     }
 
@@ -501,27 +497,9 @@ impl Subscriber {
 
     fn assert_shows(&mut self, journal: &SessionJournal) {
         self.drain();
-        let seen = JournalMark::from(&*self.shown);
         self.replica.refresh(&mut self.shown).unwrap();
         assert_same(&journal.projection(), &self.shown);
-        // As the TUI does with each projection that it gets.
-        self.labels.update(seen, &self.shown);
-        assert_eq!(
-            labels(&self.labels, &self.shown),
-            labels(&MessageConfigs::project(&self.shown), &self.shown)
-        );
     }
-}
-
-/// The config of every message, and of what each agent writes next.
-fn labels(configs: &MessageConfigs, shown: &SessionJournalSnapshot) -> Vec<Option<ConfigSeq>> {
-    let agents = shown.histories.iter().flat_map(|(agent, history)| {
-        let messages = history.ids.iter();
-        messages
-            .map(|id| configs.message(*agent, *id))
-            .chain([configs.live(*agent)])
-    });
-    agents.collect()
 }
 
 fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) {
@@ -552,16 +530,6 @@ fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) 
             live.context_events().entries(*agent).unwrap(),
             replica.context_events().entries(*agent).unwrap()
         );
-        let [live, replica] = [live, replica].map(|side| {
-            let labels = MessageConfigs::project(side);
-            side.histories
-                .get(agent)
-                .into_iter()
-                .flat_map(|history| history.ids.iter())
-                .map(|id| labels.message(*agent, *id))
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(live, replica);
     }
 }
 

@@ -173,21 +173,18 @@ impl TabCtx {
     ) -> Result<Box<SessionRuntime>, Refusal> {
         let id = opened.session_id;
         let port = self.lua_event_handle.clone();
-        let attached = match self.follow(opened).await {
-            // Reading a long journal takes a while, so it is done here, while the worker reads it out.
-            Ok(followed) => smol::unblock(move || self.runtime(followed)).await,
-            Err(error) => Err(eyre!(error)),
-        };
+        let followed = self.follow(opened);
+        // Reading a long journal takes a while, so it is done here, while the worker reads it out.
+        let attached = smol::unblock(move || self.runtime(followed)).await;
         attached.map(Box::new).map_err(|error| {
             drop(port.close_session(id, CloseReason::Unused));
             error.to_string().into()
         })
     }
 
-    async fn follow(&self, opened: OpenedSession) -> Result<Followed, String> {
-        let port = &self.lua_event_handle;
-        let following = port.follow(opened.session_id.to_string()).await?;
-        Ok(Followed { opened, following })
+    fn follow(&self, opened: OpenedSession) -> Followed {
+        let following = self.lua_event_handle.follow(opened.session_id.to_string());
+        Followed { opened, following }
     }
 
     fn runtime(&self, followed: Followed) -> Result<SessionRuntime> {

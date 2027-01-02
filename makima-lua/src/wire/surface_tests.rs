@@ -14,6 +14,7 @@ use makima_commands::{
 use makima_protocol::method::{BAR, COMMANDS_LIST, HINTS, KEYMAPS, MODES_LIST, TOAST, UI_ACTION};
 use test_case::test_case;
 
+use super::surface::mode_list;
 use super::*;
 use crate::api::keymap::{KeymapRhs, KeymapWriter};
 use crate::api::ui::bar::BarWriter;
@@ -401,8 +402,8 @@ fn the_modes_follow_their_registry() {
     let host = Host::new();
     let loopback = host.attach();
     let port = loopback.port();
-    let direct = LuaPort::direct(host.events.clone());
-    assert_eq!(port.modes(), direct.modes());
+    let registered = || mode_list(&host.events);
+    assert_eq!(*port.modes(), registered());
     host.define_mode(NEW);
     poll_until("the client has the new mode", || {
         port.modes()
@@ -411,7 +412,7 @@ fn the_modes_follow_their_registry() {
             .any(|mode| mode.id == NEW)
             .then_some(())
     });
-    assert_eq!(port.modes(), direct.modes());
+    assert_eq!(*port.modes(), registered());
 }
 
 /// `/reload` builds a new host and a new loopback while the old ones may

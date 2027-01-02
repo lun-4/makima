@@ -469,17 +469,6 @@ impl SessionAsks {
         }
         true
     }
-
-    /// Handles what [`Self::next`] would not wait for.
-    #[cfg(debug_assertions)]
-    pub(super) fn catch_up(&self) {
-        while let Some(SessionEvent::Agent(envelope)) = self.source.events.try_next() {
-            self.open(&envelope);
-        }
-        for key in self.source.withdrawn.try_iter() {
-            self.asks.withdraw(&key);
-        }
-    }
 }
 
 /// The asks of one session on their way to one client.

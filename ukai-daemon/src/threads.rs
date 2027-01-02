@@ -28,7 +28,6 @@ use makima_protocol::{
 };
 use makima_storage::{
     auth::AUTH_DIR,
-    halt::halt_at,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
     store::LeaseToken,
 };
@@ -38,6 +37,7 @@ use smol::{
     lock::{Mutex as AsyncMutex, MutexGuardArc},
 };
 use thiserror::Error;
+use ukai_client::halt::halt_at;
 use ukai_plugins::contracts::Happening;
 use ukai_protocol::{Ask, FirstRun, GivenThread};
 use ukai_store::OwnedSession;

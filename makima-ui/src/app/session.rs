@@ -686,7 +686,7 @@ mod tests {
                 }))),
         )
         .unwrap();
-        app.take_turn();
+        app.hear_until_now();
         let rules = vec![StoredRule {
             tool: "bash".into(),
             scope: None,

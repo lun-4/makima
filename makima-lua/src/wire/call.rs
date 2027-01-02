@@ -345,12 +345,6 @@ impl HostBridge {
         self.views.update_facts(&self.host, &facts);
     }
 
-    #[cfg(debug_assertions)]
-    pub(super) fn settle_branches(&mut self) {
-        smol::block_on(self.branches.settle());
-        self.show_facts();
-    }
-
     /// The live agent whose plan {params} names, and the file it is in.
     pub(super) fn plan_of(&self, params: &PlanEditParams) -> Option<(AgentRef, PathBuf)> {
         let PlanEditParams { session_id, agent } = params;
