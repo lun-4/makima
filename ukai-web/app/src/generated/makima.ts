@@ -1126,7 +1126,8 @@ export type BuiltinAction =
   | "kill_line"
   | "line_start"
   | "line_end"
-  | "undo";
+  | "undo"
+  | "paste_image";
 
 export type Asker = { session_id?: MakimaId; agent: AgentId };
 

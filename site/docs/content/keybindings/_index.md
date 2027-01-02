@@ -43,6 +43,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+D` | Scroll half page down |
 | `Ctrl+Y` | Copy the whole prompt |
 | `Ctrl+Shift+Y` | Cut the whole prompt |
+| `Ctrl+V` | Paste an image from the clipboard |
 | `Ctrl+E` | Jump to end of line |
 | `Ctrl+G` | Scroll to top |
 | `Ctrl+Alt+G` | Scroll to bottom |
@@ -147,7 +148,7 @@ Child contexts inherit their parent's bindings and add their own.
 The keys of the chat screen are named actions, and their defaults live in the same keymap that `makima.keymap.set` writes to. A mapping on the key of a default replaces it. A mapping to the name of an action moves the action there, and its old key does nothing anymore:
 
 ```lua
--- Copy the prompt with Alt+C. Ctrl+Y is free again.
+-- Copy the prompt with Alt+C. Ctrl+Y then does nothing.
 makima.keymap.set("n", "<M-c>", "copy_prompt")
 -- Switch the mode with Ctrl+G instead of Shift+Tab.
 makima.keymap.set("n", "<C-g>", "toggle_mode")
@@ -157,7 +158,7 @@ makima.keymap.del("n", "<C-S-y>")
 
 `makima.keymap.del` on a key that a plugin bound gives the default back. On a key that no plugin bound, it takes the default away. The help window, the hints and `makima.keymap.chord` show the keys as they are bound now, and a hint whose action has no key is left out.
 
-What `init.lua` binds, moves or deletes stays so, although the bundled plugins load after it and bind keys of their own. A name that no plugin defined once all plugins loaded is most likely mistyped, and Makima warns of it.
+What `init.lua` binds, moves or deletes stays so, although the bundled plugins load after it and bind keys of their own. So one `del` in `init.lua` frees a key of both the default and the bundled plugin. To take `Ctrl+T` from the todo panel and keep the plan on it, bind the action instead: `makima.keymap.set("n", "<C-t>", "plan_toggle")`. A name that no plugin defined once all plugins loaded is most likely mistyped, and Makima warns of it.
 
 Precedence, high to low:
 
@@ -197,6 +198,7 @@ The names that `makima.keymap.set`, `makima.keymap.chord` and `makima.ui.action`
 | `edit_input` | `Alt+O` |
 | `undo` | `Alt+Z` |
 | `defer_input` | `Alt+M` |
+| `paste_image` | `Ctrl+V` |
 | `copy_prompt` | `Ctrl+Y` |
 | `cut_prompt` | `Ctrl+Shift+Y` |
 
@@ -214,7 +216,5 @@ The default keymap lives in Rust, not in a plugin, so `--no-plugins` never drops
 
 ## Shell and images
 
-These are input conventions, not remappable key rows:
-
-- Prefix a line with `!` to run a shell command yourself (5 minute timeout). The selected agent receives the result with its next user turn, even after reopening the session. Use `!!` to hide the command and its output from the agent.
-- `Ctrl+V` pastes an image from the clipboard into the prompt when the model supports vision. You can also paste image file paths.
+- Prefix a line with `!` to run a shell command yourself (5 minute timeout). The selected agent receives the result with its next user turn, even after reopening the session. Use `!!` to hide the command and its output from the agent. This is an input convention, not a key.
+- `Ctrl+V` (the action `paste_image`) pastes an image from the clipboard into the prompt when the model supports vision. You can also paste image file paths.

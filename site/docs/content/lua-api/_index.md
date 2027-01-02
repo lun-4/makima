@@ -5115,7 +5115,7 @@ control, `"<C-S-y>"` and `"<C-Y>"` are the same key.
 makima.keymap.set("n", "<C-t>", function()
   print("toggle!")
 end, { desc = "Toggle panel" })
--- Copy the prompt with Alt+C, and leave Ctrl+Y to the terminal:
+-- Copy the prompt with Alt+C. Ctrl+Y then does nothing:
 makima.keymap.set("n", "<M-c>", "copy_prompt")
 ```
 
@@ -5132,6 +5132,12 @@ its built-in default back, if it has one. A key that no plugin bound
 loses its default, so `del` twice frees a key of both, and more calls
 change nothing. The default comes back when the plugin that took it
 loads again.
+
+`init.lua` loads before the bundled plugins, so there one `del` already
+frees a key of both: the default, and what a bundled plugin binds to it
+later. To take a key from a bundled plugin and keep the default on it,
+bind the action instead, as `makima.keymap.set("n", "<C-t>",
+"plan_toggle")`.
 
 **Parameters:**
 
@@ -8904,7 +8910,8 @@ Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"history_prev"`, `"history_next"`, `"move_to_background"`,
 `"scroll_half_up"`, `"scroll_half_down"`, `"scroll_top"`,
 `"defer_input"`, `"toggle_mode"`, `"copy_prompt"`, `"cut_prompt"`,
-`"delete_word"`, `"kill_line"`, `"line_start"`, `"line_end"`, `"undo"`.
+`"delete_word"`, `"kill_line"`, `"line_start"`, `"line_end"`, `"undo"`,
+`"paste_image"`.
 The thinking actions affect the focused chat's transcript. The history
 actions replace the input with the prompt sent before or after the one it
 shows, like the up and down arrows from the first and last line.
@@ -8913,7 +8920,8 @@ shows, like the up and down arrows from the first and last line.
 is. `cut_prompt` does the same and then empties the prompt, but only when
 the copy worked, so nothing is lost. Both do nothing on an empty prompt.
 `toggle_mode` switches between the modes, as Shift+Tab does. The editing
-actions (`delete_word` to `undo`) act on the prompt.
+actions (`delete_word` to `undo`) act on the prompt. `paste_image` puts
+the image on the clipboard into the prompt, when the model takes images.
 
 Most actions have a default key. To move one to another key, bind its
 name with `makima.keymap.set`, and read its key with
