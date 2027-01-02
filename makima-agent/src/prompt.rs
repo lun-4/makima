@@ -262,7 +262,7 @@ pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str, vars: &
         .to_owned()
 }
 
-pub(crate) fn append_model_identity(system: &mut String, model: &Model) {
+pub fn append_model_identity(system: &mut String, model: &Model) {
     if !system.is_empty() {
         system.push_str("\n\n");
     }
