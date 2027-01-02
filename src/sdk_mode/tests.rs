@@ -1734,7 +1734,13 @@ fn a_stop_request_cancels_the_turn_in_flight_and_reports_it() {
         &stop,
         &session.shared,
         &session.handle.manager,
-        std::future::pending(),
+        finish_in_flight(
+            &session.shared,
+            &session.handle.manager,
+            &session.handle.answers,
+            async { Ok(()) },
+            None,
+        ),
     ))
     .unwrap();
     let result = session

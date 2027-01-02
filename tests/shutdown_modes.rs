@@ -64,6 +64,8 @@ const NO_STDERR_END: &str = "makima's stderr never ended";
 const TERMINAL_IS_READ: &str = "a terminal is always read";
 const PANICKED: &str = "panicked";
 const LEASE_HELD: &str = "the lease was not released";
+const NO_RESULT: &str = "SDK mode sent no result for the turn that it stopped";
+const RESULT_TYPE: &str = "result";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -103,6 +105,9 @@ fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, client: Client, signal:
 
     started.makima.signal(signal);
 
+    if (mode, client) == (Mode::Sdk, Client::Reading) {
+        started.makima.assert_stopped_turn_reported();
+    }
     started.assert_all_ended(signal);
 }
 
@@ -439,6 +444,21 @@ impl Makima {
             .recv_timeout(left(self.deadline))
             .expect(NO_STALL);
         filler
+    }
+
+    /// SDK mode ends the turn that a stop cut short with a failed `result`.
+    fn assert_stopped_turn_reported(&self) {
+        let output = self.output.as_ref().expect(TERMINAL_IS_READ);
+        let result = loop {
+            let message = output
+                .lines
+                .recv_timeout(left(self.deadline))
+                .expect(NO_RESULT);
+            if message["type"] == RESULT_TYPE {
+                break message;
+            }
+        };
+        assert_eq!(result["is_error"], true, "{result}");
     }
 
     fn stderr(&self) -> String {

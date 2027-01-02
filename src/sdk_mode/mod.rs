@@ -1633,15 +1633,21 @@ async fn report_through_pump(
 
 /// {finishing}, unless a stop request comes first. Then the work in flight is
 /// cancelled as an interrupt does, and has {STOP_REPORT_LIMIT} to report, the
-/// results that a dispatch held included.
+/// results that a dispatch held included. The cancel also lets {finishing} end,
+/// so the report waits for the pump whichever ended first.
 async fn finish_unless_stopped(
     stop: &StopRequest,
     shared: &Mutex<Shared>,
     graph: &AgentManagerHandle,
     finishing: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-    smol::future::or(finishing, async {
+    let finished = smol::future::or(finishing, async {
         stop.requested().await;
+        cancel_sdk_work(shared);
+        Ok(())
+    })
+    .await;
+    if stop.is_requested() {
         cancel_sdk_work(shared);
         smol::future::or(
             async {
@@ -1653,9 +1659,8 @@ async fn finish_unless_stopped(
             },
         )
         .await;
-        Ok(())
-    })
-    .await
+    }
+    finished
 }
 
 /// The pump stopped (stdout broke): the work in flight can no longer report,
