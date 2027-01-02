@@ -21,9 +21,10 @@ pub use history::{
 };
 pub(crate) use history::{CompactSettlements, saved_answer};
 pub use instructions::{
-    InstructionSource, Instructions, LoadedInstructions, build_mode_system_prompt,
-    build_system_prompt, build_system_prompt_with_def, find_subdirectory_instructions,
-    is_instruction_file, load_instructions,
+    InstructionSource, Instructions, LoadedInstructions, MAX_INLINE_INSTRUCTION_BYTES,
+    build_mode_system_prompt, build_system_prompt, build_system_prompt_with_def, deferred_warning,
+    find_subdirectory_instructions, is_deferred_instruction_len, is_instruction_file,
+    load_instructions,
 };
 pub use run::{Agent, BUDGET_SPENT, NO_ADMITTED_CWD_ERR};
 pub use streaming::end_conversation_detached;

@@ -982,6 +982,49 @@ fn unreferenced_context_records_are_ignored_even_with_invalid_hashes() {
 }
 
 #[test]
+fn oversized_instructions_are_deferred_with_one_warning() {
+    let fixture = Fixture::new();
+    let big = "x".repeat(crate::agent::MAX_INLINE_INSTRUCTION_BYTES + 1);
+    let sources = instructions(&[("/p/AGENTS.md", LABEL, &big)]);
+    let (effective, update) = fixture.prepare(
+        &sources,
+        &ResolvedSlots::default(),
+        true,
+        ContextPolicy::Admission,
+    );
+    assert!(!effective.instructions.text.contains(&big));
+    assert!(effective.instructions.text.contains("prompt limit"));
+    assert_eq!(update.warnings.len(), 1);
+    let warning = update.warnings[0].clone();
+    assert!(warning.contains("bytes"));
+    let notified = update.clone();
+    fixture.commit(update);
+    assert!(fixture.read().instructions.text.contains("prompt limit"));
+
+    let (tx, rx) = flume::unbounded();
+    notified.notify(&EventSender::new(tx));
+    let envelope = rx.try_recv().unwrap();
+    let AgentEvent::Post(post) = envelope.event else {
+        panic!("expected deferred instruction warning post");
+    };
+    assert_eq!(post.text, warning);
+    assert_eq!(post.level, PostLevel::Warn);
+    assert!(post.agent.is_none());
+    assert!(rx.try_recv().is_err());
+
+    let (_, repeated) = fixture.prepare(
+        &sources,
+        &ResolvedSlots::default(),
+        true,
+        ContextPolicy::Admission,
+    );
+    assert!(repeated.warnings.is_empty());
+    let (tx, rx) = flume::unbounded();
+    repeated.notify(&EventSender::new(tx));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn notice_is_an_unscoped_root_post_and_silent_updates_emit_nothing() {
     let fixture = Fixture::new();
     let (_, initial) = fixture.prepare(

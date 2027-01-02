@@ -616,8 +616,11 @@ pub fn prompt(
         return Ok(());
     }
 
-    let instructions =
-        load_instructions(cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
+    let loaded = load_instructions(cwd, makima_storage::paths::config_dir().ok().as_deref());
+    for warning in loaded.deferred_warnings() {
+        eprintln!("warning: {warning}");
+    }
+    let instructions = &loaded.text;
     let slots = host.event_handle().collect_prompt_slots();
 
     let output = match variant {
@@ -628,10 +631,10 @@ pub fn prompt(
                 makima_agent::AgentMode::Build
             };
             let modes = host.event_handle().mode_registry();
-            build_system_prompt(&vars, &modes, &mode, &instructions, &slots)
+            build_system_prompt(&vars, &modes, &mode, instructions, &slots)
         }
-        PromptVariant::Research => assemble(PromptId::Research, &slots, &instructions, &vars),
-        PromptVariant::General => assemble(PromptId::General, &slots, &instructions, &vars),
+        PromptVariant::Research => assemble(PromptId::Research, &slots, instructions, &vars),
+        PromptVariant::General => assemble(PromptId::General, &slots, instructions, &vars),
     };
 
     print!("{output}");
