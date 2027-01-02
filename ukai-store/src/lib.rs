@@ -13,6 +13,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use ukai_protocol::{LOGIN_BYTES, login_named};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
 /// 0.8.0 counted to 7 in a format that is not read any more. The eighth step is retired too, so a
@@ -27,6 +28,7 @@ const MIGRATIONS: &[Migration] = &[
     RETIRED,
     RETIRED,
     Migration::new(schema),
+    Migration::new(when_devices_came),
 ];
 const RETIRED: Migration = Migration::retired();
 const NODE_KEY: &str = "node_key";
@@ -103,6 +105,19 @@ CREATE TABLE made_folders (
 
 fn schema(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(SCHEMA)
+}
+
+/// Nobody knows it of a token from before.
+fn when_devices_came(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE device_tokens ADD COLUMN since_ms INTEGER;")
+}
+
+/// A token of a device, named without giving it away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Login {
+    pub id: String,
+    /// When it was given, in milliseconds since 1970.
+    pub since_ms: Option<u64>,
 }
 
 /// A signed entry of the directory with its key and its author.
@@ -240,13 +255,43 @@ impl UkaiStore {
     }
 
     /// Only a hash of `token` is stored.
-    pub fn add_device_token(&self, token: &str, node: &str) -> Result<(), StoreError> {
+    pub fn add_device_token(&self, token: &str, node: &str, now_ms: u64) -> Result<(), StoreError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO device_tokens VALUES (?1, ?2)",
-                params![token_hash(token), node],
+                "INSERT INTO device_tokens VALUES (?1, ?2, ?3)",
+                params![token_hash(token), node, now_ms],
             )
             .map(drop)
+        })
+    }
+
+    /// Those of {node}, the oldest first.
+    pub fn logins(&self, node: &str) -> Result<Vec<Login>, StoreError> {
+        let conn = self.conn.lock_unpoisoned();
+        let mut statement = conn.prepare(
+            "SELECT token_hash, since_ms FROM device_tokens WHERE node = ?1
+             ORDER BY since_ms, token_hash",
+        )?;
+        let rows = statement.query_map([node], |row| {
+            Ok(Login {
+                id: login_named(&row.get::<_, Vec<u8>>(0)?),
+                since_ms: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `false` when {node} has no such login.
+    pub fn revoke_login(&self, node: &str, login: &str) -> Result<bool, StoreError> {
+        let Some(prefix) = bytes_of(login) else {
+            return Ok(false);
+        };
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM device_tokens WHERE node = ?1 AND substr(token_hash, 1, ?2) = ?3",
+                params![node, LOGIN_BYTES, prefix],
+            )
+            .map(|deleted| deleted > 0)
         })
     }
 
@@ -503,13 +548,25 @@ fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// `None` for anything but what [`login_named`] writes, so that one login has one name.
+fn bytes_of(login: &str) -> Option<Vec<u8>> {
+    let is_hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if login.len() != 2 * LOGIN_BYTES || !login.as_bytes().iter().all(is_hex) {
+        return None;
+    }
+    let pairs = login.as_bytes().chunks(2);
+    let pairs = pairs.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
+    pairs.collect()
+}
+
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::fs;
 
+    use makima_storage::store::sqlite::migrate;
     use tempfile::TempDir;
     use test_case::test_case;
+    use ukai_protocol::login_of;
 
     use super::*;
 
@@ -544,6 +601,30 @@ mod tests {
             cut_off_ms: Some(1),
             is_given_up: true,
         }
+    }
+
+    #[test]
+    fn a_login_from_before_there_were_dates_still_counts_and_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ukai");
+        fs::create_dir(&root).unwrap();
+        let mut conn = Connection::open(root.join(UKAI_DB_FILE)).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+        conn.execute(
+            "INSERT INTO device_tokens VALUES (?1, ?2)",
+            params![token_hash(TOKEN), PHONE],
+        )
+        .unwrap();
+        drop(conn);
+        let store = UkaiStore::open(&root).unwrap();
+        assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
+        let expected = Login {
+            id: login_of(TOKEN),
+            since_ms: None,
+        };
+        assert_eq!(store.logins(PHONE).unwrap(), [expected]);
+        assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
+        assert_eq!(store.device_of(TOKEN).unwrap(), None);
     }
 
     #[test]
@@ -614,11 +695,34 @@ mod tests {
     #[test]
     fn a_revoked_device_token_opens_nothing() {
         let (dir, store) = store();
-        store.add_device_token(TOKEN, PHONE).unwrap();
+        store.add_device_token(TOKEN, PHONE, 0).unwrap();
         assert_eq!(store.device_of(TOKEN).unwrap().as_deref(), Some(PHONE));
         assert_eq!(store.device_of("other").unwrap(), None);
         store.revoke_device_tokens(PHONE).unwrap();
         assert_eq!(reopen(&dir, store).device_of(TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn one_login_ends_and_the_others_stay() {
+        const OTHER: &str = "other-token";
+        let (dir, store) = store();
+        store.add_device_token(TOKEN, PHONE, 2).unwrap();
+        store.add_device_token(OTHER, PHONE, 1).unwrap();
+        let ids = |store: &UkaiStore| -> Vec<String> {
+            let logins = store.logins(PHONE).unwrap();
+            logins.into_iter().map(|login| login.id).collect()
+        };
+        assert_eq!(ids(&store), [login_of(OTHER), login_of(TOKEN)]);
+        assert!(!store.revoke_login("elsewhere", &login_of(TOKEN)).unwrap());
+        assert!(!store.revoke_login(PHONE, &login_of(TOKEN)[1..]).unwrap());
+        let upper = login_of(TOKEN).to_uppercase();
+        assert_ne!(upper, login_of(TOKEN));
+        assert!(!store.revoke_login(PHONE, &upper).unwrap());
+        assert_eq!(bytes_of("+f00000000000000"), None);
+        assert!(store.revoke_login(PHONE, &login_of(TOKEN)).unwrap());
+        let store = reopen(&dir, store);
+        assert_eq!(store.device_of(TOKEN).unwrap(), None);
+        assert_eq!(ids(&store), [login_of(OTHER)]);
     }
 
     #[test_case(MIGRATIONS.len() as u32 + 1 ; "newer")]

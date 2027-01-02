@@ -59,6 +59,7 @@ impl Client {
             token: daemon.token,
             client: name.to_owned(),
             ignores_pushes: true,
+            replaces: None,
         };
         Self::connect_with(daemon.port, &hello)
     }
@@ -232,6 +233,7 @@ mod tests {
             token: String::new(),
             client: String::new(),
             ignores_pushes: true,
+            replaces: None,
         };
         Client::connect_with(port, &hello).unwrap()
     }

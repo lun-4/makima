@@ -243,7 +243,7 @@ makima ukai web
 
 The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. Keys that plugins bind work too, apart from those the browser keeps for itself, such as `Ctrl+T` and `Ctrl+R`. **Keys** at the top of a thread lists them, so a phone can use them as well. **Revoke** under **Machines** shows the same choices as in the TUI before it does anything, and says so once the machine is shut out.
 
-`makima ukai web --log-out` ends all browser sessions of this machine at once.
+**Forget this browser** under **Machines** logs this browser out, on the daemon too. `makima ukai web --logins` lists the browsers that are logged in, `makima ukai web --log-out LOGIN` ends one of them, and `makima ukai web --log-out` ends all browser sessions of this machine at once.
 
 The daemon serves the page on `127.0.0.1:7745`. `--web 127.0.0.1:8000` picks another port, and `--web off` serves none. If the port is taken, the daemon runs without the page, and `makima ukai web` tells you why. The same goes for a makima that was [built without it](/docs/quick-start/#living-on-the-edge-mistress-branch).
 
@@ -325,7 +325,7 @@ makima ukai daemon [--listen ADDR] [--advertise URL] [--relay URL|off] [--no-dis
 makima ukai enroll --print-ticket
 makima ukai enroll <TICKET>
 makima ukai revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
-makima ukai web [--log-out | --export DIR]
+makima ukai web [--logins | --log-out [LOGIN] | --export DIR]
 makima ukai invite
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]

@@ -390,6 +390,9 @@ impl Client {
                 text: text(&step["text"]).to_owned(),
             }),
             "restart" => {
+                if let Some(address) = step.get("address") {
+                    text(address).clone_into(&mut self.start.text);
+                }
                 self.restart();
                 Ok(())
             }
