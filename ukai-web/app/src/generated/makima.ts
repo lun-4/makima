@@ -148,7 +148,6 @@ export type CommandNewsParams = { session_id: string; news: CommandNews };
 export type CommandNews =
   | { type: "ran"; outcome: CommandOutcome }
   | { type: "replied"; command: string; text: string }
-  | { type: "model_selected"; model: ModelId }
   | { type: "yolo"; enabled: boolean }
   | { type: "context_reloaded" }
   | { type: "moved"; cwd: string }
@@ -424,7 +423,12 @@ export type KeyCode =
 
 export type KeyEvent = { code: KeyCode; ctrl?: boolean; alt?: boolean; shift?: boolean };
 
-export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string; wakes_agent?: boolean };
+export type KeymapEntry = { id: number; key: KeyEvent; desc: string; plugin: string; wakes_agent?: boolean; rhs?: KeymapRhs };
+
+export type KeymapRhs =
+  | { type: "callback" }
+  | { type: "action"; action: BuiltinAction }
+  | { type: "released" };
 
 export type KeymapSnapshot = { entries: Array<KeymapEntry>; generation: number };
 
@@ -736,7 +740,7 @@ export type FastSupport =
   | "supported"
   | "unsupported";
 
-export type ModelEntry = { model: ModelId; provider_name: string; tier?: ModelTier; free: boolean; vision: boolean };
+export type ModelEntry = { model: ModelId; provider_name: string; tier?: ModelTier; free: boolean; vision: boolean; recent: boolean };
 
 export type TierAssignment = { tier: ModelTier; model: ModelId };
 
@@ -771,7 +775,7 @@ export type Approved =
   | { type: "linked"; session: MakimaId; draft: string }
   | { type: "cancelled" };
 
-export type Implementation = { run: number; path: string; content: string; prompt: string; model: ModelId };
+export type Implementation = { run: number; path: string; content: string; prompt: string };
 
 export const COMPACTION = "/compact";
 
@@ -949,19 +953,16 @@ export type SplashTaken = { show: number; version?: number };
 export type SplashHide = { show: number };
 
 export type StateGetParams =
-  | { type: "input_history"; limit: number }
-  | { type: "recent_models" };
+  | { type: "input_history"; limit: number };
 
 export type StateValue =
-  | { type: "input_history"; entries: Array<HistoryEntry> }
-  | { type: "recent_models"; models: Array<ModelId> };
+  | { type: "input_history"; entries: Array<HistoryEntry> };
 
 export type HistoryEntry = { id: number; text: string; sent_at_ms?: number };
 
 export type StateSetParams =
   | { type: "push_input_history"; entry: string; limit: number }
   | { type: "remove_input_history"; id: number }
-  | { type: "push_recent_model"; model: ModelId }
   | { type: "trust"; folder: string; files: Array<string> };
 
 export type StateStored =
@@ -1091,7 +1092,21 @@ export type BuiltinAction =
   | "permission_menu"
   | "resume_auto_scroll"
   | "history_prev"
-  | "history_next";
+  | "history_next"
+  | "move_to_background"
+  | "scroll_half_up"
+  | "scroll_half_down"
+  | "scroll_top"
+  | "defer_input"
+  | "toggle_mode"
+  | "copy_prompt"
+  | "cut_prompt"
+  | "delete_word"
+  | "kill_line"
+  | "line_start"
+  | "line_end"
+  | "undo"
+  | "paste_image";
 
 export type Asker = { session_id?: MakimaId; agent: AgentId };
 

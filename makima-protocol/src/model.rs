@@ -41,6 +41,10 @@ pub struct ModelEntry {
     pub free: bool,
     #[serde(default)]
     pub vision: bool,
+    /// The user switched a session to it lately. Recent models come first in
+    /// the list, the latest on top.
+    #[serde(default)]
+    pub recent: bool,
 }
 
 /// The user chose the model for a tier.

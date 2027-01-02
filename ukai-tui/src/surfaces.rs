@@ -8,8 +8,8 @@ use std::time::Instant;
 use crossterm::event::KeyEvent;
 use makima_agent::SharedBuf;
 use makima_lua::{
-    BarSnapshot, HintSnapshot, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand, WinEvent,
-    WinView, as_json, normalize_key,
+    BarSnapshot, HintSnapshot, KeymapRhs, KeymapSnapshot, SplashLines, ToastSnapshot, WinCommand,
+    WinEvent, WinView, as_json, canonical_key,
 };
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
@@ -314,9 +314,11 @@ impl Surfaces {
 
     /// The key of a plugin.
     pub(super) fn keymap(&self, key: KeyEvent) -> Option<SessionAction> {
-        let pressed = normalize_key(key.code, key.modifiers);
+        let pressed = canonical_key(key.code, key.modifiers);
         let mut entries = self.keymaps.entries.iter();
-        let found = entries.find(|entry| (entry.key, entry.modifiers) == pressed)?;
+        let found = entries.find(|entry| {
+            entry.rhs == KeymapRhs::Callback && canonical_key(entry.key, entry.modifiers) == pressed
+        })?;
         Some(run_keymap(found.id))
     }
 
@@ -350,12 +352,15 @@ mod tests {
     use std::time::Duration;
 
     use crossterm::event::{KeyCode, KeyModifiers};
+    use makima_lua::KeymapEntry;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use test_case::test_case;
 
     use super::*;
 
     const ID: u64 = 7;
+    const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
     /// The first window that is drawn.
     const FLOAT: u32 = 0;
 
@@ -383,6 +388,26 @@ mod tests {
             "cursor_before": null,
             "moves": 0,
         })
+    }
+
+    #[test_case(KeyCode::Char('Y'), KeyModifiers::CONTROL ; "capital_with_ctrl")]
+    #[test_case(KeyCode::Char('Y'), CTRL_SHIFT ; "capital_with_ctrl_and_shift")]
+    #[test_case(KeyCode::Char('y'), CTRL_SHIFT ; "small_with_ctrl_and_shift")]
+    fn a_plugin_key_with_ctrl_and_shift_is_found_however_it_arrives(
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) {
+        let mut surfaces = Surfaces::new();
+        surfaces.keymaps.entries.push(KeymapEntry {
+            key: KeyCode::Char('y'),
+            modifiers: CTRL_SHIFT,
+            desc: String::new(),
+            plugin: "mine".into(),
+            id: ID,
+            wakes_agent: false,
+            rhs: KeymapRhs::Callback,
+        });
+        assert!(surfaces.keymap(KeyEvent::new(code, modifiers)).is_some());
     }
 
     #[test]

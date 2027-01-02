@@ -397,9 +397,17 @@ impl LuaPort {
         &self,
         ctx: &CompletionCtx,
     ) -> Result<Vec<ItemSpec>, Unanswered<Vec<ItemSpec>>> {
-        let items = |list: ReferenceList| list.items.into_iter().map(Into::into).collect();
-        let answer = self.ask::<REFERENCES_LIST, _>(&ctx.clone().into(), items);
+        let answer = self.ask_completion_items(ctx);
         self.wait_or(answer, Vec::new())
+    }
+
+    /// As [`Self::collect_completion_items`], for whoever looks for the answer later.
+    pub fn ask_completion_items(
+        &self,
+        ctx: &CompletionCtx,
+    ) -> Option<flume::Receiver<Vec<ItemSpec>>> {
+        let items = |list: ReferenceList| list.items.into_iter().map(Into::into).collect();
+        self.ask::<REFERENCES_LIST, _>(&ctx.clone().into(), items)
     }
 
     /// What {answer} brings, or {nothing} if none comes.

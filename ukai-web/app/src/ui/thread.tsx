@@ -1,6 +1,13 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Item, Project, Queued, SessionAction } from "../generated/core.ts";
-import type { BufferSnapshot, BuiltinAction, ConfigureChange, KeyEvent, ListPicker } from "../generated/makima.ts";
+import type {
+  BufferSnapshot,
+  BuiltinAction,
+  ConfigureChange,
+  KeyEvent,
+  KeymapEntry,
+  ListPicker,
+} from "../generated/makima.ts";
 import { pictureOf } from "../pictures.ts";
 import type { Shell } from "../shell.ts";
 import { type Followed, OPENED } from "../store.ts";
@@ -259,6 +266,7 @@ function Conversation({ here }: { here: Here }) {
         })}
         {live.thinking && !live.text && (
           <div className="thinking">
+            <Writer name={live.thinker} />
             <Markdown text={live.thinking} />
           </div>
         )}
@@ -410,7 +418,7 @@ function Menu({ here, action, close }: { here: Here; action: BuiltinAction; clos
       return <Pick title="Permissions" options={options} pick={pick} close={close} />;
     }
     case "help": {
-      const options = (surface(thread, "keymaps") ?? []).map(({ id, key, desc, plugin }) => ({
+      const options = (surface(thread, "keymaps") ?? []).filter(callsBack).map(({ id, key, desc, plugin }) => ({
         key: String(id),
         label: desc || nameOf(key),
         detail: desc ? nameOf(key) : plugin,
@@ -566,6 +574,11 @@ function Hints({ thread }: { thread: Followed }) {
   );
 }
 
+/** Whether a function of the plugin runs on the key. A moved action or a released default is the screen's own. */
+function callsBack({ rhs }: KeymapEntry): boolean {
+  return rhs === undefined || rhs.type === "callback";
+}
+
 /** The same key, whichever of its two ways a capital letter is written in. The core knows this too,
  * but the browser has to hear at once whether the key is taken. */
 function sameKey({ code, ctrl, alt, shift }: KeyEvent): string {
@@ -588,7 +601,7 @@ function useKeymaps({ thread, tell }: Here, isCovered: boolean): void {
       if (key.ctrl && !key.alt && OF_THE_BROWSER.includes(event.key)) return;
       const isPlain = !key.ctrl && !key.alt && !(typeof key.code === "object" && "f" in key.code);
       const wanted = sameKey(key);
-      const found = keymaps.find((entry) => sameKey(entry.key) === wanted);
+      const found = keymaps.find((entry) => callsBack(entry) && sameKey(entry.key) === wanted);
       if ((types && isPlain) || !found) return;
       tell(touch("keymaps", ONLY, { type: "run", id: found.id }));
       event.preventDefault();

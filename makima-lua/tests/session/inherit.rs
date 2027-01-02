@@ -11,10 +11,12 @@ use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::session::writer::StoredSession;
 use makima_agent::tools::ToolRegistry;
 use makima_config::{PluginsConfig, ProjectConfig};
+use makima_lua::orchestration::{AgentOrchestration, ModelCatalog};
 use makima_lua::test_support::{FsBackend, HANG_GUARD, InMemoryFs, run_command, spawn_host};
 use makima_lua::{CompletionCtx, PluginHost, UiAction};
-use makima_providers::{ContentBlock, Message, Role};
+use makima_providers::{ContentBlock, Message, ModelId, Role};
 use makima_storage::StateDir;
+use makima_storage::model::push_recent;
 use makima_storage::sessions::SessionSummary;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -23,6 +25,7 @@ use test_case::test_case;
 use crate::support::BUNDLE;
 
 const LAUNCH_EVENT: &str = "SessionFocusChanged";
+const LAST_USED_MODEL: &str = "openai/gpt-5";
 const CWD_EVENT: &str = "SessionCwdChanged";
 const PLUGIN: &str = "inherit";
 const MEMORY_PLUGIN: &str = "memory";
@@ -628,6 +631,29 @@ fn an_imported_session_keeps_the_dates_of_the_chat() {
         (session.created_at, session.updated_at),
         (STARTED.1, ENDED.1)
     );
+}
+
+/// An import on a running session waits for the stored recent models.
+#[test]
+fn an_imported_session_takes_the_model_used_last() {
+    let machine = Machine::new();
+    machine.seed_transcript("here", &cwd(), FIRST_PROMPT);
+    let used_last: ModelId = LAST_USED_MODEL.parse().unwrap();
+    push_recent(&machine.storage(), &used_last).unwrap();
+    let host = machine.boot(json!({}));
+    let catalog = ModelCatalog::default().remembering(machine.storage());
+    host.event_handle().install_orchestration_services(Arc::new(
+        AgentOrchestration::default().with_catalog(catalog),
+    ));
+
+    inherit(&host, "conversations");
+
+    let sessions = machine.sessions();
+    let [summary] = sessions.as_slice() else {
+        panic!("one session, not {}", sessions.len());
+    };
+    let session = StoredSession::load(summary.id, &machine.storage()).unwrap();
+    assert_eq!(session.model, used_last);
 }
 
 #[test]

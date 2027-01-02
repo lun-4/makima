@@ -327,7 +327,8 @@ impl Request {
             | Self::SetScreens(_)
             | Self::ProviderUsageChanged { .. }
             | Self::RunKeybindCallback { .. }
-            | Self::PickerEvent { .. } => Lane::Priority,
+            | Self::PickerEvent { .. }
+            | Self::MessageLabel { .. } => Lane::Priority,
             _ => Lane::Normal,
         }
     }
@@ -379,5 +380,14 @@ impl RequestLanes {
             command_argument_lifecycle,
             splash_frames,
         }
+    }
+
+    /// Queues {request} on its lane. False when the host has stopped, so it never runs.
+    pub(crate) fn post(&self, request: Request) -> bool {
+        let tx = match request.lane() {
+            Lane::Normal => &self.tx,
+            Lane::Priority => &self.prio_tx,
+        };
+        tx.send(request).is_ok()
     }
 }

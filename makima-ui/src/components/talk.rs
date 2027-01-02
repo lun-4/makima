@@ -548,10 +548,15 @@ impl Talk {
             panel.streaming_text.clear();
             panel.streaming_thinking.clear();
         }
-        let writer = live.writer.as_deref();
-        let of_text = writer.map_or_else(assistant_prefix, chip_prefix);
+        let of_text = live
+            .writer
+            .as_deref()
+            .map_or_else(assistant_prefix, chip_prefix);
         panel.streaming_text.set_prefix(of_text);
-        let of_thinking = writer.map_or_else(thinking_prefix, label_prefix);
+        let of_thinking = live
+            .thinker
+            .as_deref()
+            .map_or_else(thinking_prefix, label_prefix);
         panel.streaming_thinking.set_prefix(of_thinking);
         if !live.text.is_empty() {
             panel.streaming_text.push(&live.text);
@@ -1110,9 +1115,7 @@ mod tests {
             is_anew,
             text: text.to_owned(),
             thinking: thinking.to_owned(),
-            writer: None,
-            coming: Vec::new(),
-            retry: None,
+            ..Live::default()
         }
     }
 
@@ -1564,5 +1567,20 @@ mod tests {
         talk.live(&live(false, "more"));
         talk.live(&live(true, ""));
         assert!(talk.panel.streaming_text.is_empty());
+    }
+
+    #[test]
+    fn thoughts_have_the_name_of_whoever_thinks() {
+        const WRITER: &str = "writes";
+        const THINKER: &str = "thinks";
+        let mut talk = talk();
+        talk.live(&Live {
+            writer: Some(WRITER.to_owned()),
+            thinker: Some(THINKER.to_owned()),
+            ..writes("text", "thoughts", true)
+        });
+        let panel = &talk.panel;
+        assert_eq!(panel.streaming_text.prefix(), &chip_prefix(WRITER));
+        assert_eq!(panel.streaming_thinking.prefix(), &label_prefix(THINKER));
     }
 }

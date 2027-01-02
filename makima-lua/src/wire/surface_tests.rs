@@ -16,7 +16,7 @@ use test_case::test_case;
 
 use super::surface::mode_list;
 use super::*;
-use crate::api::keymap::KeymapWriter;
+use crate::api::keymap::{KeymapRhs, KeymapWriter};
 use crate::api::ui::bar::BarWriter;
 use crate::api::ui::toast::ToastWriter;
 use crate::api::util::command::{HintEntries, HintWriter};
@@ -28,8 +28,8 @@ use crate::test_support::{
 };
 use crate::ui_sink::NO_UI_ERR;
 use crate::{
-    BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate, HintReader,
-    KeymapEntry, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec,
+    BarEntry, BarItem, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarTruncate, BuiltinAction,
+    HintReader, KeymapEntry, NoticeLevel, ToastEntry, ToastEvent, ToastScope, ToastSpec,
 };
 
 const PLUGIN: &str = "owner";
@@ -167,6 +167,11 @@ fn keymaps(desc: &str) -> Vec<KeymapEntry> {
         plugin: PLUGIN.into(),
         id,
         wakes_agent: id == 1,
+        rhs: match id {
+            2 => KeymapRhs::Action(BuiltinAction::ToggleMode),
+            4 => KeymapRhs::Released,
+            _ => KeymapRhs::Callback,
+        },
     })
     .collect()
 }

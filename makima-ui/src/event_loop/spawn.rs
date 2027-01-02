@@ -7,7 +7,7 @@ use makima_agent::AgentConfig;
 use makima_config::UiConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
-use makima_domain::{LockExt, ModelId, ModelPolicy};
+use makima_domain::{LockExt, ModelId};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
     BarReader, CloseReason, Following, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
@@ -43,7 +43,6 @@ pub(super) struct TabCtx {
     pub(super) toast_reader: ToastReader,
     pub(super) mcp_reader: McpReader,
     pub(super) lua_event_handle: LuaPort,
-    pub(super) model_policy: Arc<ModelPolicy>,
     pub(super) command_runtime: Arc<CommandRuntime>,
     pub(super) trust_question: Option<TrustQuestion>,
     pub(super) worker: WorkerLink,
@@ -111,7 +110,6 @@ impl TabCtx {
             ui_config,
             input_history_size,
             env,
-            model_policy,
             trust_question,
             needs_login,
             notice,
@@ -137,7 +135,6 @@ impl TabCtx {
             toast_reader: surfaces.toasts,
             mcp_reader: surfaces.mcp,
             lua_event_handle: port,
-            model_policy: Arc::new(model_policy),
             command_runtime: Arc::new(CommandRuntime::new(surfaces.commands, themes)),
             trust_question,
             worker,
@@ -224,7 +221,6 @@ impl TabCtx {
             self.ui_config.clone(),
             self.input_history_size,
             self.lua_event_handle.clone(),
-            Arc::clone(&self.model_policy),
             crate::theme::default_provider().clone(),
             Arc::clone(&self.command_runtime),
         )?;

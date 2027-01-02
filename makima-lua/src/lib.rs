@@ -36,7 +36,10 @@ pub mod tool_wake;
 pub mod ui_sink;
 mod wire;
 
-pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot, normalize_key};
+pub use api::keymap::{
+    Bound, Chord, DEFAULT_KEYS, DefaultKey, KeymapEntry, KeymapReader, KeymapRhs, KeymapSnapshot,
+    canonical_key, chord_label, normalize_key,
+};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;
 pub use api::top::{HostNotice, NoticeLevel};

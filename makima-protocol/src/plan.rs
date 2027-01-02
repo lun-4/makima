@@ -1,7 +1,7 @@
 //! An agent's plan: what a client keeps with it, and how the user approves it.
 
+use makima_domain::ModelSelectionPatch;
 use makima_domain::id::{AgentId, MakimaId};
-use makima_domain::{ModelId, ModelSelectionPatch};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,5 +98,4 @@ pub struct Implementation {
     pub path: String,
     pub content: String,
     pub prompt: String,
-    pub model: ModelId,
 }

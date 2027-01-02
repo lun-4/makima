@@ -151,6 +151,7 @@ struct Reserved {
     target: AgentRef,
     params: ApproveParams,
     path: PathBuf,
+    root: bool,
     linked: bool,
     source: ActorSourceSnapshot,
     permissions: PermissionSnapshot,
@@ -272,6 +273,7 @@ impl SessionControl {
             target,
             params,
             path,
+            root,
             linked,
             source,
             mode,
@@ -292,6 +294,7 @@ impl SessionControl {
             target,
             params,
             path,
+            root,
             linked,
             source,
             mode,
@@ -344,7 +347,6 @@ impl SessionControl {
             };
             (Some(change), None)
         };
-        let root = target.snapshot().map_err(message)?.parent_id.is_none();
         let defaults = root
             .then_some(&self.coordinator)
             .and_then(SessionCoordinatorHandle::order_default_choice);
@@ -391,6 +393,7 @@ impl SessionControl {
                 Reserved {
                     target,
                     params,
+                    root,
                     linked: in_new_session,
                     source,
                     permissions,
@@ -425,6 +428,12 @@ impl SessionControl {
             .await
             .map_err(message)?;
         let config = linked.as_ref().unwrap_or(&*committed.config.config);
+        let model = config.model.id.clone();
+        let record = || {
+            if root {
+                self.orchestration.catalog().record(&model);
+            }
+        };
         if let Some(choice) = defaults {
             choice.save(
                 config,
@@ -438,6 +447,7 @@ impl SessionControl {
                 message: last_message,
             };
             let session = self.link_session(&config, &params, &permissions, parent, &prompt)?;
+            record();
             let provider = PreparedProvider {
                 model: config.model.clone(),
                 provider: Arc::clone(&config.provider),
@@ -448,15 +458,14 @@ impl SessionControl {
             }
             .into());
         }
-        let model = config.model.id.clone();
         let ticket = committed.ticket.ok_or(APPROVAL_CHANGED)?;
+        record();
         Ok(Approval {
             approved: Approved::Implementing(Implementation {
                 run,
                 path: plan.path,
                 content: plan.content,
                 prompt,
-                model,
             }),
             turn: Some(HeldTurn {
                 idle,

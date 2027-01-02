@@ -10,9 +10,9 @@ use test_case::test_case;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    BORDER_CELLS, CHROME_ROWS, CUSTOM_LABEL, FEEDBACK_HINT, INPUT_PREFIX, INPUT_PREFIX_WIDTH,
-    MULTIPLE_HINT, Mode, NO_ANSWER, NO_QUESTIONS, NOT_AN_ARRAY, QuestionAction, QuestionForm,
-    REVIEW_TAB, RULE, Row, SINGLE_HINT, Tab, Target, wrap_spans,
+    BORDER_CELLS, CHROME_ROWS, CUSTOM_LABEL, DRAFT, DRAFT_FEEDBACK, FEEDBACK_HINT, INPUT_PREFIX,
+    INPUT_PREFIX_WIDTH, MULTIPLE_HINT, Mode, NO_ANSWER, NO_QUESTIONS, NOT_AN_ARRAY, QuestionAction,
+    QuestionForm, REVIEW_TAB, RULE, Row, SINGLE_HINT, Tab, Target, wrap_spans,
 };
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::key;
@@ -231,9 +231,78 @@ fn missing_fields_get_defaults(question: Value, multiple: bool, choices: usize) 
 #[test_case(reviewing(), ctrl('c') ; "reviewing_ctrl_c")]
 #[test_case(typing_feedback(), ctrl('c') ; "feedback_ctrl_c")]
 fn dismiss_keys_per_mode(mut form: QuestionForm, event: KeyEvent) {
-    let action = form.handle_key(event);
-    assert_eq!(action, QuestionAction::Dismissed);
-    assert_eq!(action.into_answer(), Some(json!({ "dismissed": true })));
+    assert_eq!(form.handle_key(event), QuestionAction::Dismissed);
+}
+
+/// Ctrl+C right away, or Esc held down: the first Esc only leaves the own answer.
+#[test_case(&[ctrl('c')] ; "ctrl_c")]
+#[test_case(&[key(KeyCode::Esc), key(KeyCode::Esc)] ; "held_esc")]
+fn a_dismissal_keeps_what_was_entered(keys: &[KeyEvent]) {
+    const OWN: &str = "my own";
+    let mut form = two_questions();
+    assert_eq!(
+        form.dismissal(),
+        json!({ "dismissed": true, "answers": [[], []] })
+    );
+    press(
+        &mut form,
+        &[KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Enter],
+    );
+    type_text(&mut form, OWN);
+    let actions: Vec<QuestionAction> = keys.iter().map(|&key| form.handle_key(key)).collect();
+    assert_eq!(actions.last(), Some(&QuestionAction::Dismissed));
+    let entered = json!({ "dismissed": true, "answers": [["a1"], [OWN]] });
+    assert_eq!(form.dismissal(), entered);
+}
+
+/// An own answer that was left, and then replaced by a choice, is gone.
+#[test]
+fn a_choice_takes_the_place_of_an_own_answer_that_was_left() {
+    let mut form = two_questions();
+    press(&mut form, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    type_text(&mut form, "my own");
+    press(
+        &mut form,
+        &[KeyCode::Esc, KeyCode::Up, KeyCode::Up, KeyCode::Enter],
+    );
+    assert_eq!(
+        form.handle_key(key(KeyCode::Esc)),
+        QuestionAction::Dismissed
+    );
+    let chosen = json!({ "dismissed": true, "answers": [["a1"], []] });
+    assert_eq!(form.dismissal(), chosen);
+}
+
+/// Ctrl+C while the field shows no own answer: there is none.
+#[test]
+fn an_own_answer_that_was_emptied_is_gone() {
+    const OWN: &str = "mine";
+    let mut form = form(json!([
+        { "question": "A?", "options": [{ "label": "a1" }], (DRAFT): [OWN] },
+    ]));
+    press(&mut form, &[KeyCode::Down, KeyCode::Enter]);
+    assert!(form.is_editing());
+    press(&mut form, &[KeyCode::Backspace; OWN.len()]);
+    assert_eq!(form.handle_key(ctrl('c')), QuestionAction::Dismissed);
+    assert_eq!(
+        form.dismissal(),
+        json!({ "dismissed": true, "answers": [[]] })
+    );
+}
+
+#[test]
+fn a_draft_is_what_the_form_begins_with() {
+    let form = form(json!([
+        {
+            "question": "A?",
+            "options": [{ "label": "a1" }, { "label": "a2" }],
+            (DRAFT): ["a2"],
+            (DRAFT_FEEDBACK): FEEDBACK,
+        },
+        { "question": "B?", "options": [{ "label": "b1" }] },
+    ]));
+    let draft = json!({ "dismissed": true, "answers": [["a2"], []], "feedback": FEEDBACK });
+    assert_eq!(form.dismissal(), draft);
 }
 
 #[test]

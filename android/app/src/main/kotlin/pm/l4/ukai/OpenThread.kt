@@ -25,7 +25,7 @@ import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadPart
 import net.ln4.ukai.core.Waiting
 
-private val NOTHING_LIVE = Live(false, "", "", null, emptyList(), null)
+private val NOTHING_LIVE = Live(false, "", "", null, null, emptyList(), null)
 
 /** A thread that is followed. [Client] gives it what the core shows. */
 class OpenThread(val id: String, private val core: CoreInterface, private val files: Pictures) {

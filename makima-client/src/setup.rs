@@ -676,6 +676,7 @@ mod tests {
             tier: None,
             free: false,
             vision: true,
+            recent: false,
         };
         let list = ModelList {
             session_id: SESSION.to_owned(),

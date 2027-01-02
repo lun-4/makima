@@ -34,6 +34,13 @@ struct Name {
 #[derive(Default)]
 pub(crate) struct Writers(BTreeMap<Writer, Name>);
 
+/// What plugins call one agent with one setup, as far as it is known.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Names {
+    pub(crate) text: Option<String>,
+    pub(crate) thinking: Option<String>,
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Label {
@@ -72,6 +79,21 @@ impl Writers {
     /// Its name, as far as it is known.
     pub(crate) fn name(&mut self, writer: Writer) -> Option<String> {
         self.0.entry(writer).or_default().text.clone()
+    }
+
+    /// For its answers and for its thoughts.
+    pub(crate) fn names(&mut self, agent: &str, generation: u64) -> Names {
+        let mut name = |is_thinking| {
+            self.name(Writer {
+                agent: agent.to_owned(),
+                is_thinking,
+                generation,
+            })
+        };
+        Names {
+            text: name(false),
+            thinking: name(true),
+        }
     }
 
     /// The questions to the worker, each with whom it is about.

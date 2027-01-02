@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use makima_agent::session::writer::StoredSession;
 use makima_config::project::GatedFile;
-use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_protocol::session::{
     CloseReason, OpenParams, OpenReason, OpenSession, OpenedSession, SessionEnd,
@@ -324,21 +323,15 @@ fn push_history(entry: &str) -> StateSetParams {
 #[test]
 fn state_is_stored_in_order_and_read_back() {
     let client = Connected::new();
-    let models = PICKS.map(|name| ModelId::new("provider", name));
     let before = client.port.input_history(LIMIT);
-    for (name, model) in PICKS.into_iter().zip(&models) {
+    for name in PICKS {
         client.port.save_state(push_history(name), NOT_SAVED);
-        let model = model.clone();
-        let recent = StateSetParams::PushRecentModel { model };
-        client.port.save_state(recent, NOT_SAVED);
     }
 
     let entries = block_on_bounded(client.port.input_history(LIMIT)).unwrap();
-    let recents = block_on_bounded(client.port.recent_models()).unwrap();
 
     assert!(block_on_bounded(before).unwrap().is_empty());
     assert!(entries.iter().map(|entry| &entry.text).eq(PICKS));
-    assert!(recents.iter().eq(models.iter().rev()));
     assert!(client.port.settle_saves(Instant::now() + HANG_GUARD));
 }
 

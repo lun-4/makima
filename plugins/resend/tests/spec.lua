@@ -132,6 +132,25 @@ case("a_model_change_points_to_the_command_once", function()
   has(notices[1], NEW)
 end)
 
+case("the_hint_names_the_key_of_the_command_or_none", function()
+  local chord = makima.keymap.chord
+  local moved = "Alt+S"
+  local shown = {}
+  for _, key in ipairs({ moved, false }) do
+    makima.keymap.chord = function(name)
+      return name == "resend" and key or nil
+    end
+    local _, notices = with_plugin(idle(TURN), nil, function(plugin)
+      plugin.show(view(OLD))
+      plugin.show(view(NEW))
+    end)
+    shown[#shown + 1] = notices[1]
+  end
+  makima.keymap.chord = chord
+  has(shown[1], "/resend (" .. moved .. ")")
+  eq(string.find(shown[2], "(", 1, true), nil, "a command without a key names none")
+end)
+
 case("a_reload_keeps_the_models_on_screen", function()
   local _, notices = with_plugin(idle(TURN), { { view = view(OLD) } }, function(plugin)
     plugin.show(view(OLD))

@@ -10,6 +10,7 @@
 
 mod copy;
 mod mask;
+mod nested;
 mod parse;
 pub mod render;
 pub mod table;

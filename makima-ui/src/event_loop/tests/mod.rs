@@ -62,7 +62,6 @@ use makima_config::UiConfig;
 use makima_config::project::TrustQuestion;
 use makima_domain::ModelPolicy;
 use makima_domain::id::SessionRef;
-use makima_lua::orchestration::ModelCatalog;
 use makima_lua::provider_usage::ProviderSlot;
 use makima_lua::session_host::{HostCtx, SessionHost};
 use makima_lua::{
@@ -820,7 +819,7 @@ fn session_control(event_loop: &EventLoop<'_>, idx: usize, port: &LuaPort) -> Se
         orchestration: Arc::clone(&event_loop.ctx.orchestration),
         prepare_model: Arc::clone(&ctx.prepare_provider),
         providers: Arc::clone(&ctx.providers),
-        model_policy: Arc::clone(&ctx.model_policy),
+        model_policy: Arc::clone(&ctx.host().ctx_for_test().model_policy),
         modes: port.host_for_test().mode_registry(),
         storage: ctx.storage.clone(),
         mcp: ctx.mcp_handle.clone(),
@@ -1168,9 +1167,8 @@ impl RuntimeHarness {
         permissions_config: PermissionsConfig,
         providers: Arc<ProviderRegistry>,
     ) -> Self {
-        let model_policy = Arc::new(ModelPolicy::default());
-        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
+        let catalog = SessionHost::model_catalog(&providers, &Arc::default(), &storage);
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::with_standard(
             &[],
@@ -1226,7 +1224,6 @@ impl RuntimeHarness {
             toast_reader: ToastReader::empty(),
             mcp_reader: McpReader::default(),
             lua_event_handle: first_worker.clone(),
-            model_policy,
             command_runtime,
             trust_question: None,
             worker: WorkerLink::unattached(told),

@@ -4,6 +4,7 @@
 -- here, but only while there is a request to send again.
 
 local HINT_KEY = "resend"
+local KEYMAP_NAME = "resend"
 local NO_AGENT = "no agent target"
 local BUSY = "the agent is busy or has queued messages"
 local NO_REQUEST = "there is no request to send again"
@@ -46,7 +47,12 @@ makima.api.register_command({
   handler = handler,
 })
 
-makima.keymap.set("n", "<M-r>", handler, { desc = "Send the last request again", wakes_agent = true })
+makima.keymap.set(
+  "n",
+  "<M-r>",
+  handler,
+  { desc = "Send the last request again", wakes_agent = true, name = KEYMAP_NAME }
+)
 
 -- Shows the hint for a change of the model once the agent offers its last
 -- request, and only if that one went to another model. An agent that was just
@@ -65,7 +71,9 @@ local function hint(agent, ctx)
   local status = agent:status(ctx)
   if status and status.resend_turn then
     chat.changed = false
-    makima.notify("/resend (Alt+R) sends the last request to " .. chat.model, "info", {
+    local key = makima.keymap.chord(KEYMAP_NAME)
+    local command = key and string.format("/resend (%s)", key) or "/resend"
+    makima.notify(command .. " sends the last request to " .. chat.model, "info", {
       key = HINT_KEY,
       session_id = chat.session,
     })

@@ -414,8 +414,6 @@ impl EventLoop<'_> {
             Some(SessionReplacementKind::Linked { draft, .. }) => {
                 let runtime = &mut self.sessions[idx];
                 runtime.submit_text(draft.clone())?;
-                let model = runtime.app.root_config().model.id.clone();
-                runtime.app.record_recent_model(&model);
             }
             Some(SessionReplacementKind::Reset) => self.sessions[idx]
                 .app
