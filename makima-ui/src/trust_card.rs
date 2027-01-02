@@ -21,9 +21,9 @@ use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
 
 use crate::components::modal::{framed_height, panel_block};
 use crate::components::{hint_line, is_ctrl};
-use crate::stop::StopRequest;
 use crate::terminal::{Held, hold};
 use crate::theme;
+use makima_agent::stop::StopRequest;
 
 const TITLE: &str = " Folder Trust ";
 const HINTS: &[(&str, &str)] = &[

@@ -7,13 +7,12 @@ description = "ukai's command line, and what it does for makima's sessions"
 license.workspace = true
 
 [dependencies]
-async-signal = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 flate2 = { workspace = true }
 flume = { workspace = true }
-futures-lite = { workspace = true }
 jiff = { workspace = true }
+makima-agent = { workspace = true }
 makima-cli = { workspace = true }
 makima-config = { workspace = true }
 makima-domain = { workspace = true }
@@ -28,9 +27,6 @@ ukai-plugins = { workspace = true }
 ukai-protocol = { workspace = true }
 ukai-tui = { workspace = true }
 ukai-web = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
 
 [dev-dependencies]
 makima-protocol = { workspace = true }

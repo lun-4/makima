@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use async_signal::{Signal, Signals};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
-use futures_lite::StreamExt;
-use makima_cli::{SHUTDOWN_SIGNALS, Serving, prepare_serve};
+use makima_agent::stop::StopRequest;
+use makima_cli::{Front, Serving, prepare_serve, run_until_stopped};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::paths::canonicalize_clean;
 use makima_storage::plans::PLANS_DIR;
@@ -33,9 +32,7 @@ use crate::args::{DaemonArgs, WebAddress};
 pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 const STOPPING_MSG: &str =
     "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
-const EXIT_CUT_SHORT: i32 = 130;
-const SIGNAL_THREAD: &str = "signal-watch";
-const REPEAT_AFTER: Duration = Duration::from_secs(1);
+const SAYING_THREAD: &str = "stopping-said";
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub(crate) const PROJECTS_DIR: &str = "projects";
 /// Of the state directory. The notes of `memory` are there, by project.
@@ -72,8 +69,15 @@ pub(crate) fn network(
     }
 }
 
-/// Runs until SIGINT or SIGTERM (Ctrl-C on Windows), serving `makima.db` as `storage serve` does.
+/// Runs until SIGINT, SIGTERM or SIGHUP (Ctrl-C on Windows), serving `makima.db` as `storage serve`
+/// does. A second signal ends it at once.
 pub fn daemon(state: &StateDir, args: DaemonArgs) -> Result<()> {
+    run_until_stopped(Front::Server, |stop, _| {
+        serve_until_stopped(state, args, stop)
+    })
+}
+
+fn serve_until_stopped(state: &StateDir, args: DaemonArgs, stop: &StopRequest) -> Result<()> {
     let DaemonArgs {
         listen,
         advertise,
@@ -100,60 +104,24 @@ pub fn daemon(state: &StateDir, args: DaemonArgs) -> Result<()> {
             .context("resolve data directory")?
             .join(PROJECTS_DIR),
     };
-    let mut signals = Signals::new(shutdown_signals()).context("listen for shutdown signals")?;
-    let (stop, stopped) = channel::bounded::<()>(1);
-    let watching = async move {
-        signals.next().await;
-        let asked = Instant::now();
-        say(STOPPING_MSG);
-        stop.close();
-        while let Some(signal) = signals.next().await {
-            if signal.is_ok_and(|signal| insists(signal, asked.elapsed())) {
-                process::exit(EXIT_CUT_SHORT);
-            }
-        }
-    };
-    // Of its own: a folder that does not answer may hold up every other one.
-    thread::Builder::new()
-        .name(SIGNAL_THREAD.to_owned())
-        .spawn(move || smol::block_on(watching))
-        .context("watch for shutdown signals")?;
     let config = dirs::config_dir().context("resolve the config directory")?;
     // A sandbox shows it to the worker, which it can only do with one that is there.
     fs::create_dir_all(&config).with_context(|| format!("create {}", config.display()))?;
     let folders = Folders { projects, config };
-    run_daemon(state, listen, advertise, reach, folders, async move {
-        let _ = stopped.recv().await;
+    run_daemon(state, listen, advertise, reach, folders, async {
+        stop.requested().await;
+        // Stderr may be a pipe that nobody reads, which must not hold up the end.
+        let _ = thread::Builder::new()
+            .name(SAYING_THREAD.to_owned())
+            .spawn(|| say(STOPPING_MSG));
     })?;
     say(DAEMON_STOPPED_MSG);
     Ok(())
 }
 
-/// Whether a signal is a second request, `since` the first one. A closing terminal sends SIGHUP
-/// from the kernel and from the shell, and some supervisors signal a process and then its group.
-fn insists(signal: Signal, since: Duration) -> bool {
-    signal != Signal::Hup && since >= REPEAT_AFTER
-}
-
 /// The terminal may be gone already.
 fn say(text: &str) {
     let _ = writeln!(io::stderr(), "{text}");
-}
-
-/// Closing its terminal ends it in order too, unless `nohup` had it ignore that.
-#[cfg(unix)]
-fn shutdown_signals() -> Vec<Signal> {
-    // SAFETY: nothing else in this process has set how SIGHUP is taken
-    let before = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
-    if before == libc::SIG_IGN {
-        return SHUTDOWN_SIGNALS.to_vec();
-    }
-    [&SHUTDOWN_SIGNALS[..], &[Signal::Hup]].concat()
-}
-
-#[cfg(not(unix))]
-fn shutdown_signals() -> Vec<Signal> {
-    SHUTDOWN_SIGNALS.to_vec()
 }
 
 pub(crate) struct Folders {
@@ -167,7 +135,7 @@ pub(crate) struct Folders {
 fn worker_options(state: &StateDir, serving: &Serving, config: &Path) -> Result<WorkerOptions> {
     // As `ukai` it may be a link, and a sandbox needs what that leads to.
     let binary = canonicalize_clean(&env::current_exe().context("find the makima program")?);
-    let running = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    let running = PathBuf::from(format!("/proc/{}/exe", process::id()));
     let runs_on = match binary.starts_with(NIX_STORE) {
         true => PathBuf::from(NIX_STORE),
         false => binary.clone(),

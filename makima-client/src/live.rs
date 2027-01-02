@@ -119,7 +119,13 @@ impl Lives {
     }
 
     /// `SESSION_EVENT`, by `agent`.
-    pub(crate) fn happened(&mut self, out: &mut Out, agent: &str, happened: &Happened) {
+    pub(crate) fn happened(
+        &mut self,
+        out: &mut Out,
+        journal: &Journal,
+        agent: &str,
+        happened: &Happened,
+    ) {
         if self.is_stopped(agent, happened) {
             return;
         }
@@ -154,6 +160,8 @@ impl Lives {
             | Happening::CallStarted {
                 parent: Some(_), ..
             } => {}
+            // It runs again after a restart, and is announced again.
+            Happening::CallComing { id, .. } if journal.has_call(agent, id) => {}
             Happening::CallComing { id, name, .. } => {
                 let call = (id.clone(), name.clone());
                 self.goes_on(agent, presentation).coming.push(call);
@@ -557,7 +565,12 @@ mod tests {
 
     fn hear(lives: &mut Lives, events: &[Value]) {
         for event in events {
-            lives.happened(&mut Out::default(), ROOT, &happened(event, 1));
+            lives.happened(
+                &mut Out::default(),
+                &Journal::new(true),
+                ROOT,
+                &happened(event, 1),
+            );
         }
     }
 
@@ -672,7 +685,7 @@ mod tests {
                 }
                 Heard::Event(event, presentation) => {
                     let event = happened(event, *presentation);
-                    lives.happened(&mut Out::default(), ROOT, &event);
+                    lives.happened(&mut Out::default(), &journal, ROOT, &event);
                 }
                 Heard::Stands(is_idle) => lives.stands(ROOT, *is_idle),
                 Heard::Stopped(fence) => lives.stopped(ROOT, *fence),
@@ -1111,7 +1124,12 @@ mod tests {
     #[test]
     fn another_agent_takes_the_place_of_the_one_before() {
         let mut lives = lives(&[text("mine")]);
-        lives.happened(&mut Out::default(), CHILD, &happened(&text("its"), 1));
+        lives.happened(
+            &mut Out::default(),
+            &Journal::new(true),
+            CHILD,
+            &happened(&text("its"), 1),
+        );
         show(&mut lives, ROOT);
         let its = (Some(live(true, "its")), Some(Status::default()));
         assert_eq!(show(&mut lives, CHILD), its);
@@ -1144,7 +1162,7 @@ mod tests {
         let mut lives = lives(&[]);
         lives.stopped(ROOT, 2);
         let late = happened(&text("late"), presentation);
-        lives.happened(&mut Out::default(), ROOT, &late);
+        lives.happened(&mut Out::default(), &Journal::new(true), ROOT, &late);
         let shown = show(&mut lives, ROOT).0;
         assert_eq!(shown.map(|live| live.text).as_deref(), expected);
     }
@@ -1210,11 +1228,23 @@ mod tests {
         assert_eq!(show(&mut lives, ROOT).0, Some(named));
     }
 
+    /// After a restart, the calls that run again are announced again. The model does not write them.
+    #[test]
+    fn a_call_that_runs_again_is_not_written() {
+        let mut journal = Journal::new(true);
+        let made = json!({ "type": "tool_use", "id": "c1", "name": "bash", "input": {} });
+        let record = message_of("1", &said_by_model(&[made]));
+        journal.read(&mut Out::default(), &record.to_string());
+        let mut lives = lives(&[]);
+        lives.happened(&mut Out::default(), &journal, ROOT, &happened(&call(), 1));
+        assert_eq!(show(&mut lives, ROOT).0, None);
+    }
+
     #[test]
     fn a_refusal_is_a_notice() {
         let mut out = Out::default();
         let event = json!({ "type": "control_error", "message": REASON });
-        Lives::default().happened(&mut out, ROOT, &happened(&event, 1));
+        Lives::default().happened(&mut out, &Journal::new(true), ROOT, &happened(&event, 1));
         let notices = out.take_notices();
         let told = (notices[0].text.as_str(), notices[0].is_error);
         assert_eq!(told, (REASON, true));

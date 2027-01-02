@@ -49,7 +49,6 @@ uuid = { workspace = true, features = ["v7"] }
 flume = { workspace = true }
 event-listener = { workspace = true }
 open = { workspace = true }
-async-signal = { workspace = true }
 
 [features]
 default = ["ukai"]

@@ -16,7 +16,7 @@ use makima_protocol::method::{QUESTION, SESSION_SYNC, SUBSCRIBE};
 use serde_json::{Value, from_str, json};
 use test_case::test_case;
 
-use super::asks::Asks;
+use super::asks::{AskSource, Asks};
 use super::input_tests::{Lines, in_time, request};
 use super::typed_client::{SessionNews, TypedClient};
 use super::*;
@@ -35,6 +35,7 @@ const PHONE_NAME: &str = "phone";
 const GUIDANCE: &str = "use rg instead";
 const NOT_ASKED: &str = "expected an ask";
 const STILL_WAITS: &str = "the agent still waits";
+const GIVEN_UP: &str = "the agent gave it up";
 
 /// The agents of one session, which clients come to and leave.
 struct Session {
@@ -308,6 +309,20 @@ fn an_ask_nobody_waits_for_is_withdrawn() {
     session.send(event, None);
     let pending = session.ask(Kind::Login);
     assert_key(next_asked(&client).key, &pending);
+}
+
+/// A client that comes is not asked what the agent gave up, also before the worker heard of that.
+#[test]
+fn an_ask_given_up_is_not_given_to_a_client_that_comes() {
+    let (session, hub) = (Session::new(), Asks::default());
+    let source = session.source();
+    let watched = hub.follow(SESSION, AskSource::new(&source)).unwrap();
+    let pending = session.ask(Kind::Permission);
+    assert!(in_time(watched.next()));
+    drop(pending);
+
+    let outlet = hub.attach(LAPTOP, LAPTOP_NAME, SESSION, session.router.clone());
+    assert!(outlet.try_next().is_none(), "{GIVEN_UP}");
 }
 
 /// The worker keeps what is open while nobody looks, as for a TUI that loads

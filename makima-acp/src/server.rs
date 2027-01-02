@@ -1,11 +1,10 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::iter;
-#[cfg(target_os = "linux")]
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::Duration;
 
 use agent_client_protocol_schema::{
@@ -18,6 +17,7 @@ use agent_client_protocol_schema::{
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     ToolCallStatus, UnstructuredCommandInput,
 };
+use color_eyre::eyre::Context;
 use event_listener::Event;
 use flume::{Receiver, Sender};
 use makima_agent::cancel::SessionCancellation;
@@ -34,6 +34,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
+use makima_agent::stop::StopRequest;
 use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
@@ -54,10 +55,6 @@ use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::{StateDir, client_sessions};
-#[cfg(target_os = "linux")]
-use rustix::event::{PollFd, PollFlags, poll};
-#[cfg(target_os = "linux")]
-use rustix::io::retry_on_intr;
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -76,6 +73,10 @@ mod operations;
 use operations::{send_background_command, send_command_turn, send_manual_compaction};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
+const WRITER_THREAD: &str = "acp-output";
+/// How long a stop waits for what is still to be written. A client that no
+/// longer reads must not hold it up.
+const WRITE_LIMIT_ON_STOP: Duration = Duration::from_secs(3);
 /// How long an ending server waits for what it still has to save, such as
 /// the model the client switched to last.
 const SAVES_FLUSH_BOUND: Duration = Duration::from_secs(5);
@@ -337,6 +338,7 @@ enum Step {
     Line(String),
     InputClosed,
     Dispatched(InputDispatch),
+    Stopped,
 }
 
 impl Server {
@@ -347,13 +349,8 @@ impl Server {
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     let (out_tx, out_rx) = flume::unbounded::<Value>();
-    // Disconnects once the client stops reading, as the writer ends then.
-    let (output_open, output_closed) = flume::bounded::<()>(0);
-
-    let writer_task = smol::spawn(async move {
-        let _output_open = output_open;
-        write_messages(out_rx, std::io::stdout()).await;
-    });
+    let output_closed = spawn_writer(out_rx, std::io::stdout(), params.stop.clone())
+        .context("start the acp output thread")?;
 
     let mut server = Server {
         out_tx,
@@ -370,45 +367,99 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         .discover(params.model.id.provider.to_string(), |_| {});
     let (in_tx, in_rx) = flume::unbounded::<String>();
     let _reader_task = smol::spawn(read_stdin(in_tx));
+    serve_input(&mut server, &in_rx, &params, output_ended(&output_closed)).await;
+    drop(server);
+    output_flushed(&output_closed, &params.stop).await;
+    flush_saves().await;
+    Ok(())
+}
+
+/// Writes {out_rx} to {output} on a thread of its own: a client that stops
+/// reading blocks a write, and no executor thread may wait on it. The
+/// returned receiver disconnects once the writer ended, as it does once the
+/// client stops reading. A write that fails loses the client through {stop}.
+fn spawn_writer(
+    out_rx: Receiver<Value>,
+    output: impl Write + Send + 'static,
+    stop: StopRequest,
+) -> std::io::Result<Receiver<()>> {
+    let (output_open, output_closed) = flume::bounded::<()>(0);
+    thread::Builder::new()
+        .name(WRITER_THREAD.into())
+        .spawn(move || {
+            let _output_open = output_open;
+            write_messages(out_rx, output, &stop);
+        })?;
+    Ok(output_closed)
+}
+
+async fn output_ended(output_closed: &Receiver<()>) {
+    let _ = output_closed.recv_async().await;
+}
+
+/// Waits until everything sent is written, and at most
+/// [`WRITE_LIMIT_ON_STOP`] once a stop is requested.
+async fn output_flushed(output_closed: &Receiver<()>, stop: &StopRequest) {
+    smol::future::or(output_ended(output_closed), async {
+        stop.requested().await;
+        smol::Timer::after(WRITE_LIMIT_ON_STOP).await;
+        warn!(
+            limit_secs = WRITE_LIMIT_ON_STOP.as_secs(),
+            "acp output not flushed before the stop"
+        );
+    })
+    .await;
+}
+
+/// Serves {lines} until the client closes its input or a stop is requested,
+/// and closes the session. A stop cancels what runs instead of finishing it.
+async fn serve_input(
+    server: &mut Server,
+    lines: &Receiver<String>,
+    params: &AcpParams,
+    output_closed: impl Future<Output = ()>,
+) {
+    let stop = &params.stop;
     let next_line = || async {
-        in_rx
+        lines
             .recv_async()
             .await
             .map_or(Step::InputClosed, Step::Line)
     };
+    let stopped = || async {
+        stop.requested().await;
+        Step::Stopped
+    };
     loop {
         let step = match server.dispatch.as_mut() {
             Some(dispatch) => {
-                smol::future::or(next_line(), async {
-                    Step::Dispatched((&mut dispatch.future).await)
-                })
+                smol::future::or(
+                    stopped(),
+                    smol::future::or(next_line(), async {
+                        Step::Dispatched((&mut dispatch.future).await)
+                    }),
+                )
                 .await
             }
-            None => next_line().await,
+            None => smol::future::or(stopped(), next_line()).await,
         };
         match step {
-            Step::Line(line) => handle_line(&mut server, &line, &params).await,
-            Step::Dispatched(dispatched) => respond_dispatch(&mut server, dispatched).await,
+            Step::Line(line) => handle_line(server, &line, params).await,
+            Step::Dispatched(dispatched) => respond_dispatch(server, dispatched).await,
             Step::InputClosed => break,
+            Step::Stopped => {
+                info!("acp stop requested, closing the session");
+                return close_session(server).await;
+            }
         }
     }
 
     finish(
-        &mut server,
-        smol::future::or(
-            async {
-                let _ = output_closed.recv_async().await;
-            },
-            reader_gone(std::io::stdout()),
-        ),
+        server,
+        smol::future::or(output_closed, stop.requested()),
         params.config.background_wait_limit(),
     )
     .await;
-    drop(server);
-    writer_task.await;
-    flush_saves().await;
-
-    Ok(())
 }
 
 /// The models of the client's sessions, the ones it switched to first.
@@ -428,8 +479,8 @@ async fn flush_saves() {
 }
 
 /// The client closed its input: the prompt still dispatching and the work in
-/// flight end first, unless {output_closed} disconnects, as nobody would read
-/// what they report. Then the session closes.
+/// flight end first, unless {output_gone} resolves, as nobody would read what
+/// they report or a stop was requested. Then the session closes.
 async fn finish(
     server: &mut Server,
     output_gone: impl Future<Output = ()>,
@@ -452,40 +503,21 @@ async fn finish(
 }
 
 /// Writes each message as a line until {output} fails, as it does once the
-/// client stops reading.
-async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
+/// client stops reading. Nothing reaches the client after that, so the
+/// session stops as if the client were gone, on every system.
+fn write_messages(out_rx: Receiver<Value>, output: impl Write, stop: &StopRequest) {
     let mut output = BufWriter::new(output);
-    while let Ok(msg) = out_rx.recv_async().await {
+    while let Ok(msg) = out_rx.recv() {
         let written = serde_json::to_writer(&mut output, &msg)
             .map_err(std::io::Error::from)
             .and_then(|()| output.write_all(b"\n"))
             .and_then(|()| output.flush());
         if let Err(error) = written {
             warn!(%error, "acp output closed");
+            stop.lose_client();
             return;
         }
     }
-}
-
-/// Resolves once nobody can read {output} any more. The writer only learns
-/// that from its next write, and work that waits writes nothing.
-#[cfg(target_os = "linux")]
-async fn reader_gone(output: impl AsFd + Send + 'static) {
-    let polled = smol::unblock(move || {
-        // A lost reader is reported even when no event is asked for.
-        let mut output = [PollFd::new(&output, PollFlags::empty())];
-        retry_on_intr(|| poll(&mut output, None))
-    })
-    .await;
-    if let Err(error) = polled {
-        warn!(%error, "cannot watch the acp output");
-        smol::future::pending().await
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn reader_gone<T>(_output: T) {
-    smol::future::pending().await
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {
