@@ -553,7 +553,7 @@ pub fn mcp_logout(server: &str, storage: &StateDir) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn prompt(
     cwd: &Path,
-    variant: &crate::cli::PromptVariant,
+    template: Option<&str>,
     plan: bool,
     tools: bool,
     names: bool,
@@ -561,15 +561,9 @@ pub fn prompt(
     no_jit: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
-    use crate::cli::PromptVariant;
     use makima_agent::agent::{build_system_prompt, load_instructions};
-    use makima_agent::prompt::{PromptId, assemble};
     use makima_agent::template;
     use makima_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
-
-    if plan && !matches!(variant, PromptVariant::System) {
-        bail!("--plan can only be used with the 'system' prompt variant");
-    }
 
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
@@ -620,8 +614,12 @@ pub fn prompt(
         load_instructions(cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
     let slots = host.event_handle().collect_prompt_slots();
 
-    let output = match variant {
-        PromptVariant::System => {
+    let root = template.is_none_or(|name| slots.default_template() == Some(name));
+    if plan && !root {
+        bail!("--plan can only be used with the root agent's prompt template");
+    }
+    let output = match template.filter(|_| !root) {
+        None => {
             let mode = if plan {
                 makima_agent::AgentMode::Plan(std::path::PathBuf::from("plan.md"))
             } else {
@@ -630,8 +628,17 @@ pub fn prompt(
             let modes = host.event_handle().mode_registry();
             build_system_prompt(&vars, &modes, &mode, &instructions, &slots)
         }
-        PromptVariant::Research => assemble(PromptId::Research, &slots, &instructions, &vars),
-        PromptVariant::General => assemble(PromptId::General, &slots, &instructions, &vars),
+        Some(name) => {
+            let Some(assembled) = slots.assemble(name, &instructions, &vars) else {
+                let known = slots
+                    .templates()
+                    .map(|(name, _)| name.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("unknown prompt template {name:?}; registered: {known}");
+            };
+            vars.apply(&assembled).into_owned()
+        }
     };
 
     print!("{output}");

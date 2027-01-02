@@ -1,7 +1,7 @@
 //! What one model request is made of besides its messages, assembled in one
 //! place for every request, and what a fork starts from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use makima_domain::conversation::{ConversationLink, ConversationRelation};
@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::history::{HistorySnapshot, close_dangling_tool_calls};
+use super::prefix::PrefixSlot;
 use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
@@ -87,6 +88,21 @@ pub struct RequestTool {
     pub descriptor: StoredToolDescriptor,
 }
 
+impl RequestTool {
+    /// A tool that joins a request whenever it is there, after the tools an
+    /// agent recorded: one a plugin attached, or one of MCP, whose servers
+    /// connect and whose deferred tools load while a session runs.
+    pub(crate) fn joins_live(&self) -> bool {
+        matches!(
+            &self.pin,
+            Some(
+                ToolPin::Attachment(_)
+                    | ToolPin::Route(TurnToolRoute::Mcp(_) | TurnToolRoute::ToolSearch)
+            )
+        )
+    }
+}
+
 /// The system prompt, tools, provider, model and options of one request.
 /// `schemas` and `tools` are aligned by index.
 #[derive(Clone)]
@@ -122,9 +138,12 @@ fn schema_name(schema: &Value) -> &str {
     schema[TOOL_NAME_FIELD].as_str().unwrap_or_default()
 }
 
+/// The tools a request could offer in a mode that allows every tool, and
+/// those of them the current mode leaves out.
 pub(super) struct ModelRequestTools {
     pub(super) definitions: Value,
     pub(super) attachments: Option<Arc<HashMap<String, ToolActivation>>>,
+    pub(super) outside_mode: HashSet<String>,
 }
 
 impl RequestInputs {
@@ -144,22 +163,11 @@ impl RequestInputs {
     }
 }
 
-/// Keep only the tool definitions in `all` whose `name` is in `allowed`, where an
-/// MCP tool can be written as `server.tool` too. Used for mode-scoped toolsets
-/// (`ModeDef.tools`). Whose tool a name is decides `authorize_advertised`.
-pub(super) fn filter_tools(all: &Value, allowed: &[String]) -> Value {
-    let Some(arr) = all.as_array() else {
-        return all.clone();
-    };
-    Value::Array(
-        arr.iter()
-            .filter(|def| {
-                let name = schema_name(def);
-                allowed.iter().any(|listed| wire_tool_name(listed) == name)
-            })
-            .cloned()
-            .collect(),
-    )
+/// Whether {allowed}, a mode's tool list (`ModeDef.tools`), names the tool a
+/// request offers as {name}, where an MCP tool can be written as
+/// `server.tool` too. Whose tool a name is decides `authorize_advertised`.
+pub(super) fn mode_lists(allowed: &[String], name: &str) -> bool {
+    allowed.iter().any(|listed| wire_tool_name(listed) == name)
 }
 
 impl RequestInputs {
@@ -377,6 +385,8 @@ pub struct RequestAssembly {
     /// The manager whose tool attachments an assembly without a lease
     /// advertises, as the agent's next turn would.
     pub manager: Option<AgentManagerHandle>,
+    /// The system prompt and tools the agent keeps sending.
+    pub prefix: PrefixSlot,
 }
 
 pub type RequestAssembler = Arc<
@@ -606,37 +616,11 @@ mod tests {
         });
     }
 
-    #[test]
-    fn filter_tools_keeps_only_allowed_names() {
-        let all = serde_json::json!([
-            {"name": "read", "description": "r"},
-            {"name": "write", "description": "w"},
-            {"name": "grep", "description": "g"},
-        ]);
-        let filtered = filter_tools(&all, &["read".to_owned(), "grep".to_owned()]);
-        let names: Vec<&str> = filtered
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|d| d["name"].as_str())
-            .collect();
-        assert_eq!(names, ["read", "grep"]);
-    }
-
     /// The request offers an MCP tool under the name without a dot.
-    #[test_case("srv__probe" ; "as_offered")]
-    #[test_case("srv.probe"  ; "with_a_dot")]
-    fn filter_tools_reads_either_spelling_of_an_mcp_tool(listed: &str) {
-        let all = serde_json::json!([{"name": "srv__probe"}, {"name": "srv__other"}]);
-        assert_eq!(
-            filter_tools(&all, &[listed.to_owned()]),
-            serde_json::json!([{"name": "srv__probe"}])
-        );
-    }
-
-    #[test]
-    fn filter_tools_non_array_passes_through() {
-        let all = serde_json::json!({"name": "read"});
-        assert_eq!(filter_tools(&all, &["write".to_owned()]), all);
+    #[test_case("srv__probe", "srv__probe" => true ; "as_offered")]
+    #[test_case("srv.probe", "srv__probe" => true ; "with_a_dot")]
+    #[test_case("srv.probe", "srv__other" => false ; "another_tool")]
+    fn mode_lists_either_spelling_of_an_mcp_tool(listed: &str, name: &str) -> bool {
+        mode_lists(&[listed.to_owned()], name)
     }
 }

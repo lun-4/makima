@@ -234,6 +234,7 @@ use futures_lite::FutureExt;
 use makima_providers::{Message, TokenUsage};
 
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
+use crate::agent::prefix::PrefixSlot;
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::context::ContextPolicy;
@@ -338,6 +339,9 @@ pub(crate) struct ActorInner {
     /// The provider measurement of the last turn whose final reply ended the
     /// history, handed to the next turn's check before it takes its input.
     pub(crate) measurement: Mutex<Option<ContextMeasurement>>,
+    /// The system prompt and tools the agent keeps sending. A restored
+    /// actor starts without, so opening a session records them anew.
+    pub(crate) prefix: PrefixSlot,
 }
 
 impl ActorInner {
@@ -1277,6 +1281,7 @@ pub(crate) async fn assemble_request_inputs(
         admission,
         managed_turn,
         manager,
+        prefix: inner.prefix.clone(),
     })
     .await
     .map_err(|error| ActorError::InvalidConfig(error.to_string()))
@@ -1532,6 +1537,7 @@ impl AgentActorHandle {
                     .as_ref()
                     .and_then(|restoration| restoration.measurement),
             ),
+            prefix: PrefixSlot::default(),
         });
         if let Some(restoration) = restoration {
             let mut state = inner.state.lock_unpoisoned();
@@ -2191,12 +2197,17 @@ impl AgentActorHandle {
         receiver
     }
 
-    /// The ticket of the most recently admitted turn, whatever admitted it,
-    /// while it is live or retained.
+    /// The next request records its system prompt and tools anew.
+    pub(crate) fn rebuild_prefix(&self) {
+        self.inner.prefix.rebuild();
+    }
+
     pub(crate) fn history_epoch(&self) -> u64 {
         self.inner.history.load().epoch
     }
 
+    /// The ticket of the most recently admitted turn, whatever admitted it,
+    /// while it is live or retained.
     pub fn latest_ticket(&self) -> Option<TurnTicket> {
         let turn_id = (*self.inner.latest_admitted.lock_unpoisoned())?;
         self.turn_ticket(turn_id)

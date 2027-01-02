@@ -1673,7 +1673,9 @@ impl AutoDeliveryRun {
         extra_prelude: &str,
     ) -> Self {
         let (registry, host) = load_auto_delivery_host(extra_prelude);
+        support::load_prompts(&host);
         let (mut context, events, _cancel) = support::ctx_with_provider(provider);
+        context.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
         context.registry = Arc::clone(&registry);
         context.turn_bindings = Arc::new(TurnToolBindings::capture(
             &registry,

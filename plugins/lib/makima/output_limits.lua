@@ -18,7 +18,7 @@ local UTF8_CONTINUATION = "^[\128-\191]"
 -- guards reject a cut line pasted back as file content.
 local LINE_CUT_FMT = "[line cut: %s %d of %d bytes]"
 local SEPARATOR = "\n\n"
--- The words of `INSPECTION_ADVICE` in makima-agent/src/tools/offload.rs.
+-- The words of `saved_output` in plugins/prompts/init.lua.
 local INSPECTION_ADVICE = "; inspect with read or grep; use bash for long lines"
 
 local M = {}

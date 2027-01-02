@@ -23,6 +23,9 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
+use crate::agent::prefix::{
+    AWAY_TOOL_REFUSAL, NOTE_PREFIX, OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL,
+};
 use crate::agent::test_support::{Captured, Ended, MockProvider, dyn_provider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
@@ -30,9 +33,17 @@ use crate::agent::{
 };
 use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
-use crate::mcp::{test_support::gated_session, tool_names};
+use crate::mcp::test_support::{
+    gated_session, stub_session_with_result, stub_upfront_session_with_result,
+};
+use crate::mcp::tool_names;
 use crate::permissions::PermissionManager;
-use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use crate::prompt::test_support::{
+    AWAY_TOOL_TEXT, COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT,
+    OUTPUT_LIMIT_TEXT, OUTSIDE_MODE_TOOL_TEXT, RETIRED_TOOL_TEXT, TEST_TEMPLATE, with_test_prompts,
+    with_test_template, with_test_texts,
+};
+use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, stored_records};
@@ -51,6 +62,32 @@ const ROOT_CONTEXT_LABEL: &str = "root instructions";
 const INHERITED_CONTEXT: &str = "inherited root context";
 const ADMITTED_CONTEXT: &str = "admitted root context";
 const ROOT_CONTEXT_PLUGIN: &str = "actor-context";
+const FIRST_SYSTEM: &str = "the system prompt as first sent";
+const REBUILT_SYSTEM: &str = "the system prompt built later";
+const FIRST_DAY: &str = "2027-01-01";
+const SECOND_DAY: &str = "2027-01-02";
+const THIRD_DAY: &str = "2027-01-03";
+const FIRST_CWD: &str = "/first";
+const SECOND_CWD: &str = "/second";
+const PLAN_SECTION: &str = "plan before you build";
+const FIRST_RULES: &str = "rules as first read";
+const EDITED_RULES: &str = "rules as edited";
+const FIRST_HINT: &str = "hint as first given";
+const CHANGED_HINT: &str = "hint as changed";
+const RULES_PATH: &str = "/first/AGENTS.md";
+const HINT_PLUGIN: &str = "hints";
+const HINT_NAME: &str = "memory";
+const HINT_SLOT: &str = "identity";
+const KEPT_TOOL: &str = "kept_tool";
+const GONE_TOOL: &str = "gone_tool";
+const NEW_TOOL: &str = "new_tool";
+const TURNS: usize = 4;
+const MCP_PROBE: &str = "late_probe";
+const MCP_QUALIFIED_PROBE: &str = "srv.probe";
+const MCP_WIRE_PROBE: &str = "srv__probe";
+const MCP_RESULT: &str = "probed";
+const AUDIT_MODE: &str = "audit";
+const TOOL_RAN: &str = "ran";
 
 struct MockInterruptSource {
     commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -776,9 +813,10 @@ fn late_report_at_turn_budget_keeps_done_reason() {
 /// A subagent's single report is its last answer, so late child reports
 /// invalidate earlier captures and ask for the complete answer again.
 /// Roots consume them without restating.
-#[test_case(true; "managed_child_restates")]
-#[test_case(false; "root_does_not_restate")]
-fn late_reports_after_final_answer(managed_child: bool) {
+#[test_case(true, true; "managed_child_restates")]
+#[test_case(true, false; "managed_child_without_its_text_gets_no_note")]
+#[test_case(false, true; "root_does_not_restate")]
+fn late_reports_after_final_answer(managed_child: bool, with_text: bool) {
     smol::block_on(async {
         let capture = Arc::new(Mutex::new(Some(serde_json::json!({"stale": true}))));
         let invalidations = Arc::new(Mutex::new(0));
@@ -796,6 +834,9 @@ fn late_reports_after_final_answer(managed_child: bool) {
             .with_instruction_consumed_callback(Arc::new(move || {
                 *called.lock().unwrap() += 1;
             }));
+        if !with_text {
+            agent.prompt_slots = texts_without(TextId::LateReports);
+        }
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         let requests = sent_messages(&requests);
@@ -805,7 +846,10 @@ fn late_reports_after_final_answer(managed_child: bool) {
             .filter_map(Message::first_text_content)
             .collect();
         assert!(texts.contains(&LATE_REPORT));
-        assert_eq!(texts.contains(&LATE_REPORTS_NOTE), managed_child);
+        assert_eq!(
+            texts.contains(&LATE_REPORTS_TEXT),
+            managed_child && with_text
+        );
         assert_eq!(*invalidations.lock().unwrap(), usize::from(managed_child));
         assert_eq!(capture.lock().unwrap().is_none(), managed_child);
     });
@@ -1173,15 +1217,22 @@ fn completion_check_preserves_result_at_turn_limit(fail: bool) {
     });
 }
 
-#[test_case(""; "empty_system")]
-#[test_case("Custom system prompt"; "custom_system")]
-fn actor_turn_runs_under_committed_policy(system: &str) {
+#[test_case("", true; "empty_system")]
+#[test_case("Custom system prompt", true; "custom_system")]
+#[test_case("Custom system prompt", false; "without_identity_text")]
+fn actor_turn_runs_under_committed_policy(system: &str, identity_text: bool) {
     const MODEL_SPEC: &str = "openai/gpt-4o";
+    const IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
     const MODEL_IDENTITY: &str = "# Model identity\n- Model: gpt-4o\n- Provider: openai";
     let mut history = History::new(Vec::new());
     let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
     let requests = provider.requests.clone();
-    let params = test_params(provider);
+    let mut params = test_params(provider);
+    if identity_text {
+        let mut slots = ResolvedSlots::default();
+        slots.set_text(TextId::ModelIdentity, Arc::from(IDENTITY_TEXT));
+        params.prompt_slots = Arc::new(slots);
+    }
     let plan = AgentMode::Plan(PathBuf::from(TEST_PLAN_PATH));
     let policy = EffectiveAgentConfig::new(
         RunSettings {
@@ -1217,6 +1268,7 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
         compactions: None,
         measurement: None,
         request_inputs: None,
+        prefix: Default::default(),
     };
     let (raw_tx, _rx) = flume::unbounded();
     let mut agent = Agent::for_actor_turn(
@@ -1235,10 +1287,10 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
         TurnId::generate(),
         default_input(),
     ));
-    let expected_system = if system.is_empty() {
-        MODEL_IDENTITY.to_owned()
-    } else {
-        format!("{system}\n\n{MODEL_IDENTITY}")
+    let expected_system = match (system.is_empty(), identity_text) {
+        (_, false) => system.to_owned(),
+        (true, true) => MODEL_IDENTITY.to_owned(),
+        (false, true) => format!("{system}\n\n{MODEL_IDENTITY}"),
     };
     let systems: Vec<_> = requests.drain().map(|request| request.system).collect();
     assert_eq!(systems, [expected_system]);
@@ -1253,8 +1305,8 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
 fn root_context_fixture(content: &str) -> Arc<RootContext> {
     let mut slots = ResolvedSlots::default();
     slots.insert(
-        PromptId::System,
-        Slot::Identity,
+        "system",
+        "identity",
         SlotEntry {
             plugin: ROOT_CONTEXT_PLUGIN.into(),
             name: "default".into(),
@@ -1357,6 +1409,7 @@ fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
             compactions: None,
             measurement: None,
             request_inputs: None,
+            prefix: Default::default(),
         };
         let (sender, _events) = flume::unbounded();
         let agent = Agent::for_actor_turn(
@@ -1384,7 +1437,7 @@ fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
         };
         assert_eq!(effective.instructions.sources[0].content, content);
         assert_eq!(
-            effective.slots.get(PromptId::System, Slot::Identity)[0].content,
+            effective.slots.get("system", "identity")[0].content,
             content
         );
     });
@@ -1411,7 +1464,7 @@ fn test_params(provider: Arc<dyn Provider>) -> AgentParams {
         mailbox: None,
         timeouts: makima_domain::Timeouts::default(),
         file_tracker: FileReadTracker::fresh(),
-        prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
+        prompt_slots: Arc::new(with_test_texts()),
         root_context: None,
         modes: crate::ModeRegistry::builtin().into(),
         subagent_cancels: Arc::new(crate::cancel::CancelMap::new()),
@@ -2468,7 +2521,9 @@ fn truncated_reply_is_continued_by_a_user_message() {
         let last = captured[1].last().unwrap();
         assert!(matches!(last.role, Role::User));
         assert!(last.is_synthetic());
-        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CONTINUE_PROMPT));
+        assert!(
+            matches!(&last.content[0], ContentBlock::Text { text } if text == OUTPUT_LIMIT_TEXT)
+        );
     });
 }
 
@@ -2640,7 +2695,7 @@ fn do_compact_appends_post_instructions_to_continue_message() {
         ScriptedStrategy::install(&agent.registry);
         agent.config.post_compaction_instructions = Some(POST.into());
         agent
-            .do_compact(None, None, None, CompactionMode::InTurn)
+            .do_compact(None, None, None, agent.in_turn())
             .await
             .unwrap();
         drop(agent);
@@ -2658,7 +2713,6 @@ const POST_COMPACTION: &str = "post compaction instructions";
 const NEXT_INPUT: &str = "next input";
 const RESTATE: &str = "restate the answer";
 const COMPACTION_RAISED: &str = "strategy gave up";
-const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
 /// Over the threshold of `compacting_model` as message bytes on their own.
 const OVER_THRESHOLD_CHARS: usize = 76_000;
 /// Under that threshold alone, over it with as much system prompt.
@@ -3020,7 +3074,7 @@ fn continued_turn_compacts_in_turn(continuation: Continuation, appended: &str) {
         let continued = texts(&requests[1]);
         assert_eq!(continued.len(), 3);
         assert_eq!(continued[0], SCRIPTED_CHECKPOINT);
-        assert!(continued[1].starts_with(CONTINUE_AFTER_COMPACT_PREFIX));
+        assert!(continued[1].starts_with(COMPACTION_CONTINUE_TEXT));
         assert!(continued[2].contains(appended));
     });
 }
@@ -3778,6 +3832,84 @@ fn nudge_behavior(responses: Vec<StreamResponse>, expected_turns: u32, expected_
     });
 }
 
+/// [`HOST_TEXTS`] but the text of {missing}, as when no plugin gives it.
+fn texts_without(missing: TextId) -> Arc<ResolvedSlots> {
+    let mut slots = ResolvedSlots::default();
+    for (id, text) in HOST_TEXTS.into_iter().filter(|(id, _)| *id != missing) {
+        slots.set_text(id, Arc::from(text));
+    }
+    Arc::new(slots)
+}
+
+/// Without its text the host neither nudges nor asks to go on: the turn
+/// ends as when those chances are spent.
+#[test_case(
+    TextId::EmptyResponse,
+    vec![tool_call_response("glob", "t1"), empty_response()],
+    2
+    ; "no_nudge_without_its_text"
+)]
+#[test_case(
+    TextId::OutputLimit,
+    vec![text_response(StopReason::MaxTokens)],
+    1
+    ; "no_continuation_without_its_text"
+)]
+fn recovery_needs_its_text(
+    missing: TextId,
+    responses: Vec<StreamResponse>,
+    expected_requests: usize,
+) {
+    smol::block_on(async {
+        let provider = MockProvider::replying(responses);
+        let requests = provider.requests.clone();
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(provider, &mut history);
+        agent.prompt_slots = texts_without(missing);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(requests.len(), expected_requests);
+        assert!(!has_event(&drain_events(&event_rx), |e| matches!(
+            e,
+            AgentEvent::Nudge
+        )));
+        assert!(
+            history
+                .as_slice()
+                .iter()
+                .all(|message| !message.is_synthetic())
+        );
+    });
+}
+
+const INTERRUPT_MESSAGE: &str = "stop and fix the test";
+const WRAPPED_WITH_NOTE: &str = "<user-interrupt>\nThe user sent a new message while you were working. Address it and continue.\n\nstop and fix the test\n</user-interrupt>";
+const WRAPPED_BARE: &str = "<user-interrupt>\nstop and fix the test\n</user-interrupt>";
+
+#[test_case(Some(INTERRUPT_TEXT), WRAPPED_WITH_NOTE ; "with_note")]
+#[test_case(None, WRAPPED_BARE ; "without_note")]
+fn interrupt_is_wrapped_with_the_plugin_note(note: Option<&str>, expected: &str) {
+    assert_eq!(wrap_interrupt(note, INTERRUPT_MESSAGE), expected);
+}
+
+#[test_case(true, Some(COMPACTION_CONTINUE_TEXT) ; "with_text")]
+#[test_case(false, None ; "without_text")]
+fn in_turn_compaction_carries_the_plugin_text(with_text: bool, expected: Option<&str>) {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
+    if !with_text {
+        agent.prompt_slots = texts_without(TextId::CompactionContinue);
+    }
+    assert_eq!(
+        agent.in_turn(),
+        CompactionMode::InTurn(expected.map(String::from))
+    );
+}
+
 /// Pins the regression where a stale nudge counter made a follow-up
 /// "continue" end instantly: the budget lives in the history tail, and
 /// the new user message breaks the streak.
@@ -3835,37 +3967,6 @@ fn tool_context_needs_an_admitted_cwd() {
     let context = agent.tool_context().unwrap();
     assert_eq!(context.session_id, Some(session));
     assert_eq!(context.cwd, PathBuf::from(TEST_CWD));
-}
-
-#[test]
-fn mode_tools_swaps_requested_toolset() {
-    let modes = crate::ModeRegistry::builtin();
-    modes
-        .define(crate::ModeDefSpec {
-            name: "audit".into(),
-            tools: Some(vec!["read".into(), "grep".into()]),
-            ..Default::default()
-        })
-        .unwrap();
-    let all = serde_json::json!([
-        {"name": "read"},
-        {"name": "write"},
-        {"name": "grep"},
-        {"name": "task"},
-    ]);
-    let def = modes.current(&AgentMode::Custom(crate::ModeId::Custom("audit".into())));
-    let tools = def
-        .tools
-        .as_ref()
-        .map(|names| filter_tools(&all, names))
-        .unwrap_or_else(|| all.clone());
-    let names: Vec<&str> = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["name"].as_str())
-        .collect();
-    assert_eq!(names, ["read", "grep"]);
 }
 
 #[test]
@@ -4615,7 +4716,7 @@ fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
         assert!(
             go_on
                 .first_text_content()
-                .is_some_and(|text| text.starts_with(CONTINUE_AFTER_COMPACT_PREFIX))
+                .is_some_and(|text| text.starts_with(COMPACTION_CONTINUE_TEXT))
         );
         assert_eq!(rest, unanswered);
         assert_eq!(
@@ -5051,4 +5152,725 @@ fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
 #[test_case(0.0, "0.0000" ; "nothing")]
 fn format_dollars_keeps_small_amounts_above_zero(amount: f64, expected: &str) {
     assert_eq!(format_dollars(amount), expected);
+}
+
+/// What one turn's setup gives the agent: its system prompt, the values it
+/// was built from, and its tools.
+struct TurnSetupValues<'a> {
+    system: &'a str,
+    frame: PromptFrame,
+    tools: &'a [&'a str],
+    hook: Option<crate::tools::test_support::ScriptedPreToolHook>,
+}
+
+fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> PromptFrame {
+    let mut slots = with_test_template();
+    slots.insert(
+        TEST_TEMPLATE,
+        HINT_SLOT,
+        SlotEntry {
+            plugin: HINT_PLUGIN.into(),
+            name: HINT_NAME.into(),
+            content: hint.into(),
+        },
+    );
+    let mode = if plan {
+        AgentMode::Plan(TEST_PLAN_PATH.into())
+    } else {
+        AgentMode::Build
+    };
+    PromptFrame::default()
+        .vars(
+            &crate::template::Vars::new()
+                .set("{date}", day)
+                .set("{cwd}", cwd),
+        )
+        .mode(&mode, if plan { PLAN_SECTION } else { "" })
+        .instructions(&Instructions::from_sources(vec![InstructionSource {
+            path: RULES_PATH.into(),
+            label: RULES_PATH.into(),
+            content: rules.into(),
+        }]))
+        .template(&slots, TEST_TEMPLATE, &crate::template::Vars::new())
+}
+
+fn first_frame() -> PromptFrame {
+    prompt_frame(FIRST_DAY, FIRST_CWD, false, FIRST_RULES, FIRST_HINT)
+}
+
+fn tool_schemas(tools: &[&str]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "description": name, "input_schema": {"type": "object"}}))
+            .collect(),
+    )
+}
+
+/// Runs one turn of an agent that keeps its prefix in {slot}, as an actor's
+/// turns do, with {setup} for this turn, and returns its events.
+async fn framed_turn(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    model: &Model,
+    setup: TurnSetupValues<'_>,
+) -> Vec<Envelope> {
+    let (events, outcome) = framed_input(provider, history, slot, model, setup, None).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    events
+}
+
+/// {framed_turn} with {input}, or the default input, and what it came to.
+async fn framed_input(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    model: &Model,
+    setup: TurnSetupValues<'_>,
+    input: Option<AgentInput>,
+) -> (Vec<Envelope>, TurnOutcome) {
+    let (mut agent, events) = make_agent(dyn_provider(provider), history);
+    agent.model = Arc::new(model.clone());
+    agent.prompt_slots = Arc::new(with_test_prompts());
+    agent.system = setup.system.into();
+    agent.prefix = Some(slot.clone());
+    agent.frames = PromptFrames {
+        system: setup.frame.clone(),
+        current: setup.frame,
+    };
+    let local = setup.tools.iter().map(|name| {
+        let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+            Box::pin(async { Ok("ran".into()) })
+        });
+        ((*name).to_owned(), tool)
+    });
+    agent = agent.with_local_tools(Arc::new(local.collect()));
+    agent.tools = RequestTools::assembled(tool_schemas(setup.tools), &agent.config, &agent.model);
+    if let Some(hook) = setup.hook {
+        agent.registry.set_pre_tool_call_hook(hook);
+    }
+    let input = input.unwrap_or_else(default_input);
+    let outcome = run_admitted(&mut agent, TurnId::generate(), input).await;
+    drop(agent);
+    (events.drain().collect(), outcome)
+}
+
+fn notes(messages: &[Message]) -> Vec<&Message> {
+    messages
+        .iter()
+        .filter(|message| message.is_system_note())
+        .collect()
+}
+
+fn note_text(note: &Message) -> &str {
+    note.first_text_content().unwrap_or_default()
+}
+
+/// The issue's measure: the system prompt and the tools reach the provider
+/// byte for byte as first sent while the date, the working directory, the
+/// mode, the instructions and a prompt hint change, and the model hears
+/// what changed as one note before the user's message, with only the
+/// values that changed, each at its latest value.
+#[test]
+fn request_prefix_stays_the_same_while_prompt_values_change() {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let changed = || prompt_frame(SECOND_DAY, SECOND_CWD, true, EDITED_RULES, CHANGED_HINT);
+        let turns: [_; TURNS] = [
+            (FIRST_SYSTEM, first_frame()),
+            (REBUILT_SYSTEM, changed()),
+            (REBUILT_SYSTEM, changed()),
+            (
+                REBUILT_SYSTEM,
+                prompt_frame(THIRD_DAY, SECOND_CWD, true, EDITED_RULES, CHANGED_HINT),
+            ),
+        ];
+        for (system, frame) in turns {
+            let setup = TurnSetupValues {
+                system,
+                frame,
+                tools: &[KEPT_TOOL],
+                hook: None,
+            };
+            framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests.len(), TURNS);
+        assert!(requests[0].system.starts_with(FIRST_SYSTEM));
+        let prefix = serde_json::to_vec(&(&requests[0].system, &requests[0].tools)).unwrap();
+        for request in &requests {
+            let sent = serde_json::to_vec(&(&request.system, &request.tools)).unwrap();
+            assert_eq!(sent, prefix);
+        }
+        assert!(notes(&requests[0].messages).is_empty());
+        let second = notes(&requests[1].messages);
+        assert_eq!(second.len(), 1);
+        let text = note_text(second[0]);
+        assert!(text.starts_with(NOTE_PREFIX));
+        for value in [
+            SECOND_DAY,
+            SECOND_CWD,
+            PLAN_SECTION,
+            EDITED_RULES,
+            CHANGED_HINT,
+        ] {
+            assert!(text.contains(value), "{value} missing from {text}");
+        }
+        assert!(!text.contains(FIRST_DAY));
+        let note_at = requests[1]
+            .messages
+            .iter()
+            .position(Message::is_system_note)
+            .unwrap();
+        assert_eq!(
+            requests[1].messages[note_at + 1].first_text_content(),
+            Some(default_input().message.as_str())
+        );
+        assert_eq!(notes(&requests[2].messages).len(), 1);
+        let fourth = notes(&requests[3].messages);
+        assert_eq!(fourth.len(), 2);
+        let latest = note_text(fourth[1]);
+        assert!(latest.contains(THIRD_DAY));
+        assert!(!latest.contains(SECOND_CWD) && !latest.contains(EDITED_RULES));
+    });
+}
+
+/// A model of the same provider keeps the prefix and is told as a note;
+/// another provider is a rebuild point, with nothing to note.
+#[test_case("anthropic", "claude-opus-4-20250514", false ; "same_provider_notes_the_model")]
+#[test_case("openai", "gpt-5", true ; "other_provider_rebuilds")]
+fn a_model_switch_notes_or_rebuilds(provider_id: &str, model_id: &str, rebuilds: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let switched = Model::from_id(ModelId::new(provider_id, model_id));
+        for (system, model) in [(FIRST_SYSTEM, default_model()), (REBUILT_SYSTEM, switched)] {
+            let setup = TurnSetupValues {
+                system,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL],
+                hook: None,
+            };
+            framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests[1].system.starts_with(REBUILT_SYSTEM), rebuilds);
+        assert!(requests[1].system.contains(model_id) == rebuilds);
+        let sent = notes(&requests[1].messages);
+        if rebuilds {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent.len(), 1);
+            assert!(note_text(sent[0]).contains(model_id));
+        }
+    });
+}
+
+/// `/reload-context` and a compaction record the prompt and the tools
+/// anew. The model hears how its tools changed, and the values the new
+/// prompt does not hold yet.
+#[test_case(false ; "reload")]
+#[test_case(true ; "compaction")]
+fn a_rebuild_point_records_the_prefix_anew(compaction: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let setup = TurnSetupValues {
+            system: FIRST_SYSTEM,
+            frame: first_frame(),
+            tools: &[KEPT_TOOL, GONE_TOOL],
+            hook: None,
+        };
+        framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        if compaction {
+            history
+                .replace_compacted(vec![Message::user(FIRST_RULES.into())])
+                .unwrap();
+        } else {
+            slot.rebuild();
+        }
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+        agent.system = REBUILT_SYSTEM.into();
+        agent.prefix = Some(slot.clone());
+        agent.frames = PromptFrames {
+            system: first_frame(),
+            current: prompt_frame(FIRST_DAY, FIRST_CWD, false, EDITED_RULES, FIRST_HINT),
+        };
+        let local = [KEPT_TOOL, NEW_TOOL].map(|name| {
+            let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+                Box::pin(async { Ok("ran".into()) })
+            });
+            (name.to_owned(), tool)
+        });
+        agent = agent.with_local_tools(Arc::new(HashMap::from(local)));
+        agent.tools = RequestTools::assembled(
+            tool_schemas(&[KEPT_TOOL, NEW_TOOL]),
+            &agent.config,
+            &agent.model,
+        );
+        run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let rebuilt = &requests[1];
+        assert!(rebuilt.system.starts_with(REBUILT_SYSTEM));
+        assert_eq!(rebuilt.tools, tool_schemas(&[KEPT_TOOL, NEW_TOOL]));
+        let sent: Vec<&str> = notes(&rebuilt.messages)
+            .into_iter()
+            .map(note_text)
+            .collect();
+        assert!(
+            sent.iter().any(|text| text.contains(EDITED_RULES)),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|text| text.contains(NEW_TOOL) && text.contains(GONE_TOOL)),
+            "{sent:?}"
+        );
+    });
+}
+
+/// A tool that left the session stays in the recorded tool list, and a
+/// call to it is refused with a reason before it runs. The user hears
+/// once that `/reload-context` brings the new list.
+#[test]
+fn a_call_to_a_retired_tool_is_refused() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_use_response(GONE_TOOL, serde_json::json!({})),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let mut posted = 0;
+        for tools in [&[KEPT_TOOL, GONE_TOOL][..], &[KEPT_TOOL], &[KEPT_TOOL]] {
+            let setup = TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools,
+                hook: None,
+            };
+            let events = framed_turn(&provider, &mut history, &slot, &model, setup).await;
+            posted += events
+                .iter()
+                .filter(|envelope| {
+                    matches!(&envelope.event, AgentEvent::Post(post) if post.text == TOOLS_CHANGED_NOTICE)
+                })
+                .count();
+        }
+        assert_eq!(posted, 1);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let listed = tool_schemas(&[KEPT_TOOL, GONE_TOOL]);
+        assert!(requests.iter().all(|request| request.tools == listed));
+        let refused = requests[2]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((content.as_str(), *is_error)),
+                _ => None,
+            });
+        let expected = format!("{RETIRED_TOOL_REFUSAL} {RETIRED_TOOL_TEXT}");
+        assert_eq!(refused, Some((expected.as_str(), true)));
+    });
+}
+
+/// A resend is no compaction: the turn after it keeps the recorded prefix
+/// and hears of the new date as a note.
+#[test]
+fn a_resend_keeps_the_prefix() {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let setup = |system, frame| TurnSetupValues {
+            system,
+            frame,
+            tools: &[KEPT_TOOL],
+            hook: None,
+        };
+        let (_, first) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            setup(FIRST_SYSTEM, first_frame()),
+            None,
+        )
+        .await;
+        let end = first.request_end().unwrap();
+        for (frame, input) in [
+            (first_frame(), Some(resend(end))),
+            (
+                prompt_frame(SECOND_DAY, FIRST_CWD, false, FIRST_RULES, FIRST_HINT),
+                None,
+            ),
+        ] {
+            let (_, outcome) = framed_input(
+                &provider,
+                &mut history,
+                &slot,
+                &model,
+                setup(REBUILT_SYSTEM, frame),
+                input,
+            )
+            .await;
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.system == requests[0].system)
+        );
+        assert!(requests[0].system.starts_with(FIRST_SYSTEM));
+        let noted = notes(&requests[2].messages);
+        assert!(
+            noted
+                .iter()
+                .any(|note| note_text(note).contains(SECOND_DAY))
+        );
+    });
+}
+
+/// A resend refuses a tool that left the session as any request does,
+/// before the agent's hook is asked.
+#[test]
+fn a_resend_refuses_a_retired_tool_before_the_hook() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_use_response(GONE_TOOL, serde_json::json!({})),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let hook = crate::tools::test_support::ScriptedPreToolHook::new(|_| {
+            crate::tools::hook::PreToolVerdict::Run
+        });
+        let (_, first) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL, GONE_TOOL],
+                hook: None,
+            },
+            None,
+        )
+        .await;
+        let (_, outcome) = framed_input(
+            &provider,
+            &mut history,
+            &slot,
+            &model,
+            TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL],
+                hook: Some(hook.clone()),
+            },
+            Some(resend(first.request_end().unwrap())),
+        )
+        .await;
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(hook.seen().is_empty());
+        let expected = format!("{RETIRED_TOOL_REFUSAL} {RETIRED_TOOL_TEXT}");
+        let refused = history.as_slice().iter().flat_map(|message| &message.content).any(
+            |block| matches!(block, ContentBlock::ToolResult { content, is_error: true, .. } if *content == expected),
+        );
+        assert!(refused);
+    });
+}
+
+/// An MCP server that connects after the tools were recorded brings its
+/// tools after them, with the system prompt and recorded tools kept.
+#[test]
+fn mcp_tools_that_arrive_later_follow_the_recorded_tools() {
+    smol::block_on(async {
+        let (connecting, publish, _commands) = gated_session(&[(MCP_PROBE, MCP_PROBE)]);
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let mut publish = Some(publish);
+        for system in [FIRST_SYSTEM, REBUILT_SYSTEM] {
+            let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+            agent.system = system.into();
+            agent.prefix = Some(slot.clone());
+            agent.mcp = Some(connecting.clone());
+            agent.tools =
+                RequestTools::assembled(tool_schemas(&[KEPT_TOOL]), &agent.config, &agent.model);
+            run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            drop(agent);
+            if let Some(publish) = publish.take() {
+                publish();
+            }
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests[1].system, requests[0].system);
+        let first = tool_names(&requests[0].tools);
+        let second = tool_names(&requests[1].tools);
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(second.len(), first.len() + 1);
+        assert!(second[first.len()].ends_with(MCP_PROBE), "{second:?}");
+    });
+}
+
+/// One turn of an agent with the local tools {tools} that keeps its prefix
+/// in {slot}, set up further by {configure}, and its events.
+async fn prefixed_turn(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    tools: &[&str],
+    configure: impl FnOnce(&mut Agent<'_>),
+) -> Vec<Envelope> {
+    let (mut agent, events) = make_agent(dyn_provider(provider), history);
+    agent.prompt_slots = Arc::new(with_test_prompts());
+    agent.system = FIRST_SYSTEM.into();
+    agent.prefix = Some(slot.clone());
+    let local = tools.iter().map(|name| {
+        let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+            Box::pin(async { Ok(TOOL_RAN.into()) })
+        });
+        ((*name).to_owned(), tool)
+    });
+    agent = agent.with_local_tools(Arc::new(local.collect()));
+    agent.tools = RequestTools::assembled(tool_schemas(tools), &agent.config, &agent.model);
+    configure(&mut agent);
+    run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+    drop(agent);
+    events.drain().collect()
+}
+
+fn tools_changed_notices(events: &[Envelope]) -> usize {
+    events
+        .iter()
+        .filter(|envelope| {
+            matches!(&envelope.event, AgentEvent::Post(post) if post.text == TOOLS_CHANGED_NOTICE)
+        })
+        .count()
+}
+
+fn tool_results(request: &Captured) -> Vec<(&str, bool)> {
+    request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A prefix recorded in a mode with fewer tools holds the others too: a
+/// call to one of them is refused while the mode lasts and runs once it
+/// ends, and nobody is told to reload.
+#[test]
+fn a_prefix_recorded_in_a_mode_with_fewer_tools_keeps_the_others() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                tool_call_response(GONE_TOOL, "t1"),
+                text_response(StopReason::EndTurn),
+                tool_call_response(GONE_TOOL, "t2"),
+                text_response(StopReason::EndTurn),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let mut posted = 0;
+        for in_mode in [true, false] {
+            let events = prefixed_turn(
+                &provider,
+                &mut history,
+                &slot,
+                &[KEPT_TOOL, GONE_TOOL],
+                move |agent| {
+                    if in_mode {
+                        agent
+                            .modes
+                            .define(crate::ModeDefSpec {
+                                name: AUDIT_MODE.into(),
+                                tools: Some(vec![KEPT_TOOL.into()]),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        agent.mode = AgentMode::Custom(crate::ModeId::Custom(AUDIT_MODE.into()));
+                    }
+                },
+            )
+            .await;
+            posted += tools_changed_notices(&events);
+        }
+        assert_eq!(posted, 0);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let listed = tool_schemas(&[KEPT_TOOL, GONE_TOOL]);
+        assert!(requests.iter().all(|request| request.tools == listed));
+        let refused = format!("{OUTSIDE_MODE_REFUSAL} {OUTSIDE_MODE_TOOL_TEXT}");
+        assert_eq!(
+            tool_results(requests.last().unwrap()),
+            [(refused.as_str(), true), (TOOL_RAN, false)]
+        );
+    });
+}
+
+/// An MCP tool in the recorded list whose server went away is refused as
+/// not there right now, since the server may come back. One that is only
+/// deferred now, as more tools came, is still bound and runs.
+#[test_case(false ; "server_left")]
+#[test_case(true ; "deferred_but_runs")]
+fn a_recorded_mcp_tool_whose_server_left_is_away(deferred: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_call_response(MCP_WIRE_PROBE, "t1"),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let tools = [(MCP_QUALIFIED_PROBE, MCP_PROBE)];
+        let connected = stub_upfront_session_with_result(&tools, MCP_RESULT);
+        let later = deferred.then(|| stub_session_with_result(&tools, MCP_RESULT));
+        let mut posted = 0;
+        for mcp in [Some(connected), later] {
+            let events =
+                prefixed_turn(&provider, &mut history, &slot, &[KEPT_TOOL], move |agent| {
+                    agent.mcp = mcp;
+                })
+                .await;
+            posted += tools_changed_notices(&events);
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert!(tool_names(&requests[0].tools).contains(&MCP_WIRE_PROBE));
+        let first = tool_names(&requests[0].tools);
+        assert_eq!(tool_names(&requests[1].tools)[..first.len()], first[..]);
+        let away = format!("{AWAY_TOOL_REFUSAL} {AWAY_TOOL_TEXT}");
+        let (result, refused) = if deferred {
+            (MCP_RESULT, false)
+        } else {
+            (away.as_str(), true)
+        };
+        assert_eq!(tool_results(requests.last().unwrap()), [(result, refused)]);
+        assert_eq!(posted, usize::from(!deferred));
+    });
+}
+
+/// `tool_search` lists the tools still deferred, so its schema changes with
+/// each load and it leaves the offered tools once all are loaded. Neither
+/// is a change to tell of, and it still runs.
+#[test]
+fn loading_a_tool_through_tool_search_is_no_tool_change() {
+    smol::block_on(async {
+        let search = |id: &str| StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    crate::mcp::TOOL_SEARCH_TOOL_NAME,
+                    serde_json::json!({ "query": MCP_WIRE_PROBE }),
+                )],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let provider = MockProvider::replying_then(
+            vec![
+                search("t1"),
+                search("t2"),
+                text_response(StopReason::EndTurn),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let session = stub_session_with_result(&[(MCP_QUALIFIED_PROBE, MCP_PROBE)], MCP_RESULT);
+        let events = prefixed_turn(
+            &provider,
+            &mut history,
+            &PrefixSlot::default(),
+            &[KEPT_TOOL],
+            move |agent| {
+                agent.mcp = Some(session);
+            },
+        )
+        .await;
+        assert_eq!(tools_changed_notices(&events), 0);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert!(tool_names(&requests[0].tools).contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
+        assert!(tool_names(&requests[1].tools).contains(&MCP_WIRE_PROBE));
+        let results = tool_results(requests.last().unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|(_, is_error)| !is_error), "{results:?}");
+    });
+}
+
+/// `/reload-context` rebuilds only the root's prefix, so only the root
+/// tells the user that its tools changed.
+#[test_case(true ; "root")]
+#[test_case(false ; "subagent")]
+fn only_the_root_is_told_to_reload(root: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let parent = AgentId::generate();
+        let agent_id = AgentId::generate();
+        let journal = Arc::new(SessionJournal::default());
+        let mut agents = vec![test_record(agent_id, (!root).then_some(parent))];
+        if !root {
+            agents.push(test_record(parent, None));
+        }
+        journal
+            .commit(JournalCommit {
+                agents,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut history = History::new(Vec::new()).with_journal(agent_id, journal);
+        let slot = PrefixSlot::default();
+        let mut posted = 0;
+        for tools in [&[KEPT_TOOL, GONE_TOOL][..], &[KEPT_TOOL]] {
+            let events = prefixed_turn(&provider, &mut history, &slot, tools, |agent| {
+                agent.agent_id = agent_id;
+            })
+            .await;
+            posted += tools_changed_notices(&events);
+        }
+        assert_eq!(posted, usize::from(root));
+    });
 }

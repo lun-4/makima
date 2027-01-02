@@ -8,6 +8,7 @@ use crate::api::compaction::{PendingStrategies, StrategyStore};
 use crate::api::completion::{CompletionStore, ExpanderStore, PendingPrefixFns};
 use crate::api::keymap::{KeymapStore, PendingKeymapStore, PendingKeymaps};
 use crate::api::options::{PendingPluginOptionSpecs, PluginOptionSpecs};
+use crate::api::prompt::{FailedLoads, PendingPrompts, PromptStore};
 use crate::api::provider::{PendingProviders, ProviderStore};
 use crate::api::renderer::{PendingRenderers, Renderers};
 use crate::api::session_option::PendingSessionOptions;
@@ -23,7 +24,7 @@ use crate::api::ui::toast::ToastStore;
 use crate::api::ui::{HintStore, PendingHintStore};
 use crate::api::usage::UsageMirror;
 use crate::api::util::command::{CommandEntry, PendingCommandMap};
-use crate::runtime::{PendingPromptHintCallbacks, PromptHintCallbacks};
+use crate::runtime::{LastHintAnswers, PendingPromptHintCallbacks, PromptHintCallbacks};
 
 /// A host-wide store of what plugins registered, keyed by owning plugin.
 /// Every store must sit in [`unload_order!`], or it does not compile.
@@ -73,6 +74,9 @@ unload_order!(
     Store,
     SlotStore,
     PromptHintCallbacks,
+    LastHintAnswers,
+    PromptStore,
+    FailedLoads,
     KeymapStore,
     HintStore,
     LabelPolicies,
@@ -154,6 +158,7 @@ pub(crate) struct PluginRegistrations {
     pub(crate) renderers: PendingRenderers,
     pub(crate) slots: PendingSlotStore,
     pub(crate) prompts: PendingPromptHintCallbacks,
+    pub(crate) templates: PendingPrompts,
     pub(crate) hint: PendingHintStore,
     pub(crate) providers: PendingProviders,
     pub(crate) strategies: PendingStrategies,
@@ -189,6 +194,7 @@ impl PluginRegistrations {
             renderers: Arc::default(),
             slots: Arc::new(Mutex::new(slots)),
             prompts: Arc::default(),
+            templates: Arc::default(),
             hint: Arc::default(),
             providers: Arc::default(),
             strategies: Arc::default(),
@@ -257,6 +263,7 @@ impl PluginRegistrations {
         crate::api::store::commit_pending(lua, plugin, &self.store);
         crate::api::provider::commit_pending(lua, plugin, &self.providers);
         crate::api::compaction::commit_pending(lua, plugin, &self.strategies);
+        crate::api::prompt::commit_pending(lua, plugin, &self.templates);
         let options = self.options.lock_unpoisoned().take();
         if let Some(mut store) = lua.app_data_mut::<PluginOptionSpecs>() {
             match options {
@@ -304,6 +311,7 @@ impl PluginRegistrations {
         let old = lua
             .app_data_mut::<PromptHintCallbacks>()
             .and_then(|mut live| live.insert(Arc::clone(plugin), registered));
+        clear_plugin::<LastHintAnswers>(lua, plugin);
         release_keys(
             lua,
             old.into_iter()

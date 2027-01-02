@@ -24,6 +24,10 @@ local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
 local NO_STRATEGY = "no compaction strategy is available"
 local NO_ROOM = "the context window has no room left for a handoff note"
 local TRUNCATED_HANDOFF = "the handoff note was cut off at the token limit"
+-- What the agent reads after a compaction inside a turn, before the user's
+-- `post_compaction_instructions`.
+local CONTINUE =
+  "Continue with the next step; do not stop just because the turn ended, and only ask for clarification if you are genuinely blocked. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost."
 
 -- Compactions whose `instruct` already fell back to `summary`, so `auto`
 -- does not summarize a second time after that summary failed.
@@ -228,3 +232,4 @@ end
 makima.compaction.register("summary", strategy(summary))
 makima.compaction.register("instruct", strategy(instruct), { reserve = HANDOFF_RESERVE })
 makima.compaction.register("auto", strategy(auto), { reserve = HANDOFF_RESERVE })
+makima.api.register_prompt_text({ name = "compaction_continue", text = CONTINUE })

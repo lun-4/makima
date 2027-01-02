@@ -595,6 +595,7 @@ impl Calls {
                 text: text.clone(),
                 is_error: *is_error,
             },
+            Piece::SystemNote(text) => Item::SystemNote { text: text.clone() },
             Piece::Call(call) => self.call(journal, call, true),
             Piece::Milestone(milestone) => Item::Milestone(milestone.clone()),
             Piece::Compaction(call) => Item::Milestone(journal.compaction(call)),
@@ -645,7 +646,7 @@ impl Calls {
                     Some(text.chars().take(SHOWN_CHARS).collect::<String>())
                 }
                 Piece::Call(call) => Some(self.header(call)),
-                Piece::Milestone(_) | Piece::Compaction(_) => None,
+                Piece::SystemNote(_) | Piece::Milestone(_) | Piece::Compaction(_) => None,
             });
         texts.find(|text| !text.trim().is_empty())
     }

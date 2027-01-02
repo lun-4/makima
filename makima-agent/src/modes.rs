@@ -20,7 +20,6 @@ use makima_storage::session_state::StoredModeSnapshot;
 use makima_storage::sessions::{SessionMeta, StoredMode};
 
 use crate::AgentMode;
-use crate::prompt::PLAN_PROMPT;
 
 const READ_ONLY_MODE: &str = "recovery_read_only";
 const PLAN_NOT_REGULAR: &str = "plan path is not a regular file";
@@ -64,7 +63,8 @@ impl std::fmt::Display for ModeId {
 pub struct ModeDef {
     pub id: ModeId,
     pub label: Arc<str>,
-    /// System-prompt snippet appended as a section of its own (like `PLAN_PROMPT`). Vars are
+    /// System-prompt snippet appended as a section of its own (like the plan prompt of
+    /// `mode_plan_override`). Vars are
     /// applied at prompt-build time.
     pub system_prompt: Option<String>,
     /// Restricts bundled native mutation tools to this target path.
@@ -87,7 +87,7 @@ impl ModeDef {
     pub fn default_for(id: ModeId) -> Self {
         let (label, system_prompt) = match &id {
             ModeId::Build => ("[BUILD]".into(), None),
-            ModeId::Plan => ("[PLAN]".into(), Some(PLAN_PROMPT.to_owned())),
+            ModeId::Plan => ("[PLAN]".into(), None),
             ModeId::Custom(name) => {
                 let upper = name.to_ascii_uppercase();
                 (format!("[{upper}]").into(), None)
@@ -405,15 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_plan_carries_plan_prompt() {
+    fn builtin_plan_leaves_its_prompt_to_plugins() {
         let r = reg();
         let plan = r.get(&ModeId::Plan).unwrap();
-        assert!(
-            plan.system_prompt
-                .as_deref()
-                .unwrap_or("")
-                .contains("Plan Mode")
-        );
+        assert_eq!(plan.system_prompt, None);
         assert_eq!(plan.label.as_ref(), "[PLAN]");
     }
 
@@ -458,14 +453,7 @@ mod tests {
         })
         .unwrap();
         r.reset(&ModeId::Plan).unwrap();
-        assert!(
-            r.get(&ModeId::Plan)
-                .unwrap()
-                .system_prompt
-                .as_deref()
-                .unwrap_or("")
-                .contains("Plan Mode")
-        );
+        assert_eq!(r.get(&ModeId::Plan).unwrap().system_prompt, None);
     }
 
     #[test]
@@ -478,6 +466,7 @@ mod tests {
     const AUDIT_MODE: &str = "audit";
     const GHOST_MODE: &str = "ghost";
     const KEPT_PLAN: &str = "/kept/plan.md";
+    const PLAN_DIRECTIVE: &str = "Write the plan to {plan_path}.";
     const SNAPSHOT_LABEL: &str = "[SAVED]";
     const SNAPSHOT_PROMPT: &str = "Saved mode instructions";
     const SNAPSHOT_TARGET: &str = "/saved/target.md";
@@ -571,6 +560,7 @@ mod tests {
     #[test_case(Some(SNAPSHOT_TARGET.into()) ; "dynamic_plan_path_overrides_definition")]
     fn stored_snapshot_captures_effective_plan_restriction(restrict_write_to: Option<PathBuf>) {
         let mut def = ModeDef::default_for(ModeId::Plan);
+        def.system_prompt = Some(PLAN_DIRECTIVE.into());
         def.restrict_write_to = restrict_write_to;
         let mode = AgentMode::Plan(KEPT_PLAN.into());
         let mut original_ctx = stub_ctx(&mode);

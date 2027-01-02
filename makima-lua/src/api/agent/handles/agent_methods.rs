@@ -788,7 +788,7 @@ fn replacement(
 /// raises and fails the compaction, even one with malformed arguments.
 /// @param ctx LuaCtx Invocation context.
 /// @param messages table Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
-/// @param opts table? `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
+/// @param opts table? `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the `compaction_continue` text (`makima.api.register_prompt_text`) and then the `post_compaction_instructions` setting, or whichever of the two there is, a string sends that text, `false` sends nothing.
 /// @return (boolean?, string?) Success.
 #[lua_fn(name = "replace_history")]
 async fn agent_replace_history(

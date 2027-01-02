@@ -67,6 +67,7 @@ Under the hood a mode is a definition in a shared registry:
   a custom mode can limit the tools available to the model. An MCP tool goes in
   as `server__tool`, together with `tool_search` if your MCP tools are
   [deferred](/docs/mcp/#tool-search). Tools can also enforce their own mode requirements, as `plan_submit` does.
+  The tool list the model got at the start of the session [stays the same](/docs/context/#a-fixed-request-prefix) and holds the tools of every mode, so a switch to a mode with fewer tools keeps them listed and refuses a call to one as not available in this mode. They work again once you switch back.
 
 The built-in `build` and `plan` are pre-registered entries. Overriding one is
 the same call as defining a new mode: it fully replaces the definition.
@@ -86,10 +87,11 @@ makima.api.mode.define({
 })
 ```
 
-Override the built-in plan mode the same way:
+Override the built-in plan mode the same way. The built-in brings no prompt
+of its own; `mode_plan_override` below gives it one.
 
 ```lua
--- Replaces the built-in plan directive and toolset.
+-- Replaces the plan directive and toolset.
 makima.api.mode.define({
   name = "plan",
   label = "[PLAN]",
@@ -102,7 +104,7 @@ makima.api.mode.define({
 
 `system_prompt` may be a string or a function of `{ cwd, plan_path }` returning
 a string. Because a definition fully replaces the built-in, a partial override
-(for example only `tools`, no `system_prompt`) drops the built-in directive;
+(for example only `tools`, no `system_prompt`) drops the directive;
 supply both when you override.
 
 Other methods:
@@ -132,7 +134,7 @@ makima.setup({
 })
 ```
 
-- `mode_plan_override` replaces the built-in `plan` directive with one based on polytoken's planning workflow. It focuses the model on producing a reviewable artifact, restricts native writes to the plan file, inherits the normal toolset, and adds `/plan` and `/build` slash commands. The directive and the plan reviewer splice one shared plan specification, so both always see the exact same document.
+- `mode_plan_override` gives the `plan` mode its directive, based on polytoken's planning workflow. It focuses the model on producing a reviewable artifact, restricts native writes to the plan file, inherits the normal toolset, and adds `/plan` and `/build` slash commands. The directive and the plan reviewer splice one shared plan specification, so both always see the exact same document.
 - `plan_submit_tool` prints the finished plan inline as a display-only message (kept out of the model context) and opens the [plan form](#plan-approval). Its handler rejects calls outside plan mode. While `plan_submit` is available in the active plan mode's toolset, the built-in auto-hooks that open the plan form on a plan-file write are skipped; the model calls `plan_submit` explicitly when the plan is ready. Each call opens the form, also after you closed it or chose `Refine plan`. If you are typing then, it waits until you pause. Otherwise the form works the same way as after a plan-file write.
 
 The built-in task tools grow a `plan_reviewer` subagent type when the plan

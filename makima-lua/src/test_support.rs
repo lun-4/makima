@@ -71,6 +71,7 @@ pub const HANG_GUARD: Duration = Duration::from_secs(30);
 pub const REFUSED_ADDR: &str = "127.0.0.1:0";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+pub use crate::api::agent::UNKNOWN_PROMPT_TEMPLATE;
 pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use crate::api::slot::OUTPUT_HELD_BACK;
 pub use crate::api::util::ctx::{NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG};

@@ -10,8 +10,10 @@ use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus, AgentActorHandle};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
+use makima_agent::agent::PromptSlotSource;
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
 use makima_agent::memory::LONG_SESSION_BYTES;
+use makima_agent::prompt::{ResolvedSlots, TextId};
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
 use makima_agent::session::options::{
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner,
@@ -65,6 +67,8 @@ const PROVIDER_GONE: &str = "provider gone";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
+const PROMPTS_PLUGIN: &str = "prompts";
+const PROMPTS_PLUGIN_SRC: &str = include_str!("../../plugins/prompts/init.lua");
 const SDK_PARENT_TOOL_USE: &str = "sdk_parent_tool_use";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     input: 11,
@@ -1406,6 +1410,8 @@ impl Provider for CutOffProvider {
     }
 }
 
+const CONTINUE_CUT_OFF_REPLY: &str = "go on";
+
 /// The cap that stops the continuation of a cut off reply is the result, not
 /// the reply, which the assistant event already carried.
 #[test]
@@ -1414,6 +1420,13 @@ fn spending_cap_is_the_result_of_a_cut_off_reply() {
     let mut params = idle_params();
     params.model.pricing.input = SPENDING_CAP;
     params.config.max_budget_usd = Some(SPENDING_CAP);
+    params.prompt_slots = PromptSlotSource::new(|| {
+        let (sender, receiver) = flume::bounded(1);
+        let mut slots = ResolvedSlots::default();
+        slots.set_text(TextId::OutputLimit, Arc::from(CONTINUE_CUT_OFF_REPLY));
+        sender.send(slots).unwrap();
+        receiver
+    });
     let session = sdk_session(
         params,
         Arc::new(CutOffProvider { entered }),
@@ -3541,6 +3554,8 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     )
     .unwrap();
     let startup = model_id(STARTUP_MODEL);
+    host.load_source(PROMPTS_PLUGIN, PROMPTS_PLUGIN_SRC)
+        .unwrap();
     host.load_source(SDK_NESTED_TOOL, &format!(r#"
         makima.api.register_tool({{
             name = "{SDK_NESTED_TOOL}", description = "Exercise nested SDK tasks",

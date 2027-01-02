@@ -626,10 +626,16 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
             (AFTER, new.as_path()),
         ] {
             assert!(request.contains(prompt));
+            // The system prompt keeps the directory it was first sent with,
+            // and a note tells the model the new one.
             assert!(
-                request.system.contains(cwd.to_str().unwrap()),
+                request.system.contains(old.to_str().unwrap()),
                 "{}",
                 request.system
+            );
+            assert_eq!(
+                request.contains(new.to_str().unwrap()),
+                cwd == new.as_path()
             );
             request.respond(support::canned_tool_use(
                 CONTEXT_TOOL,
@@ -949,7 +955,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
         assert!(matches!(tail[2].role, Role::User));
         let steering = tail[2].first_text_content().unwrap();
         assert!(steering.starts_with(USER_INTERRUPT_PREFIX), "{steering}");
-        assert!(steering.ends_with(&format!("\n\n{STEERING}\n</user-interrupt>")));
+        assert!(steering.ends_with(&format!("\n{STEERING}\n</user-interrupt>")));
         assert_eq!(tail[2].display_text.as_deref(), Some(STEERING));
         assert_eq!(
             request

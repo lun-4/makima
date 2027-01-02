@@ -1,5 +1,5 @@
 use super::*;
-use crate::support::BUNDLE;
+use crate::support::{BUNDLE, SYSTEM_TEMPLATE};
 use test_case::test_case;
 
 const SHADOWED_TOOL: &str = "skill";
@@ -738,7 +738,7 @@ fn builtin_tools_lists_every_tool_the_bundle_registers() {
 fn the_prompt_lists_no_efficient_tool_twice() {
     let (_reg, host) = builtins_host();
     let slots = host.event_handle().collect_prompt_slots();
-    let prompt = assemble(PromptId::System, &slots, "", &Vars::new());
+    let prompt = slots.assemble(SYSTEM_TEMPLATE, "", &Vars::new()).unwrap();
     let tools = prompt
         .lines()
         .find_map(|line| line.strip_prefix(EFFICIENT_TOOLS_LABEL))

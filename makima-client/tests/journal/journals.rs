@@ -38,6 +38,7 @@ use crate::{
 const JOURNALS: usize = 3_000;
 const MOST_STEPS: usize = 40;
 const MOST_CALLS: u8 = 6;
+const SYSTEM_NOTE: &str = "system_note";
 /// The first one is the main one.
 const AGENTS: [&str; 3] = ["root", "child", "other"];
 const TEXTS: [&str; 6] = ["", " \n", "one", "é 😀", "two\nlines", "\u{a0}"];
@@ -120,7 +121,13 @@ fn block() -> impl Strategy<Value = Block> {
 }
 
 fn said() -> impl Strategy<Value = Said> {
-    let kind = select(vec![None, None, Some("turn"), Some("observation")]);
+    let kind = select(vec![
+        None,
+        None,
+        Some("turn"),
+        Some("observation"),
+        Some(SYSTEM_NOTE),
+    ]);
     let display_text = prop_oneof![3 => Just(None), 1 => text().prop_map(Some)];
     let said = (any::<bool>(), vec(block(), 0..4), display_text, kind);
     said.prop_map(|(is_answer, content, display_text, kind)| Said {
@@ -205,6 +212,10 @@ impl Writer {
             said.display_text.map(Value::from),
         );
         put(&mut message, "kind", said.kind.map(Value::from));
+        if said.kind == Some(SYSTEM_NOTE) {
+            message["observation_source"] =
+                json!({ "kind": "frame", "prefix": "p", "values": { "date": "d" } });
+        }
         message
     }
 
@@ -341,6 +352,7 @@ fn shown(piece: &Piece) -> Value {
             json!([kind, text])
         }
         Piece::Note { text, .. } => json!(["note", text]),
+        Piece::SystemNote(text) => json!(["system_note", text]),
         Piece::Call(call) => json!(["tool", call.id, call.name, call.input]),
         Piece::Milestone(_) | Piece::Compaction(_) => {
             unreachable!("only on a screen that has them")

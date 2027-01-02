@@ -161,6 +161,7 @@ impl SeenThread {
             Some(Item::Thinking { text, .. }) => json!({ "thinking": text }),
             Some(Item::Milestone(milestone)) => json!({ "milestone": milestone }),
             Some(Item::Note { text, is_error }) => json!({ "note": text, "is_error": is_error }),
+            Some(Item::SystemNote { text }) => json!({ "system_note": text }),
             Some(Item::Tool {
                 call,
                 name,

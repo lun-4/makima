@@ -13,6 +13,7 @@ use makima_agent::agent::compaction::{
     CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
     DEFAULT_REPLACE_REASON,
 };
+use makima_agent::agent::prefix::GONE_VALUE;
 use makima_agent::context::{CONTEXT_CHANGED_NOTICE, root_context};
 use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOptions};
 use makima_agent::journal::SessionJournal;
@@ -51,6 +52,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_BATCH_CALL_ID: &str = "tool-batch-call";
 const TOOL_BATCH_TOOL: &str = "absent_tool";
 const EXPLICIT_RESPONSE: &str = "visible explicit response";
+const PROMPTS_PLUGIN: &str = "prompts";
+const PLUGIN_INIT: &str = "init.lua";
 
 /// {future}, or a panic with `context()` once `TEST_TIMEOUT` passes: a guard
 /// against hangs, never a wait.
@@ -2032,6 +2035,10 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
     });
 }
 
+/// The system prompt keeps the recorded instructions, the user hears once
+/// that they changed on disk, and the model hears what they are now as a
+/// system note. After the session was opened anew that note still stands
+/// after the rebuilt prompt, so it is not given again.
 #[test_case(false, false; "changed_agents")]
 #[test_case(true, false; "removed_agents")]
 #[test_case(false, true; "changed_agents_resumed")]
@@ -2047,7 +2054,15 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
             let instruction_path = directory.path().join(INSTRUCTION_FILE);
             smol::fs::write(&instruction_path, RECORDED).await.unwrap();
             let canonical_path = instruction_path.canonicalize().unwrap();
-            let (backend, mut events) = BackendFixture::at(directory.path().to_path_buf());
+            let host =
+                makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
+            host.load_source(
+                PROMPTS_PLUGIN,
+                BUNDLE.file(PROMPTS_PLUGIN, PLUGIN_INIT).unwrap(),
+            )
+            .unwrap();
+            let (mut backend, mut events) = BackendFixture::at(directory.path().to_path_buf());
+            backend.options.prompt_slots = host.event_handle().prompt_slot_source();
             let (requests_tx, requests) = flume::bounded(1);
             let (release, released) = flume::bounded(1);
             let mut config = stub_policy()
@@ -2108,8 +2123,9 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     )
                     .unwrap();
                     assert_ne!(manager.generation(), generation);
-                    let (backend, resumed_events) =
+                    let (mut backend, resumed_events) =
                         BackendFixture::at(directory.path().to_path_buf());
+                    backend.options.prompt_slots = host.event_handle().prompt_slot_source();
                     events = resumed_events;
                     root = manager
                         .ensure_resident_with(root_id, |_| async {
@@ -2146,7 +2162,17 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                         SubmitWhen::Queue.into(),
                     )
                     .unwrap();
-                let system = requests.recv_async().await.unwrap();
+                let (system, messages) = requests.recv_async().await.unwrap();
+                let notes: Vec<_> = messages
+                    .iter()
+                    .filter(|message| message.is_system_note())
+                    .filter_map(Message::first_text_content)
+                    .collect();
+                let told = usize::from(turn > 0);
+                assert_eq!(notes.len(), told, "{notes:?}");
+                if let Some(note) = notes.last() {
+                    assert!(note.contains(if remove { GONE_VALUE } else { CHANGED }));
+                }
                 assert_eq!(system.matches(RECORDED).count(), 1);
                 assert!(!system.contains(CHANGED));
                 let recorded = root_context(&root.state_access()).unwrap().unwrap();
@@ -2196,7 +2222,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
 
 struct ContextProvider {
     inner: ExplicitProvider,
-    systems: flume::Sender<String>,
+    systems: flume::Sender<(String, Vec<Message>)>,
 }
 
 impl makima_providers::provider::Provider for ContextProvider {
@@ -2215,7 +2241,9 @@ impl makima_providers::provider::Provider for ContextProvider {
         'a,
         Result<makima_providers::StreamResponse, AgentError>,
     > {
-        self.systems.send(system.to_owned()).unwrap();
+        self.systems
+            .send((system.to_owned(), messages.to_vec()))
+            .unwrap();
         self.inner.stream_message(
             model, messages, system, tools, events, options, session, invocation, delivery,
         )

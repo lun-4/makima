@@ -748,7 +748,8 @@ fn text_of(item: &Item) -> String {
         Item::User { text, .. }
         | Item::Agent { text, .. }
         | Item::Thinking { text, .. }
-        | Item::Note { text, .. } => text.clone(),
+        | Item::Note { text, .. }
+        | Item::SystemNote { text } => text.clone(),
         Item::Tool {
             header,
             lines,
@@ -844,8 +845,10 @@ fn is_renamed(new: &Item, old: &Item) -> bool {
 }
 
 fn message_of(item: &Item) -> DisplayMessage {
-    if let Item::Milestone(milestone) = item {
-        return milestone_row(milestone);
+    match item {
+        Item::Milestone(milestone) => return milestone_row(milestone),
+        Item::SystemNote { text } => return event_rows::system_note(text.clone()),
+        _ => {}
     }
     let role = match item {
         Item::User { .. } => DisplayRole::User,
@@ -853,6 +856,7 @@ fn message_of(item: &Item) -> DisplayMessage {
         Item::Thinking { .. } => DisplayRole::Thinking,
         Item::Note { is_error: true, .. } => DisplayRole::Error,
         Item::Note { .. } | Item::Milestone(_) => DisplayRole::Done,
+        Item::SystemNote { .. } => DisplayRole::SystemNote,
         Item::Tool {
             call, name, state, ..
         } => DisplayRole::Tool(Box::new(ToolRole {
@@ -890,7 +894,7 @@ fn message_of(item: &Item) -> DisplayMessage {
             }
         }
         Item::User { references, .. } => message.references.clone_from(references),
-        Item::Note { .. } | Item::Milestone(_) => {}
+        Item::Note { .. } | Item::SystemNote { .. } | Item::Milestone(_) => {}
     }
     message
 }
@@ -966,10 +970,11 @@ fn calls_of(made: &[MadeCall], depth: u32) -> (Vec<DisplayMessage>, usize) {
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Style;
     use test_case::test_case;
 
     use super::*;
-    use crate::theme::InMemoryThemesProvider;
+    use crate::theme::{self, InMemoryThemesProvider};
 
     fn user(text: &str) -> Item {
         Item::User {
@@ -1452,6 +1457,41 @@ mod tests {
         assert!(draw(&mut talk).contains(NAME));
         talk.panel.scroll_to_top();
         assert!(draw(&mut talk).contains(NAME));
+    }
+
+    #[test]
+    fn a_system_note_is_one_dim_row_until_it_is_clicked() {
+        const FIRST: &str = "[system] These values changed since your system prompt was written.";
+        const VALUE: &str = "date: 2027-01-03";
+        let area = Rect::new(0, 0, 80, 20);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let mut draw = |talk: &mut Talk| {
+            terminal
+                .draw(|frame| talk.draw(frame, area, false, false))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = buffer.content().chunks(usize::from(area.width));
+            let rows = rows.map(|row| {
+                let text = row.iter().map(|cell| cell.symbol()).collect::<String>();
+                (text, row[0].style())
+            });
+            rows.collect::<Vec<_>>()
+        };
+        let mut talk = talk();
+        let note = Item::SystemNote {
+            text: format!("{FIRST}\n\n{VALUE}"),
+        };
+        talk.show(13, 12, vec![note]);
+        let row_of = |rows: &[(String, Style)], text: &str| {
+            rows.iter().position(|(row, _)| row.contains(text))
+        };
+        let folded = draw(&mut talk);
+        let at = row_of(&folded, FIRST).expect("the note is drawn");
+        assert_eq!(row_of(&folded, VALUE), None, "{folded:?}");
+        assert_eq!(folded[at].1.fg, theme::current().tool_dim.fg);
+        assert_eq!(talk.click((0, at as u16), area), None);
+        let opened = draw(&mut talk);
+        assert!(row_of(&opened, VALUE).is_some(), "{opened:?}");
     }
 
     /// Such as a batch, whose calls the makima TUI draws as rows of their own.

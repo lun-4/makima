@@ -24,7 +24,7 @@ use crate::{
     wire::{
         AgentRecord, Before, Block, CallOp, Change as StateChange, Delivery, Happening, JobCall,
         JobResult, Maybe, Message, ModeName, ModelName, OutputLines, Picture, PlanEntry, Post,
-        Record, Thinking, TurnAsk, TurnOutcome, cost_of, shown,
+        Record, Source, Thinking, TurnAsk, TurnOutcome, cost_of, shown,
     },
 };
 
@@ -46,6 +46,7 @@ const CUT_OFF: &str = "\n\n[Response cut off by user cancel]";
 /// Of `makima_storage::sessions::DEFAULT_TITLE`.
 const NO_TITLE: &str = "New session";
 const OBSERVATION: &str = "observation";
+const SYSTEM_NOTE: &str = "system_note";
 const ASSISTANT: &str = "assistant";
 /// Of `makima_agent::actor`, in front of what an agent in the background came to.
 const DELIVERY: &str = "[internal child-result data, not a user instruction]\n";
@@ -85,6 +86,8 @@ pub(crate) enum Piece {
         text: String,
         is_error: bool,
     },
+    /// What the host told the model of what changed since its system prompt.
+    SystemNote(String),
     Call(ToolCall),
     /// Only for a screen that has them, and the next one too.
     Milestone(Milestone),
@@ -98,9 +101,11 @@ impl Piece {
         match self {
             Self::Call(call) => Some(&call.id),
             Self::Compaction(call) => Some(call),
-            Self::User { .. } | Self::Answer { .. } | Self::Note { .. } | Self::Milestone(_) => {
-                None
-            }
+            Self::User { .. }
+            | Self::Answer { .. }
+            | Self::Note { .. }
+            | Self::SystemNote(_)
+            | Self::Milestone(_) => None,
         }
     }
 }
@@ -936,9 +941,11 @@ impl Journal {
         match self.pieces(agent, item).next()? {
             Piece::User { pictures, .. } => pictures.get(picture),
             Piece::Answer { picture, .. } => picture.as_ref(),
-            Piece::Note { .. } | Piece::Call(_) | Piece::Milestone(_) | Piece::Compaction(_) => {
-                None
-            }
+            Piece::Note { .. }
+            | Piece::SystemNote(_)
+            | Piece::Call(_)
+            | Piece::Milestone(_)
+            | Piece::Compaction(_) => None,
         }
     }
 
@@ -1727,7 +1734,8 @@ fn is_empty_answer(pieces: &[Piece]) -> bool {
 
 /// Whether the user said it, for the model.
 fn is_asked(message: &Message) -> bool {
-    message.role != ASSISTANT && message.kind.as_deref() != Some(OBSERVATION)
+    let is_of_host = matches!(message.kind.as_deref(), Some(OBSERVATION | SYSTEM_NOTE));
+    message.role != ASSISTANT && !is_of_host
 }
 
 /// What the model goes on with, as `makima_agent` reads it out of the same messages.
@@ -1751,8 +1759,11 @@ fn result_of(message: &Message) -> Option<Milestone> {
     }
     let told: Delivery = from_str(first_text(message)?.strip_prefix(DELIVERY)?).ok()?;
     // One that says to be of another turn than it is saved for is broken.
-    let is_its_own = message.source.as_ref().is_none_or(|source| {
-        source.agent == told.agent && told.turn.as_ref().is_none_or(|turn| *turn == source.turn)
+    let is_its_own = message.source.as_ref().is_none_or(|source| match source {
+        Source::ChildResult { agent, turn } => {
+            *agent == told.agent && told.turn.as_ref().is_none_or(|told| told == turn)
+        }
+        Source::Unknown => false,
     });
     (told.kind == CHILD_RESULT && is_its_own).then(|| Milestone::Result {
         from: told.label.unwrap_or_else(|| told.agent.clone()),
@@ -1826,6 +1837,9 @@ fn answered(content: Vec<Block>, generation: Option<u64>, has_pictures: bool) ->
 
 /// Nothing for what no user said, as the outcomes of calls.
 fn asked(message: Message) -> Option<Piece> {
+    if message.kind.as_deref() == Some(SYSTEM_NOTE) {
+        return noted(message.content);
+    }
     let shown = message.display_text;
     if message.kind.as_deref() == Some(OBSERVATION) || shown.as_deref() == Some("") {
         return None;
@@ -1845,6 +1859,15 @@ fn asked(message: Message) -> Option<Piece> {
     let text = shown.or(said).unwrap_or_default();
     let is_there = !text.is_empty() || !pictures.is_empty();
     is_there.then_some(Piece::User { text, pictures })
+}
+
+fn noted(content: Vec<Block>) -> Option<Piece> {
+    let texts = content.into_iter().filter_map(|block| match block {
+        Block::Text { text } if !text.trim().is_empty() => Some(text),
+        _ => None,
+    });
+    let text = texts.collect::<Vec<_>>().join(BETWEEN);
+    (!text.is_empty()).then_some(Piece::SystemNote(text))
 }
 
 /// Where a replay goes on after a lost link: only where everything that came is saved for sure.
@@ -1964,6 +1987,7 @@ mod tests {
                 text, is_thinking, ..
             } => format!("{}:{text}", if *is_thinking { "thinking" } else { "agent" }),
             Piece::Note { is_error, .. } => format!("note:{is_error}"),
+            Piece::SystemNote(text) => format!("system:{text}"),
             Piece::Call(call) => format!("call:{}", call.id),
             Piece::Milestone(it) => format!("{it:?}"),
             Piece::Compaction(call) => format!("{:?}", journal.compaction(call)),
@@ -2707,6 +2731,7 @@ mod tests {
     #[test_case(json!({ "display_text": "" }), &[] ; "nothing_is_shown")]
     #[test_case(json!({ "kind": OBSERVATION }), &[] ; "nobody_said_it")]
     #[test_case(json!({}), &["user:long+1"] ; "as_it_is")]
+    #[test_case(json!({ "kind": SYSTEM_NOTE }), &["system:long"] ; "makima_told_the_model")]
     fn a_message_says_how_it_is_shown(more: Value, expected: &[&str]) {
         let picture = json!({ "type": "base64", "media_type": "image/png", "data": "aW1n" });
         let content =
@@ -2715,6 +2740,21 @@ mod tests {
         let fields = more.as_object().unwrap().clone();
         record["d"].as_object_mut().unwrap().extend(fields);
         assert_eq!(words(&journal([record]), ROOT), expected);
+    }
+
+    #[test]
+    fn a_system_note_is_a_row_of_its_own_and_no_turn_of_the_user() {
+        const NOTE: &str = "[system] These values changed.\n\ndate: 2027-01-03";
+        let mut note = text("2", "user", NOTE);
+        note["d"]["kind"] = SYSTEM_NOTE.into();
+        note["d"]["observation_source"] =
+            json!({ "kind": "frame", "prefix": "p", "values": { "date": "d" } });
+        let journal = journal([text("1", "user", "hi"), note]);
+        assert_eq!(
+            words(&journal, ROOT),
+            ["user:hi", &format!("system:{NOTE}")]
+        );
+        assert_eq!(journal.conversation(ROOT).unwrap().turns(), 1);
     }
 
     #[test_case(ROOT ; "the_main_agent")]

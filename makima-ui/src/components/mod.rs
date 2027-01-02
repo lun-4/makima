@@ -374,6 +374,8 @@ pub enum DisplayRole {
     Done,
     /// A plugin's display-only row; see `makima.ui.post`.
     Post(PostLevel),
+    /// What makima told the model of what changed since its system prompt.
+    SystemNote,
 }
 
 impl DisplayRole {

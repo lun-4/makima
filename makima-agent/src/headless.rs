@@ -29,10 +29,11 @@ use crate::agent::compaction::{
     self, CompactionCall, CompactionCheckpoint, CompactionInvocation, CompactionMode,
     CompactionOutcome, CompactionReport,
 };
+use crate::agent::prefix::{PromptFrame, PromptFrames};
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{
     Instructions, LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs,
-    TurnSetup, build_system_prompt_with_def,
+    TurnSetup, build_mode_system_prompt, build_system_prompt_with_def,
 };
 use crate::cancel::{CancelMap, CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 use crate::config_change::{ConfigChangeError, unresolved_model};
@@ -43,13 +44,13 @@ use crate::manager::{
     ReactivationError, ResidentAgent, ResidentInitialization, ResidentInitializer,
 };
 use crate::permissions::{PermissionManager, PermissionSnapshot, PluginRuleStore};
-use crate::prompt::ResolvedSlots;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::checkpoint::stored_agent_config;
 use crate::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use crate::session::options::SessionOptionError;
 use crate::session::writer::SessionWriter;
 use crate::session::{AnswerRouter, SessionEventPump};
-use crate::template::{self, IDENTITY_NAME_VAR, env_vars_for};
+use crate::template::{self, IDENTITY_NAME_VAR, Vars, env_vars_for};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
     Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
@@ -628,6 +629,19 @@ struct SystemPrompt {
 }
 
 impl SystemPrompt {
+    /// Why the turn must not start: without an override, the default
+    /// template it would be built from is gone because a plugin failed to
+    /// load.
+    fn refusal(&self, prompt_inputs: &TurnPromptInputs, live: &ResolvedSlots) -> Option<String> {
+        if self.override_text.is_some() {
+            return None;
+        }
+        match prompt_inputs.root_context() {
+            Some(context) => context.slots.missing_default_template(),
+            None => live.missing_default_template(),
+        }
+    }
+
     fn compose(
         &self,
         cwd: &Path,
@@ -654,6 +668,43 @@ impl SystemPrompt {
             system.push_str(append);
         }
         system
+    }
+
+    /// The values [`Self::compose`] builds from. An override holds none,
+    /// and the date, folder and platform are only there with the text of
+    /// the environment section or of the default template that names them.
+    fn frame(
+        &self,
+        cwd: &Path,
+        identity_name: &str,
+        mode: &AgentMode,
+        definition: Option<&ModeDef>,
+        instructions: &Instructions,
+        slots: &ResolvedSlots,
+    ) -> PromptFrame {
+        if self.override_text.is_some() {
+            return PromptFrame::default();
+        }
+        let vars = env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name);
+        let current = self.modes.current(mode);
+        let mode_prompt = build_mode_system_prompt(&vars, definition.unwrap_or(&current), mode);
+        let environment = slots.text(TextId::Environment).is_some();
+        let template_text = slots
+            .default_template()
+            .and_then(|name| slots.template(name))
+            .map(|entry| entry.template.text.as_str());
+        let named = vars
+            .entries()
+            .filter(|(key, _)| environment || template_text.is_some_and(|text| text.contains(key)))
+            .fold(Vars::new(), |named, (key, value)| named.set(key, value));
+        let frame = PromptFrame::default()
+            .vars(&named)
+            .mode(mode, &mode_prompt)
+            .instructions(instructions);
+        match slots.default_template() {
+            Some(template) => frame.template(slots, template, &vars),
+            None => frame,
+        }
     }
 }
 
@@ -880,6 +931,7 @@ impl HeadlessBackend {
             tool_claim: None,
             pre_tool_call: self.params.registry.pre_tool_call_hook(),
             tool_abort: ToolAbort::default(),
+            withheld_tools: Arc::default(),
         }
     }
 
@@ -981,14 +1033,37 @@ impl HeadlessRequestSource {
             .as_ref()
             .map(|context| Arc::clone(&context.slots))
             .unwrap_or(slots);
+        let cwd = config.context.cwd();
+        let identity_name = &self.params.config.identity_name;
+        let definition = config.mode_def.as_ref();
         let system = self.prompt.compose(
-            config.context.cwd(),
-            &self.params.config.identity_name,
+            cwd,
+            identity_name,
             &config.mode,
-            config.mode_def.as_ref(),
+            definition,
             &instructions,
             &slots,
         );
+        let observed = prompt_inputs.observed_context();
+        let (current_instructions, current_slots) = observed
+            .as_ref()
+            .map_or((&instructions, &slots), |observed| {
+                (&observed.instructions, &observed.slots)
+            });
+        let frame = |instructions, slots| {
+            self.prompt.frame(
+                cwd,
+                identity_name,
+                &config.mode,
+                definition,
+                instructions,
+                slots,
+            )
+        };
+        let frames = PromptFrames {
+            system: frame(&instructions, &slots),
+            current: frame(current_instructions, current_slots),
+        };
         let tools = self.tools(config);
         let mut params = self.params;
         params.prompt_slots = slots;
@@ -1002,6 +1077,7 @@ impl HeadlessRequestSource {
             },
             instructions.loaded,
         )
+        .with_prompt_frames(frames)
         .with_answers(self.answers)
         .with_local_tools(Arc::clone(&self.setup.local_tools))
         .with_mcp(self.setup.mcp)
@@ -1150,6 +1226,9 @@ impl ActorBackend for HeadlessBackend {
             };
             if let Some(error) = setup_error.as_ref().filter(|_| !cancelled) {
                 warn!(%turn_id, %error, "{SETUP_FAILED}");
+            }
+            if let Some(reason) = self.prompt.refusal(prompt_inputs, &slots) {
+                return self.setup_failed(&context, turn_id, reason);
             }
             context.output.set_terminal_sender(event_tx.clone());
             let mut agent = self

@@ -7,10 +7,12 @@ use crate::{
     AgentEvent, AgentId, EventSender,
     agent::{InstructionSource, Instructions},
     journal::{JournalCommit, JournalError, SessionJournal, StoredSession},
-    prompt::{PromptId, PromptSource, ResolvedSlots, Slot},
+    prompt::test_support::{TEST_PLUGIN, TEST_TEMPLATE, test_template, with_test_template},
+    prompt::{PromptSource, ResolvedSlots, SlotEntry, TemplateEntry, TextId},
     session::recovery::tests::for_each_durable_prefix,
     session::writer::SessionWriter,
     state::StateError,
+    template::Vars,
 };
 use makima_domain::ModelId;
 use makima_domain::PostLevel;
@@ -29,6 +31,7 @@ const LABEL: &str = "Project instructions";
 const OTHER_LABEL: &str = "Other instructions";
 const PLUGIN: &str = "fixture/plugin";
 const INVALID_HASH: &str = "invalid hash";
+const EDITED_TEMPLATE_LINE: &str = "EDITED TEMPLATE";
 
 struct Fixture {
     journal: Arc<SessionJournal>,
@@ -101,8 +104,8 @@ fn slots(sources: &[(&str, Option<&str>)]) -> ResolvedSlots {
     let mut slots = ResolvedSlots::default();
     for (name, content) in sources {
         slots.observe(PromptSource {
-            prompt: PromptId::System,
-            slot: Slot::Conventions,
+            template: Arc::from("system"),
+            slot: Arc::from("conventions"),
             plugin: Arc::from(PLUGIN),
             name: (*name).into(),
             content: content.map(Into::into),
@@ -143,8 +146,8 @@ fn empty_manifest_is_recorded_and_prepare_does_not_publish() {
 #[test_case("a", "b:tool_usage:c%" => "prompt:a:tool_usage:b%3Atool_usage%3Ac%25"; "escape_name")]
 fn prompt_key_escapes_separators(plugin: &str, name: &str) -> String {
     Source::Prompt {
-        prompts: vec![PromptId::System],
-        slot: Slot::ToolUsage,
+        prompts: vec!["system".into()],
+        slot: "tool_usage".into(),
         plugin: plugin.into(),
         name: name.into(),
     }
@@ -161,7 +164,7 @@ fn context_wire_keys_share_one_source_across_prompt_targets() {
     let instructions = instructions(&[(PATH, LABEL, FIRST)]);
     let mut prompt_slots = slots(&[("first", Some(SECOND))]);
     let mut shared = prompt_slots.sources()[0].clone();
-    shared.prompt = PromptId::General;
+    shared.template = Arc::from("general");
     prompt_slots.observe(shared);
     let (_, update) = fixture.prepare(&instructions, &prompt_slots, true, ContextPolicy::Admission);
     let records: BTreeMap<_, _> = update
@@ -214,11 +217,8 @@ fn context_wire_keys_share_one_source_across_prompt_targets() {
         })
         .unwrap();
     let restored = fixture.read();
-    for prompt in [PromptId::System, PromptId::General] {
-        assert_eq!(
-            restored.slots.get(prompt, Slot::Conventions)[0].content,
-            SECOND
-        );
+    for prompt in ["system", "general"] {
+        assert_eq!(restored.slots.get(prompt, "conventions")[0].content, SECOND);
     }
     let (_, unchanged) =
         fixture.prepare(&instructions, &prompt_slots, true, ContextPolicy::Admission);
@@ -622,10 +622,7 @@ fn prompt_absence_is_frozen_distinct_from_empty_and_reloadable(
     assert!(changed.notice);
     assert_eq!(effective.slots.sources()[0].content.as_deref(), recorded);
     assert_eq!(
-        effective
-            .slots
-            .get(PromptId::System, Slot::Conventions)
-            .len(),
+        effective.slots.get("system", "conventions").len(),
         usize::from(recorded.is_some())
     );
     fixture.commit(changed);
@@ -672,6 +669,47 @@ fn incomplete_collection_preserves_all_prompt_sources(policy: ContextPolicy) {
     assert_eq!(sources[0].content.as_deref(), Some(FIRST));
     fixture.commit(update);
     assert_eq!(fixture.read().slots.sources().len(), 1);
+}
+
+/// A hint that never answered keeps what was recorded for it, and
+/// nothing else waits for it: an admission does not take it as gone, and
+/// a reload takes every other source as it is now.
+#[test_case(ContextPolicy::Admission; "admission")]
+#[test_case(ContextPolicy::Reload; "reload")]
+fn an_unanswered_hint_keeps_only_its_own_record(policy: ContextPolicy) {
+    let fixture = Fixture::new();
+    let (_, update) = fixture.prepare(
+        &Instructions::default(),
+        &slots(&[("first", Some(FIRST)), ("second", Some(SECOND))]),
+        true,
+        ContextPolicy::Admission,
+    );
+    fixture.commit(update);
+    let mut live = slots(&[("second", Some(CHANGED))]);
+    live.mark_unanswered(PromptSource {
+        template: Arc::from("system"),
+        slot: Arc::from("conventions"),
+        plugin: Arc::from(PLUGIN),
+        name: "first".into(),
+        content: None,
+    });
+    let reload = matches!(policy, ContextPolicy::Reload);
+    let (effective, update) = fixture.prepare(&Instructions::default(), &live, true, policy);
+    assert_eq!(update.notice, !reload);
+    let contents: BTreeMap<_, _> = effective
+        .slots
+        .sources()
+        .iter()
+        .map(|source| (source.name.to_string(), source.content.clone()))
+        .collect();
+    let second = if reload { CHANGED } else { SECOND };
+    assert_eq!(
+        contents,
+        BTreeMap::from([
+            ("first".to_string(), Some(FIRST.to_string())),
+            ("second".to_string(), Some(second.to_string())),
+        ])
+    );
 }
 
 #[test]
@@ -851,8 +889,8 @@ fn prompt_order_is_compared_per_bucket_and_retains_named_identity() {
     let fixture = Fixture::new();
     let mut initial = slots(&[("first", Some(FIRST)), ("second", Some(SECOND))]);
     initial.observe(PromptSource {
-        prompt: PromptId::General,
-        slot: Slot::Tone,
+        template: Arc::from("general"),
+        slot: Arc::from("tone"),
         plugin: Arc::from(PLUGIN),
         name: "default".into(),
         content: Some(SECOND.into()),
@@ -866,8 +904,8 @@ fn prompt_order_is_compared_per_bucket_and_retains_named_identity() {
     fixture.commit(update);
     let mut with_new_bucket = initial.clone();
     with_new_bucket.observe(PromptSource {
-        prompt: PromptId::System,
-        slot: Slot::Identity,
+        template: Arc::from("system"),
+        slot: Arc::from("identity"),
         plugin: Arc::from(PLUGIN),
         name: "default".into(),
         content: Some(THIRD.into()),
@@ -884,7 +922,7 @@ fn prompt_order_is_compared_per_bucket_and_retains_named_identity() {
     }
     let mut reversed = slots(&[("second", Some(SECOND)), ("first", Some(FIRST))]);
     for source in with_new_bucket.sources() {
-        if source.slot != Slot::Conventions {
+        if &*source.slot != "conventions" {
             reversed.observe(source.clone());
         }
     }
@@ -899,7 +937,7 @@ fn prompt_order_is_compared_per_bucket_and_retains_named_identity() {
         .slots
         .sources()
         .iter()
-        .filter(|source| source.slot == Slot::Conventions)
+        .filter(|source| &*source.slot == "conventions")
         .collect();
     assert_eq!(conventions[0].name.as_ref(), "first");
     assert_eq!(conventions[1].name.as_ref(), "second");
@@ -1011,4 +1049,137 @@ fn notice_is_an_unscoped_root_post_and_silent_updates_emit_nothing() {
     assert_eq!(post.level, PostLevel::Warn);
     assert!(post.agent.is_none());
     assert!(rx.try_recv().is_err());
+}
+
+fn system_prompt(context: &RootContext) -> String {
+    context.slots.assemble_default("", &Vars::new())
+}
+
+fn edited_template() -> ResolvedSlots {
+    let mut slots = ResolvedSlots::default();
+    let mut template = test_template();
+    template.text = format!("{EDITED_TEMPLATE_LINE}\n{}", template.text);
+    slots.add_template(
+        Arc::from(TEST_TEMPLATE),
+        TemplateEntry {
+            plugin: Arc::from(TEST_PLUGIN),
+            template: Arc::new(template),
+        },
+        true,
+    );
+    slots
+}
+
+#[test]
+fn recorded_template_outlives_its_plugin_until_reload() {
+    let fixture = Fixture::new();
+    let live = with_test_template();
+    let (started, update) = fixture.prepare(
+        &Instructions::default(),
+        &live,
+        true,
+        ContextPolicy::Admission,
+    );
+    let prompt = system_prompt(&started);
+    assert!(!prompt.is_empty());
+    fixture.commit(update);
+
+    let gone = ResolvedSlots::default();
+    let (resumed, update) = fixture.prepare(
+        &Instructions::default(),
+        &gone,
+        true,
+        ContextPolicy::Admission,
+    );
+    assert!(update.notice);
+    assert_eq!(resumed.slots.default_template(), Some(TEST_TEMPLATE));
+    assert_eq!(system_prompt(&resumed), prompt);
+    fixture.commit(update);
+    assert_eq!(system_prompt(&fixture.read()), prompt);
+
+    let (reloaded, update) =
+        fixture.prepare(&Instructions::default(), &gone, true, ContextPolicy::Reload);
+    assert_eq!(reloaded.slots.default_template(), None);
+    assert!(system_prompt(&reloaded).is_empty());
+    fixture.commit(update);
+}
+
+#[test]
+fn edited_template_waits_for_reload() {
+    let fixture = Fixture::new();
+    let (started, update) = fixture.prepare(
+        &Instructions::default(),
+        &with_test_template(),
+        true,
+        ContextPolicy::Admission,
+    );
+    let prompt = system_prompt(&started);
+    fixture.commit(update);
+
+    let (kept, update) = fixture.prepare(
+        &Instructions::default(),
+        &edited_template(),
+        true,
+        ContextPolicy::Admission,
+    );
+    assert!(update.notice);
+    assert_eq!(system_prompt(&kept), prompt);
+    fixture.commit(update);
+
+    let (reloaded, _) = fixture.prepare(
+        &Instructions::default(),
+        &edited_template(),
+        true,
+        ContextPolicy::Reload,
+    );
+    assert!(system_prompt(&reloaded).starts_with(EDITED_TEMPLATE_LINE));
+}
+
+#[test]
+fn session_saved_before_templates_takes_the_current_default() {
+    let fixture = Fixture::new();
+    let (_, update) = fixture.prepare(
+        &Instructions::default(),
+        &slots(&[(FIRST, Some(SECOND))]),
+        true,
+        ContextPolicy::Admission,
+    );
+    fixture.commit(update);
+    assert_eq!(fixture.read().slots.default_template(), None);
+
+    let mut current = with_test_template();
+    current.insert(
+        TEST_TEMPLATE,
+        "conventions",
+        SlotEntry {
+            plugin: Arc::from(PLUGIN),
+            name: FIRST.into(),
+            content: SECOND.into(),
+        },
+    );
+    let (resumed, update) = fixture.prepare(
+        &Instructions::default(),
+        &current,
+        true,
+        ContextPolicy::Admission,
+    );
+    assert!(!update.notice);
+    assert_eq!(resumed.slots.default_template(), Some(TEST_TEMPLATE));
+    assert!(system_prompt(&resumed).contains(SECOND));
+}
+
+#[test]
+fn texts_come_from_the_live_plugins() {
+    let fixture = Fixture::new();
+    let mut live = with_test_template();
+    live.set_text(TextId::Environment, Arc::from(SECOND));
+    let (effective, update) = fixture.prepare(
+        &Instructions::default(),
+        &live,
+        true,
+        ContextPolicy::Admission,
+    );
+    assert_eq!(effective.slots.text(TextId::Environment), Some(SECOND));
+    fixture.commit(update);
+    assert_eq!(fixture.read().slots.text(TextId::Environment), None);
 }

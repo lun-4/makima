@@ -158,6 +158,15 @@ const Entry = memo(function Entry(props: { thread: string; at: number; item: Exc
       </details>
     );
   }
+  if ("system_note" in item) {
+    const [first, ...rest] = item.system_note.text.split("\n");
+    return (
+      <details className="system-note">
+        <summary>{first}</summary>
+        <div className="pre">{rest.join("\n").trim()}</div>
+      </details>
+    );
+  }
   // The page does not ask for them.
   if ("milestone" in item) return null;
   const { text, is_error } = item.note;

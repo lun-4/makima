@@ -169,7 +169,9 @@ impl Plugins {
         .unwrap();
         host.load_builtins(&makima_config::PluginsConfig {
             enabled: true,
-            names: [BATCH, "task", "read", "edit"].map(str::to_owned).into(),
+            names: [BATCH, "task", "read", "edit", "prompts"]
+                .map(str::to_owned)
+                .into(),
             opts: Default::default(),
         })
         .unwrap();

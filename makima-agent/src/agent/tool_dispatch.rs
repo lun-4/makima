@@ -212,6 +212,10 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     if let Some(reason) = ctx.tool_abort.get() {
         return rejected(ctx, name, reason.clone());
     }
+    if let Some(refusal) = ctx.withheld_refusal(name) {
+        debug!(tool = %name, "call to a withheld tool refused");
+        return rejected(ctx, name, refusal);
+    }
     let unavailable = matches!(resolved.route, Route::Unknown);
     let denied = if unavailable {
         None
@@ -333,7 +337,12 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
                 (left, right) => left.or(right),
             };
             *text = opts
-                .apply(mem::take(text), ctx.offload.clone(), Some(cancel))
+                .apply(
+                    mem::take(text),
+                    ctx.offload.clone(),
+                    ctx.saved_output_advice(),
+                    Some(cancel),
+                )
                 .await;
         }
     }
@@ -350,7 +359,14 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
             lines_clipped: false,
             limits: OutputLimits::from_config(&ctx.config),
         };
-        let limited = opts.apply(text, Some(store), Some(&ctx.cancel)).await;
+        let limited = opts
+            .apply(
+                text,
+                Some(store),
+                ctx.saved_output_advice(),
+                Some(&ctx.cancel),
+            )
+            .await;
         done.output = ToolOutput::Plain(limited.into());
     }
     if let Some(path) = ctx.mode.plan_path().filter(|path| done.wrote_to(path))
@@ -777,16 +793,28 @@ fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
 
 pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
     let resolved = resolve(ctx, name);
-    let Some(mode) = ctx.mode_def.as_ref() else {
-        return false;
-    };
-    if mode
-        .tools
-        .as_ref()
-        .is_some_and(|names| !lists_tool(names, &resolved))
-    {
-        return false;
-    }
+    in_mode(ctx, &resolved) && offered(ctx, &resolved)
+}
+
+/// Whether {name} could be advertised in a mode that allows every tool.
+pub(crate) fn offered_in_any_mode(ctx: &ToolContext, name: &str) -> bool {
+    offered(ctx, &resolve(ctx, name))
+}
+
+/// Whether the current mode allows {name}.
+pub(crate) fn mode_allows(ctx: &ToolContext, name: &str) -> bool {
+    in_mode(ctx, &resolve(ctx, name))
+}
+
+fn in_mode(ctx: &ToolContext, resolved: &Resolved<'_>) -> bool {
+    ctx.mode_def.as_ref().is_some_and(|mode| {
+        mode.tools
+            .as_ref()
+            .is_none_or(|names| lists_tool(names, resolved))
+    })
+}
+
+fn offered(ctx: &ToolContext, resolved: &Resolved<'_>) -> bool {
     let available = match &resolved.route {
         Route::Native(entry) => {
             entry.tool.audience().contains(ctx.audience)
@@ -798,7 +826,7 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
         Route::ToolSearch(_) => ctx.tool_filter.matches_mcp(TOOL_SEARCH_TOOL_NAME),
         Route::Unknown => false,
     };
-    available && binding_matches(&resolved, ctx)
+    available && binding_matches(resolved, ctx)
 }
 
 fn authorize_mode(resolved: &Resolved<'_>, ctx: &ToolContext) -> Result<(), String> {

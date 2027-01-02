@@ -8,7 +8,7 @@ group = "Guides"
 # Writing makima plugins
 
 Makima plugins are plain Lua files (Luau) that run inside makima. A plugin can
-register tools the LLM calls, slash commands, keymaps, prompt hints, and
+register tools the LLM calls, slash commands, keymaps, prompts, and
 custom UI. Everything lives under the global `makima` table. The full API
 reference is at the end of this document.
 
@@ -148,6 +148,51 @@ UI agent actions keep the target selected when the action starts. `makima.sessio
 Print, SDK and ACP roots are managed agents in the same graph as the TUI, so every `Agent` operation, including child spawn, works the same way there. Root model, mode and working-directory changes go through the session coordinator in all three. SDK and ACP persist them with the session; print applies them and saves nothing. Concurrent ACP root prompts are rejected.
 
 The [Lua API reference](/docs/lua-api/) defines the method signatures and returned fields. The Context concepts page describes model context windows, not Lua invocation authority.
+
+## Prompts
+
+Every word that tells an agent how to work comes from a plugin. The bundled
+`prompts` plugin registers three templates: `system` for the root agent, and
+`research` and `general` for subagents. A template is text with `{{slot}}`
+markers, and `{{instructions}}` where the project instructions go.
+
+Add to a slot of the templates that have it:
+
+```lua
+makima.api.register_prompt_hint({ slot = "tool_usage", content = "- Prefer **rg** over grep." })
+makima.api.set_prompt({ slot = "tone", content = "- Answer in one short paragraph." })
+```
+
+A `many` slot takes every hint, a `single` slot takes the last `set_prompt`.
+A hint may come before the template it is for: makima matches them when it
+builds a prompt, and logs a hint that names a template without its slot.
+
+Bring your own template, and make it the root agent's:
+
+```lua
+makima.api.register_prompt_template({
+  name = "reviewer",
+  default = true,
+  text = "You review code and never change it.\n\n# Tools\n{{tool_usage}}\n{{instructions}}",
+  slots = { { name = "tool_usage", kind = "many" } },
+})
+```
+
+Your default wins over the bundled one. A subagent gets a template by name
+with `makima.agent.system_prompt(ctx, { prompt_id = "reviewer" })`. A name
+that another plugin holds is an error, and a template goes away with its
+plugin.
+
+A session keeps the text of its templates. When you edit or remove one, a
+session that started with it keeps the old text until `/reload-context`. If
+no default template is left because a plugin failed to load, makima shows the
+error and starts no turn: the agent would work without its instructions.
+
+The host also sends a few short texts at moments it picks itself, such as the
+environment before the project instructions. Plugins give them with
+`makima.api.register_prompt_text`, and where one is missing makima sends
+nothing. [`makima prompt`](/docs/cli/#makima-prompt) shows a prompt as the
+agent gets it.
 
 ## A complete real example
 

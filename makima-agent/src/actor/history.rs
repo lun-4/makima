@@ -1,5 +1,5 @@
 use crate::cancel::CancelToken;
-use crate::journal::JournalError;
+use crate::journal::{JournalChange, JournalError};
 use crate::types::TurnId;
 use crate::{AgentError, History, HistorySnapshot};
 use async_lock::RwLockReadGuardArc;
@@ -69,6 +69,10 @@ impl<'a> ActorHistory<'a> {
         let mut batch = self.input_batch().await;
         batch.push(message);
         Ok(())
+    }
+
+    pub(crate) fn record_changes(&mut self, changes: Vec<JournalChange>) {
+        self.history.record_changes(changes);
     }
 
     pub fn push_observation(&mut self, message: Message) -> Result<(), HistoryMutationError> {

@@ -1,5 +1,6 @@
 use super::*;
-use crate::support::BUNDLE;
+use crate::support::{BUNDLE, GENERAL_TEMPLATE, TOOL_USAGE_SLOT, load_prompts};
+use makima_lua::test_support::UNKNOWN_PROMPT_TEMPLATE;
 
 const SESSION_PLUGIN: &str = r#"
 makima.api.register_tool({
@@ -33,6 +34,11 @@ const ARRAY_SCHEMA: &str = r#"{
     properties = { edits = { type = "array", items = { type = "integer" } } },
     required = { "edits" },
 }"#;
+
+const REVIEWER: &str = "reviewer";
+const REVIEWER_HINT: &str = "Run the linter first.";
+const REVIEWER_PROMPT: &str = "You review code.\nRun the linter first.";
+const UNKNOWN_TEMPLATE: &str = "nope";
 
 const FINISH_CALLED_TWICE_ERR: &str = "ctx:finish() already called";
 
@@ -277,6 +283,8 @@ fn system_prompt_uses_admitted_instructions(
     const LIVE_SLOT: &str = "live prompt contribution must not leak";
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    load_prompts(&host);
+    let templates = host.event_handle().collect_prompt_slots();
     host.load_source(
         TOOL,
         &format!(
@@ -301,10 +309,10 @@ fn system_prompt_uses_admitted_instructions(
     let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.cwd = dir.path().to_path_buf();
     let slots = |content: &str| {
-        let mut slots = ResolvedSlots::default();
+        let mut slots = templates.clone();
         slots.insert(
-            PromptId::General,
-            Slot::ToolUsage,
+            GENERAL_TEMPLATE,
+            TOOL_USAGE_SLOT,
             SlotEntry {
                 plugin: TOOL.into(),
                 name: "default".into(),
@@ -328,13 +336,53 @@ fn system_prompt_uses_admitted_instructions(
     match expected {
         Some(expected) => {
             let vars = env_vars_for(&ctx.cwd);
-            let prompt =
-                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected, &vars);
+            let prompt = recorded_slots
+                .assemble(GENERAL_TEMPLATE, expected, &vars)
+                .unwrap();
             assert_eq!(output, vars.apply(&prompt));
             assert!(!output.contains(DISK));
             assert!(!output.contains(LIVE_SLOT));
         }
         None => assert_eq!(output, UNAVAILABLE),
+    }
+}
+
+#[test_case::test_case(REVIEWER, Some(REVIEWER_PROMPT); "template_of_a_user_plugin")]
+#[test_case::test_case(UNKNOWN_TEMPLATE, None; "unknown_template")]
+fn system_prompt_assembles_any_registered_template(template: &str, expected: Option<&str>) {
+    const TOOL: &str = "template_prompt_probe";
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    load_prompts(&host);
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+            makima.api.register_prompt_template({{
+                name = {REVIEWER:?},
+                text = "You review code.\n{{{{checks}}}}\n{{{{instructions}}}}",
+                slots = {{ {{ name = "checks", kind = "many" }} }},
+            }})
+            makima.api.register_prompt_hint({{ slot = "checks", content = {REVIEWER_HINT:?} }})
+            makima.api.register_tool({{
+                name = {TOOL:?}, description = "template prompt probe",
+                schema = {MINIMAL_SCHEMA}, audiences = {{ "main" }},
+                handler = function(_, ctx)
+                    local prompt, err = makima.agent.system_prompt(ctx, {{ prompt_id = {template:?} }})
+                    return prompt or err
+                end,
+            }})
+        "#
+        ),
+    )
+    .unwrap();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
+    ctx.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
+
+    let output = exec_with_ctx(&reg, TOOL, json!({}), &ctx).unwrap();
+    match expected {
+        Some(expected) => assert_eq!(output, expected),
+        None => assert_eq!(output, format!("{UNKNOWN_PROMPT_TEMPLATE}: {template}")),
     }
 }
 

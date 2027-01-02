@@ -38,7 +38,7 @@ pub const MAX_OFFLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
 pub const OFFLOAD_FOOTER_PREFIX: &str = "[output truncated: ";
 pub const OFFLOAD_LOG_CUT_PREFIX: &str = "[output log cut after ";
 const CLIPPED_NOTE: &str = "; saved search results also contain clipped lines";
-pub const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
+const ADVICE_SEPARATOR: &str = "; ";
 const READ_UNSUPPORTED: &str = "secure offload reads are unsupported by this backend";
 const READ_CLOSED: &str = "the session's offload store is closed";
 const READ_NOT_REGULAR: &str = "offload artifact must be a regular file";
@@ -718,21 +718,24 @@ impl OutputLimitOptions {
 
     /// Saves `body` and cuts it to the limits. The saving ends at the deadline,
     /// or when `cancel` fires. What the tool printed is then cut all the same
-    /// and says why it is not saved.
+    /// and says why it is not saved. The footer of a saved output ends with
+    /// {advice} (`TextId::SavedOutput`) when a plugin gave it.
     pub async fn apply(
         self,
         body: String,
         store: Option<Arc<OffloadStore>>,
+        advice: Option<&str>,
         cancel: Option<&CancelToken>,
     ) -> String {
         let deadline = self.deadline;
         let has_store = store.is_some();
+        let advice = store.as_ref().and(advice).map(str::to_owned);
         let output = Arc::new((self, body));
         let save = async {
             let output = Arc::clone(&output);
             smol::unblock(move || {
                 let (opts, body) = &*output;
-                limit_output(body, &opts.borrowed(), store.as_deref())
+                limit_output(body, &opts.borrowed(advice.as_deref()), store.as_deref())
             })
             .await
         };
@@ -755,7 +758,7 @@ impl OutputLimitOptions {
         };
         saved.unwrap_or_else(|reason| {
             let (opts, body) = &*output;
-            limit_with(body, &opts.borrowed(), |body| {
+            limit_with(body, &opts.borrowed(None), |body| {
                 has_store.then(|| {
                     warn!(%reason, bytes = body.len(), "tool output not offloaded in time");
                     Err(reason)
@@ -764,9 +767,10 @@ impl OutputLimitOptions {
         })
     }
 
-    fn borrowed(&self) -> LimitOpts<'_> {
+    fn borrowed<'a>(&'a self, advice: Option<&'a str>) -> LimitOpts<'a> {
         LimitOpts {
             trailer: self.trailer.as_deref(),
+            advice,
             shape: self.shape,
             lines_clipped: self.lines_clipped,
             limits: self.limits.clone(),
@@ -820,6 +824,7 @@ impl OutputLimits {
         }
         let opts = LimitOpts {
             trailer: None,
+            advice: None,
             shape: PreviewShape::Head,
             lines_clipped: false,
             limits: self.clone(),
@@ -832,6 +837,8 @@ impl OutputLimits {
 #[derive(Debug, Clone)]
 pub struct LimitOpts<'a> {
     pub trailer: Option<&'a str>,
+    /// How to look into the saved output, at the end of its footer.
+    pub advice: Option<&'a str>,
     pub shape: PreviewShape,
     /// The tool clips long lines before this point, so the saved file holds
     /// them clipped too, and the footer must say so.
@@ -925,8 +932,12 @@ fn footer(saved: &Saved, path: &Path, opts: &LimitOpts) -> String {
         String::new()
     };
     let clipped = if opts.lines_clipped { CLIPPED_NOTE } else { "" };
+    let (separator, advice) = match opts.advice {
+        Some(advice) => (ADVICE_SEPARATOR, advice),
+        None => ("", ""),
+    };
     format!(
-        "{OFFLOAD_FOOTER_PREFIX}{} bytes saved to {}{discarded}; {INSPECTION_ADVICE}{clipped}]",
+        "{OFFLOAD_FOOTER_PREFIX}{} bytes saved to {}{discarded}{separator}{advice}{clipped}]",
         saved.saved_bytes,
         path.display(),
     )
@@ -1047,11 +1058,12 @@ mod tests {
     #[cfg(unix)]
     use super::DiskBackend;
     use super::{
-        CLIPPED_NOTE, INSPECTION_ADVICE, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
+        ADVICE_SEPARATOR, CLIPPED_NOTE, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
         MAX_OFFLOAD_SESSION_BYTES, OFFLOAD_FOOTER_PREFIX, OFFLOAD_LOG_CUT_PREFIX, OffloadBackend,
         OffloadError, OffloadStore, OutputLimitOptions, OutputLimits, PreviewShape, READ_CLOSED,
         READ_TOO_LARGE, READ_UNSUPPORTED, char_floor, cut_line, limit_output, line_count,
     };
+    use crate::prompt::test_support::SAVED_OUTPUT_TEXT;
     use crate::tools::FILE_TRUNCATED_MARKER;
     use crate::tools::truncation::LINE_CUT_PREFIX;
     use crate::tools::truncation::truncate_file;
@@ -1212,6 +1224,7 @@ mod tests {
     fn opts(shape: PreviewShape, max_lines: usize, max_bytes: usize) -> LimitOpts<'static> {
         LimitOpts {
             trailer: None,
+            advice: Some(SAVED_OUTPUT_TEXT),
             shape,
             lines_clipped: false,
             limits: OutputLimits {
@@ -1284,7 +1297,7 @@ mod tests {
         body = body.replace(TRAILER, REDACTED_TRAILER);
         options.recover_filtered_trailer(&mut body);
         assert!(options.trailer.is_none());
-        let output = smol::block_on(options.apply(body, None, None));
+        let output = smol::block_on(options.apply(body, None, None, None));
         assert_eq!(output, format!("{TEST_BODY}\n{REDACTED_TRAILER}"));
     }
 
@@ -1365,15 +1378,26 @@ mod tests {
         within_limits(&output, &options);
     }
 
-    #[test]
-    fn zero_budget_keeps_offload_metadata_without_preview() {
+    #[test_case(Some(SAVED_OUTPUT_TEXT) ; "with_advice")]
+    #[test_case(None ; "without_advice")]
+    fn zero_budget_keeps_offload_metadata_without_preview(advice: Option<&str>) {
         let (_, store) = memory_store(0);
         let body = numbered(20);
-        let output = limit_output(&body, &opts(PreviewShape::Head, 0, 0), Some(&store));
+        let options = LimitOpts {
+            advice,
+            ..opts(PreviewShape::Head, 0, 0)
+        };
+        let output = limit_output(&body, &options, Some(&store));
         let saved = format!("{OFFLOAD_FOOTER_PREFIX}{} bytes saved to ", body.len());
         assert!(output.starts_with(&saved), "{output}");
-        assert!(
-            output.ends_with(&format!("; {INSPECTION_ADVICE}]")),
+        let end = advice.map_or_else(
+            || "]".to_owned(),
+            |advice| format!("{ADVICE_SEPARATOR}{advice}]"),
+        );
+        assert!(output.ends_with(&end), "{output}");
+        assert_eq!(
+            output.contains(ADVICE_SEPARATOR),
+            advice.is_some(),
             "{output}"
         );
         assert_eq!(line_count(&output), 1, "{output}");

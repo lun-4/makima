@@ -265,7 +265,7 @@ fn public_agent_model_change_controls_next_request_without_losing_history() {
 
 #[test_case::test_case(Some(SYSTEM); "custom_system")]
 #[test_case::test_case(None; "empty_custom_system")]
-fn public_child_mode_changes_provider_system_after_queued_turns(custom: Option<&str>) {
+fn public_child_mode_change_reaches_the_model_after_queued_turns(custom: Option<&str>) {
     const OWNER: &str = "pr160_mode_system";
     const COMMAND: &str = "/pr160_mode_system";
     const OLD_MODE: &str = "pr160_old_mode";
@@ -323,19 +323,26 @@ fn public_child_mode_changes_provider_system_after_queued_turns(custom: Option<&
             }})
         "#)).unwrap();
         let command = run_command(&fixture._host.command_registry(), COMMAND, 0, None);
-        for (prompt, reply) in [
-            (OLD_PROMPT, FIRST_REPLY),
-            (OLD_PROMPT, SECOND_REPLY),
-            (NEW_PROMPT, FIRST_REPLY),
+        let expected = custom.map_or_else(
+            || OLD_PROMPT.to_owned(),
+            |system| format!("{OLD_PROMPT}\n\n{system}"),
+        );
+        for (noted, reply) in [
+            (false, FIRST_REPLY),
+            (false, SECOND_REPLY),
+            (true, FIRST_REPLY),
         ] {
             let request =
                 request_with_command_diagnostics(&fixture.requests, &command, "child mode request")
                     .await;
-            let expected = custom.map_or_else(
-                || prompt.to_owned(),
-                |system| format!("{prompt}\n\n{system}"),
-            );
             assert_eq!(request.system, format!("{expected}\n\n{MODEL_IDENTITY}"));
+            let told = request.messages.iter().any(|message| {
+                message.is_system_note()
+                    && message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains(NEW_PROMPT))
+            });
+            assert_eq!(told, noted);
             request.reply.send(support::canned_reply(reply)).unwrap();
         }
         assert_eq!(

@@ -1,16 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use makima_agent::cancel::CancelToken;
-use makima_agent::prompt::{PromptId, Slot};
+use makima_agent::prompt::SlotKind;
 use makima_agent::tools::hook::{Authority, HookStage, Layers};
 use makima_agent::{AgentId, AgentRef};
 use mlua::RegistryKey;
 
 use serde_json::Value;
 
+use crate::api::registry::PluginRegistry;
 use crate::api::util::ctx::LuaCtx;
 use crate::error::PluginError;
 
@@ -103,13 +104,32 @@ impl HintContent {
 }
 
 pub(crate) struct PromptHintRegistration {
-    pub(crate) prompts: Option<Vec<PromptId>>,
-    pub(crate) slot: Slot,
+    /// The templates it is for; all that declare its slot when `None`.
+    pub(crate) prompts: Option<Vec<Arc<str>>>,
+    pub(crate) slot: Arc<str>,
+    /// `many` from `register_prompt_hint`, `single` from `set_prompt`.
+    pub(crate) kind: SlotKind,
     pub(crate) name: Arc<str>,
     pub(crate) content: HintContent,
 }
 
 pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistration>>;
+
+/// The plugin, slot and name of a prompt hint.
+pub(crate) type HintKey = (Arc<str>, Arc<str>, Arc<str>);
+
+/// What each hint callback last answered, so one that fails keeps giving it.
+/// A plugin that unloads or registers its hints anew starts without any.
+#[derive(Default)]
+pub(crate) struct LastHintAnswers(HashMap<HintKey, Option<String>>);
+
+impl PluginRegistry for LastHintAnswers {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.0.retain(|(owner, _, _), _| **owner != *plugin);
+    }
+}
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {

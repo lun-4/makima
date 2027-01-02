@@ -64,6 +64,30 @@ Run `/reload-context` from any agent to reload the session's recorded context. T
 
 Context reload is part of recorded session state. See [Persistence and resume](/docs/agent-work/#persistence-and-resume).
 
+## A fixed request prefix
+
+Providers cache the start of a request and charge much less for it the next time. So each agent sends its system prompt and its tool list byte for byte as it first sent them, turn after turn. When something they were built from changes, the model hears about it in the conversation instead, as a note that starts with `[system]`:
+
+```
+[system] These values changed since your system prompt was written. ...
+
+date: 2027-01-03
+cwd: /home/you/repo/api
+```
+
+A note names only what changed, at its latest value: the date, the working directory after `/cd`, the mode and its prompt, a model of the same provider, the text of an instruction file, the prompt template and what each of its slots holds. It comes right before your next message, and a value that an older note changed is told again when the prompt was built anew. The TUI shows it as one dim folded row. The `prompts` plugin words its first line (`changed_values`).
+
+The prompt and the tools are built anew at a few points, where the cache is lost anyway:
+
+| When | Why |
+|------|-----|
+| `/reload-context` and `/reload` | you asked for the current prompt and tools |
+| compaction | the conversation starts over from a summary |
+| opening a saved session | the cache is long gone |
+| a model of another provider | that provider never saw the prompt |
+
+A tool that leaves the session stays in the list until then, and a call to it is refused with a short reason. When it was an MCP tool whose server went away, the reason says it is not available right now, as the server may come back. A new tool, or a tool whose schema changed, waits for `/reload-context`, and Makima tells you so once. The list holds the tools of every [mode](/docs/modes/): one that the current mode leaves out is refused, as not available in this mode, and works again with the mode. After a rebuild a note tells the model which tools came and went. Two kinds of tools join at once, after the recorded ones: MCP tools, whose servers connect and whose tools `tool_search` loads while you work, and tools a plugin attaches to the agent. Each subagent keeps its own prompt and tools the same way, from its first request.
+
 ## Four places to put knowledge
 
 All four end up in context, but at different times and prices:

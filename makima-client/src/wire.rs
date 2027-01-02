@@ -234,15 +234,14 @@ record! {
         pub(crate) display_text: Option<String>,
         pub(crate) kind: Option<String>,
         /// Of an observation, the turn that it tells of.
-        pub(crate) source = "observation_source": Option<ToldTurn>,
+        pub(crate) source = "observation_source": Option<Source>,
     }
 }
 
-record! {
+tagged! {
     #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct ToldTurn {
-        pub(crate) agent = "agent_id": String,
-        pub(crate) turn = "turn_id": String,
+    pub(crate) enum Source by "kind" {
+        "child_result" => ChildResult { agent = "agent_id": String, turn = "turn_id": String },
     }
 }
 

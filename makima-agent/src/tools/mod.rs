@@ -26,10 +26,10 @@ pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
 pub use names::{
     BASH_TOOL_NAME, BATCH_TOOL_NAME, BUILTIN_TOOLS, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME,
-    EFFICIENT_TOOLS, GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME,
-    QUESTION_TOOL_NAME, READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME,
-    VIEW_IMAGE_TOOL_NAME, WRITE_TOOL_NAME, canonical_tool_name, capability_exclusions,
-    is_builtin_tool, is_file_write_tool,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
+    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
+    WRITE_TOOL_NAME, canonical_tool_name, capability_exclusions, is_builtin_tool,
+    is_file_write_tool,
 };
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,
@@ -52,6 +52,9 @@ use humantime::format_duration;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+use crate::agent::prefix::{
+    AWAY_TOOL_REFUSAL, OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL, Withheld, WithheldTools,
+};
 pub use crate::calls::CallOrigin;
 use crate::calls::{CallRef, CallScope};
 use crate::cancel::{CancelMap, CancelToken};
@@ -62,6 +65,7 @@ use crate::mcp::{
 };
 use crate::paths;
 use crate::permissions::PermissionManager;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::AnswerRouter;
 use crate::{AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, TurnId};
 use makima_config::ToolOutputLines;
@@ -610,7 +614,7 @@ pub struct ToolContext {
     pub permissions: Arc<PermissionManager>,
     pub timeouts: makima_domain::Timeouts,
     pub file_tracker: Arc<FileReadTracker>,
-    pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
+    pub prompt_slots: Arc<ResolvedSlots>,
     pub root_context: Option<Arc<RootContext>>,
     pub modes: Arc<crate::ModeRegistry>,
     pub opts: ModelSettings,
@@ -644,9 +648,32 @@ pub struct ToolContext {
     pub(crate) tool_claim: Option<ToolClaim>,
     pub pre_tool_call: Option<hook::InstalledPreToolCallHook>,
     pub tool_abort: ToolAbort,
+    /// Tools the agent's recorded tool list still names that do not run,
+    /// each with why. A call to one is refused before it runs.
+    pub withheld_tools: Arc<WithheldTools>,
 }
 
 impl ToolContext {
+    /// How to look into an output that was saved because it was too long, as
+    /// a plugin words it.
+    pub fn saved_output_advice(&self) -> Option<&str> {
+        self.prompt_slots.text(TextId::SavedOutput)
+    }
+
+    /// Why a call to {name} does not run, when the recorded tool list names
+    /// it and it does not: the fact, then what a plugin advises.
+    pub(crate) fn withheld_refusal(&self, name: &str) -> Option<String> {
+        let (fact, advice) = match self.withheld_tools.get(name)? {
+            Withheld::Retired => (RETIRED_TOOL_REFUSAL, TextId::RetiredTool),
+            Withheld::OutsideMode => (OUTSIDE_MODE_REFUSAL, TextId::OutsideModeTool),
+            Withheld::Away => (AWAY_TOOL_REFUSAL, TextId::AwayTool),
+        };
+        Some(match self.prompt_slots.text(advice) {
+            Some(advice) => format!("{fact} {advice}"),
+            None => fact.to_owned(),
+        })
+    }
+
     /// What {call}, made from this context, runs in.
     pub fn for_child(&self, call: Arc<CallScope>) -> Self {
         Self {
@@ -845,7 +872,7 @@ fn modelless_ctx(
         permissions,
         timeouts: makima_domain::Timeouts::default(),
         file_tracker: Arc::new(FileReadTracker::new()),
-        prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
+        prompt_slots: Arc::new(ResolvedSlots::default()),
         root_context: None,
         modes,
         opts: ModelSettings::default(),
@@ -872,6 +899,7 @@ fn modelless_ctx(
         tool_claim: None,
         pre_tool_call: None,
         tool_abort: ToolAbort::default(),
+        withheld_tools: Arc::default(),
     }
 }
 

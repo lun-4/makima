@@ -188,6 +188,52 @@ const ALLOWED_RUST_BAR_LABELS: &[(&str, &str, &str)] = &[
     ),
 ];
 const BARS_PLUGIN: &str = "plugins/bars/init.lua";
+/// Plugins own every word that tells an agent how to work: the prompt
+/// templates and the texts the host sends to the model. Rust keeps their
+/// names (`makima-agent/src/prompt.rs`).
+const PROMPTS_PLUGIN: &str = "plugins/prompts/init.lua";
+const MODEL_TEXT_ROOTS: &[&str] = &[
+    "makima-agent/src",
+    "makima-lua/src",
+    "makima-acp/src",
+    "makima-ui/src",
+    "makima-client/src",
+    "src",
+];
+/// How a text speaks to the model, or the headings of the moved templates.
+const MODEL_INSTRUCTION_PHRASES: &[&str] = &[
+    "You are ",
+    "You must",
+    "You just",
+    "Your job",
+    "Your previous response",
+    "Please process",
+    "Continue with the next step",
+    "Continue from where",
+    "The user sent a new message",
+    "Reply with your complete final answer",
+    "inspect with read or grep",
+    "Most efficient tools",
+    "Do not call it again",
+    "Each replaces what the system prompt",
+    "# Model identity",
+    "# Tone and style",
+    "# Tool usage",
+];
+/// `(file, phrase, reason)`: a string with a phrase of
+/// [`MODEL_INSTRUCTION_PHRASES`] that is a fact about a host event.
+const ALLOWED_MODEL_TEXTS: &[(&str, &str, &str)] = &[(
+    "makima-agent/src/agent/tool_dispatch.rs",
+    "You are ",
+    "the refusal of a call the model repeated, which the host detects",
+)];
+/// `(file, reason)`: a string with `{{name}}` that is no prompt template.
+const ALLOWED_SLOT_MARKERS: &[(&str, &str)] = &[(
+    "makima-lua/src/docs_render.rs",
+    "format escapes in the guide of the generated Lua API reference",
+)];
+const SLOT_MARKER_OPEN: &str = "{{";
+const SLOT_MARKER_CLOSE: &str = "}}";
 /// Built-in provider ids, which Rust must not name: every provider is
 /// registered from Lua by `plugins/providers`.
 const PROVIDER_IDS: &[&str] = &[
@@ -727,6 +773,68 @@ fn rust_frontends_do_not_own_bar_presentation() {
             );
         }
     }
+}
+
+#[test]
+fn prompt_texts_live_in_plugins() {
+    assert!(
+        Path::new(PROMPTS_PLUGIN).is_file(),
+        "bundled prompts plugin is missing"
+    );
+    for source in production_sources(MODEL_TEXT_ROOTS).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.to_string_lossy();
+        let markers_allowed = ALLOWED_SLOT_MARKERS
+            .iter()
+            .any(|(file, _)| source.path == Path::new(file));
+        for value in &source.strings {
+            assert!(
+                markers_allowed || slot_marker(value).is_none(),
+                "{path} holds a prompt template (`{}`); register it from a plugin",
+                slot_marker(value).unwrap_or_default()
+            );
+            for phrase in MODEL_INSTRUCTION_PHRASES {
+                let allowed = ALLOWED_MODEL_TEXTS
+                    .iter()
+                    .any(|(file, allowed, _)| source.path == Path::new(file) && allowed == phrase);
+                assert!(
+                    allowed || !value.contains(phrase),
+                    "{path} tells the model how to work (`{phrase}`); give the text from a plugin"
+                );
+            }
+        }
+    }
+}
+
+#[test_case::test_case("before {{identity}} after", Some("{{identity}}") ; "marker")]
+#[test_case::test_case("Bearer ${{{var}}}", None ; "format_escape")]
+#[test_case::test_case("{{}} and {{Upper}}", None ; "no_slot_name")]
+#[test_case::test_case("{{{x}}} then {{tone}}", Some("{{tone}}") ; "marker_after_escape")]
+fn slot_markers_are_told_from_format_escapes(value: &str, expected: Option<&str>) {
+    assert_eq!(slot_marker(value), expected);
+}
+
+/// The first `{{name}}` in {value} that is not a brace escaped in a format
+/// string.
+fn slot_marker(value: &str) -> Option<&str> {
+    let mut rest = value;
+    let mut offset = 0;
+    while let Some(start) = rest.find(SLOT_MARKER_OPEN) {
+        let begin = offset + start;
+        let after = &value[begin + SLOT_MARKER_OPEN.len()..];
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+            .unwrap_or(after.len());
+        let escaped = value[..begin].ends_with('{')
+            || value[begin + SLOT_MARKER_OPEN.len() + name_len..]
+                .strip_prefix(SLOT_MARKER_CLOSE)
+                .is_some_and(|tail| tail.starts_with('}'));
+        if name_len > 0 && after[name_len..].starts_with(SLOT_MARKER_CLOSE) && !escaped {
+            return Some(&value[begin..begin + 2 * SLOT_MARKER_OPEN.len() + name_len]);
+        }
+        offset = begin + SLOT_MARKER_OPEN.len();
+        rest = &value[offset..];
+    }
+    None
 }
 
 #[test]

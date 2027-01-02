@@ -16,8 +16,8 @@ use self::segment::{Anchor, Segment, SegmentCache};
 use super::tool_display::{
     RenderCtx, RoleStyle, ToolLines, append_background_hint, append_right_info, assistant_style,
     build_instructions_lines, build_steps_line, build_tool_lines, done_style, error_style,
-    instructions_search_text, post_style, search_text_for, thinking_indicator, thinking_style,
-    truncate_to_header, user_style,
+    instructions_search_text, post_style, search_text_for, system_note_style, thinking_indicator,
+    thinking_style, truncate_to_header, user_style,
 };
 use super::{
     AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolStatus, code_view::SectionFlags,
@@ -2692,6 +2692,7 @@ fn message_style(role: &DisplayRole) -> RoleStyle {
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
         DisplayRole::Post(level) => post_style(*level),
+        DisplayRole::SystemNote => system_note_style(),
         DisplayRole::Tool(_) => unreachable!(),
     }
 }
@@ -2802,7 +2803,8 @@ fn build_message_lines(
         .then(|| references::stand_ins(text, &msg.references, chip_end))
         .flatten();
     let text = marked.as_ref().map_or(text, |(marked, _)| marked.as_str());
-    let mut lines = if msg.result_preview.is_some() {
+    let is_child_result = msg.result_preview.is_some() && msg.role == DisplayRole::Done;
+    let mut lines = if is_child_result {
         child_result_lines(text, msg.result_agent)
     } else if style.use_markdown {
         text_to_lines(

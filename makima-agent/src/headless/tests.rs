@@ -10,7 +10,12 @@ use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::agent::test_support::{Captured, MockProvider};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
-use crate::prompt::{PromptId, Slot, SlotEntry};
+use crate::prompt::test_support::{
+    TEST_PLUGIN, TEST_TEMPLATE, test_template, with_test_prompts, with_test_template,
+};
+use crate::prompt::{
+    FailedLoad, NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD, SlotEntry, TemplateEntry, TextId,
+};
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::session::{SessionEvent, SessionSubscription};
@@ -189,7 +194,7 @@ fn appended_text_is_a_section_of_its_own(replaced: Option<&str>) {
 
 #[test]
 fn fork_seed_uses_recorded_context_until_explicit_reload() {
-    use crate::prompt::{PromptId, Slot, SlotEntry};
+    use crate::prompt::SlotEntry;
 
     const INSTRUCTIONS_FILE: &str = "AGENTS.md";
     const ORIGINAL_INSTRUCTIONS: &str = "Keep the original fork instructions.";
@@ -215,10 +220,10 @@ fn fork_seed_uses_recorded_context_until_explicit_reload() {
             let slot_content = Arc::clone(&slot_content);
             move || {
                 let (sender, receiver) = flume::bounded(1);
-                let mut slots = ResolvedSlots::default();
+                let mut slots = with_test_template();
                 slots.insert(
-                    PromptId::System,
-                    Slot::Conventions,
+                    "system",
+                    "conventions",
                     SlotEntry {
                         plugin: Arc::from(SLOT_PLUGIN),
                         name: "default".into(),
@@ -353,11 +358,13 @@ fn fork_seed_includes_a_running_turn_only_when_live(live: bool) {
 }
 
 /// A fork sends the agent's last request header and extends its messages
-/// while the inputs are unchanged, and sends the current inputs, tools
-/// included, once they changed.
-#[test_case(false ; "reuses_the_agent_request")]
-#[test_case(true ; "uses_current_inputs_after_tools_changed")]
-fn fork_seed_follows_the_agent_request(tools_changed: bool) {
+/// while the agent keeps sending it, which it does with the tools it
+/// recorded when tools change, and sends the current inputs, tools
+/// included, once a rebuild point recorded them.
+#[test_case(false, false ; "reuses_the_agent_request")]
+#[test_case(true, false ; "keeps_the_recorded_tools_after_tools_changed")]
+#[test_case(true, true ; "uses_current_inputs_after_a_rebuild")]
+fn fork_seed_follows_the_agent_request(tools_changed: bool, rebuilt: bool) {
     const FIRST_PROBE: &str = "fork_probe_first";
     const SECOND_PROBE: &str = "fork_probe_second";
     smol::block_on(async {
@@ -389,18 +396,24 @@ fn fork_seed_follows_the_agent_request(tools_changed: bool) {
                 .unwrap();
         }
         let root = bounded(handle.initialized_root()).await.unwrap();
+        if rebuilt {
+            root.actor().unwrap().rebuild_prefix();
+        }
         let seed = bounded(root.manager().fork_seed(root.id(), true, None))
             .await
             .unwrap();
         let agent = bounded(received.recv_async()).await.unwrap();
         assert!(extract_tool_names(&agent.tools).contains(&FIRST_PROBE.to_owned()));
-        assert_eq!(seed.exact, !tools_changed);
+        assert_eq!(seed.exact, !rebuilt);
         assert_eq!(seed.inputs.model.id.to_string(), agent.model);
         assert_eq!(seed.inputs.model.clamp(seed.inputs.options), agent.options);
         assert!(seed.messages.starts_with(&agent.messages));
         assert_eq!(seed.messages.len(), agent.messages.len() + 1);
-        if tools_changed {
-            assert!(extract_tool_names(&seed.inputs.schemas).contains(&SECOND_PROBE.to_owned()));
+        assert_eq!(
+            extract_tool_names(&seed.inputs.schemas).contains(&SECOND_PROBE.to_owned()),
+            rebuilt
+        );
+        if rebuilt {
             assert_ne!(seed.inputs.schemas, agent.tools);
         } else {
             assert_eq!(seed.inputs.system, agent.system);
@@ -447,6 +460,14 @@ fn scripted_registry() -> Arc<ToolRegistry> {
     registry
 }
 
+fn test_prompt_slots() -> PromptSlotSource {
+    PromptSlotSource::new(|| {
+        let (sender, receiver) = flume::bounded(1);
+        sender.send(with_test_prompts()).unwrap();
+        receiver
+    })
+}
+
 pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
     InteractiveParams {
         model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
@@ -454,7 +475,7 @@ pub(crate) fn interactive_params(session_id: MakimaId, history: Vec<Message>) ->
         config: AgentConfig::default(),
         permissions_config: PermissionsConfig::default(),
         timeouts: Timeouts::default(),
-        prompt_slots: PromptSlotSource::default(),
+        prompt_slots: test_prompt_slots(),
         profile: FrontendProfile::default(),
         mcp_handle: None,
         initial_wd: PathBuf::from(TEST_CWD.as_str()),
@@ -696,6 +717,7 @@ fn turn_context(backend: &HeadlessBackend, policy: Option<EffectiveAgentConfig>)
         compactions: None,
         measurement: None,
         request_inputs: None,
+        prefix: Default::default(),
     }
 }
 
@@ -925,10 +947,11 @@ fn admitted_prompt_inputs_survive_cwd_change() {
         };
         let mut profile = FrontendProfile::tui(lines, CancelToken::none());
         profile.excluded_tools.push(QUESTION_TOOL_NAME);
-        let mut slots = ResolvedSlots::default();
+        let mut slots = with_test_template();
+        slots.set_text(TextId::Environment, Arc::from("{cwd}"));
         slots.insert(
-            PromptId::System,
-            Slot::Identity,
+            "system",
+            "identity",
             SlotEntry {
                 plugin: "test".into(),
                 name: "default".into(),
@@ -993,6 +1016,116 @@ fn admitted_prompt_inputs_survive_cwd_change() {
         }
         assert!(!system.contains(CHANGED_CWD));
     });
+}
+
+#[test_case(false; "template_plugin_failed")]
+#[test_case(true; "default_template_registered")]
+fn a_failed_template_plugin_refuses_a_turn_with_an_empty_prompt(registered: bool) {
+    const FAILED_PLUGIN: &str = "my_prompts";
+    const FAILED_ERROR: &str = "syntax error near 'end'";
+    smol::block_on(async {
+        let profile = FrontendProfile::tui(ToolOutputLines::default(), CancelToken::none());
+        let mut slots = if registered {
+            with_test_template()
+        } else {
+            ResolvedSlots::default()
+        };
+        slots.set_failed_loads(vec![FailedLoad {
+            plugin: Arc::from(FAILED_PLUGIN),
+            error: FAILED_ERROR.into(),
+        }]);
+        let options = HeadlessBackendOptions {
+            prompt_slots: PromptSlotSource::new(move || {
+                let (tx, rx) = flume::bounded(1);
+                tx.send(slots.clone()).unwrap();
+                rx
+            }),
+            ..Default::default()
+        };
+        let (mut backend, config, _events, requests) = tui_backend(profile, options);
+        let input = first_input();
+        let snapshot = backend.setup.snapshot(&input, Some(&config));
+        let mut context = turn_context(&backend, Some(config));
+        context.admission = Some(
+            backend.prepared_readiness().unwrap()(snapshot)
+                .await
+                .unwrap(),
+        );
+        let mut history = History::new(Vec::new());
+        let result = bounded(backend.run_turn(
+            ActorHistory::new(&mut history),
+            context,
+            input,
+            WorkKind::Turn,
+        ))
+        .await;
+        if registered {
+            assert!(matches!(
+                result,
+                BackendResult::EnteredRun(TurnOutcome::Completed { .. })
+            ));
+            assert!(!requests.try_recv().unwrap().system.is_empty());
+            return;
+        }
+        let BackendResult::EnteredRun(TurnOutcome::Failed { failure, .. }) = result else {
+            panic!("unexpected result: {result:?}");
+        };
+        assert!(
+            failure
+                .user_message
+                .starts_with(NO_DEFAULT_TEMPLATE_AFTER_FAILED_LOAD)
+        );
+        assert!(failure.user_message.contains(FAILED_PLUGIN));
+        assert!(failure.user_message.contains(FAILED_ERROR));
+        assert!(requests.is_empty());
+    });
+}
+
+/// The date, folder and platform are values of the system prompt only
+/// with the environment section or the default template that names them:
+/// a session whose prompts plugin is gone is told nothing of a folder its
+/// prompt never named.
+#[test_case(false, false; "without_the_environment_text")]
+#[test_case(true, false; "with_the_environment_text")]
+#[test_case(false, true; "named_by_the_template")]
+fn environment_values_are_framed_with_their_text(environment: bool, in_template: bool) {
+    const ENVIRONMENT_TEXT: &str = "- Working directory: {cwd}";
+    let prompt = SystemPrompt {
+        override_text: None,
+        append_text: None,
+        modes: Arc::new(ModeRegistry::builtin()),
+    };
+    let mut slots = with_test_template();
+    if environment {
+        slots.set_text(TextId::Environment, Arc::from(ENVIRONMENT_TEXT));
+    }
+    if in_template {
+        let mut template = test_template();
+        template.text.push_str(ENVIRONMENT_TEXT);
+        slots = ResolvedSlots::default();
+        slots.add_template(
+            Arc::from(TEST_TEMPLATE),
+            TemplateEntry {
+                plugin: Arc::from(TEST_PLUGIN),
+                template: Arc::new(template),
+            },
+            true,
+        );
+    }
+    let frame = |cwd: &str| {
+        prompt.frame(
+            Path::new(cwd),
+            ADMITTED_IDENTITY,
+            &AgentMode::Build,
+            None,
+            &Instructions::default(),
+            &slots,
+        )
+    };
+    assert_eq!(
+        frame(ADMITTED_CWD) != frame(CHANGED_CWD),
+        environment || in_template
+    );
 }
 
 #[test_case(false; "owned_waits_and_shuts_mcp_down")]
@@ -1196,6 +1329,7 @@ fn idle_assembly_waits_for_mcp() {
             admission,
             managed_turn: None,
             manager: None,
+            prefix: Default::default(),
         });
         assert!(future::poll_once(&mut assembly).await.is_none());
         publish();
@@ -2824,11 +2958,12 @@ fn managed_manual_compaction(fail: bool) {
     });
 }
 
+/// The model of the same provider takes the queued turn, under the system
+/// prompt as first sent, and a note names it.
 #[test]
 fn headless_queued_settings_survive_config_change() {
     const FIRST_SYSTEM: &str = "admitted system\n\n# Model identity\n- Model: claude-sonnet-4-20250514\n- Provider: anthropic";
-    const SECOND_SYSTEM: &str =
-        "admitted system\n\n# Model identity\n- Model: claude-opus-4-8\n- Provider: anthropic";
+    const SECOND_MODEL: &str = "claude-opus-4-8";
     smol::block_on(async {
         let first_provider = MockProvider::repeating(|| response(FIRST));
         let second_provider = MockProvider::repeating(|| response(SECOND));
@@ -2841,7 +2976,7 @@ fn headless_queued_settings_survive_config_change() {
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                 model: Some(PreparedProvider {
                     provider: second_provider.clone(),
-                    model: Model::from_id(ModelId::new("anthropic", "claude-opus-4-8")),
+                    model: Model::from_id(ModelId::new("anthropic", SECOND_MODEL)),
                 }),
                 fast: Some(true),
                 workflow: Some(true),
@@ -2863,11 +2998,17 @@ fn headless_queued_settings_survive_config_change() {
         assert_eq!(
             (after.model, after.system, after.options.fast),
             (
-                "anthropic/claude-opus-4-8".into(),
-                SECOND_SYSTEM.into(),
+                format!("anthropic/{SECOND_MODEL}"),
+                FIRST_SYSTEM.into(),
                 true
             )
         );
+        assert!(after.messages.iter().any(|message| {
+            message.is_system_note()
+                && message
+                    .first_text_content()
+                    .is_some_and(|text| text.contains(SECOND_MODEL))
+        }));
         assert!(first_provider.requests.is_empty());
         assert!(second_provider.requests.is_empty());
         handle.task.cancel().await;

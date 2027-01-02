@@ -1,7 +1,7 @@
 use super::MAX_HINT_CONTENT_SIZE;
 use crate::api::util::lua_serde::{OneOrMany, from_lua_data, table_expected};
 use crate::runtime::{HintContent, PromptHintRegistration};
-use makima_agent::prompt::{PromptId, Slot, SlotKind};
+use makima_agent::prompt::{INSTRUCTIONS_SLOT, SlotKind};
 use makima_domain::LockExt;
 use makima_lua_macro::lua_fn;
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
@@ -15,15 +15,19 @@ const CONTENT_EMPTY: &str = "'content' must not be empty";
 const CONTENT_TYPE: &str = "'content' must be a string or function";
 const PROMPT_EMPTY: &str = "'prompt' table is empty or has no sequence entries; expected a list like {\"system\", \"general\"}";
 const NAME_INVALID: &str = "'name' must be non-empty and must not start with '#'";
+const SLOT_EMPTY: &str = "'slot' must not be empty";
+const SLOT_RESERVED: &str =
+    "'instructions' is where the project instructions go; it takes no contributions";
 const ORDINAL_PREFIX: char = '#';
+const SINGLE_NAME: &str = "default";
 
 /// The data fields of a prompt hint spec; `content` may be a function, so
 /// [`PromptHintSpec`] reads it by hand.
 #[derive(Deserialize)]
 struct PromptHintFields {
-    slot: Slot,
+    slot: String,
     name: Option<String>,
-    prompt: Option<OneOrMany<PromptId>>,
+    prompt: Option<OneOrMany<String>>,
 }
 
 enum SpecContent {
@@ -32,9 +36,9 @@ enum SpecContent {
 }
 
 pub(super) struct PromptHintSpec {
-    slot: Slot,
+    slot: Arc<str>,
     name: Option<Arc<str>>,
-    prompts: Option<Vec<PromptId>>,
+    prompts: Option<Vec<Arc<str>>>,
     content: SpecContent,
 }
 
@@ -71,11 +75,18 @@ impl FromLua for PromptHintSpec {
             Some(OneOrMany(prompts)) if prompts.is_empty() => {
                 return Err(mlua::Error::runtime(PROMPT_EMPTY));
             }
-            prompts => prompts.map(|OneOrMany(prompts)| prompts),
+            prompts => {
+                prompts.map(|OneOrMany(prompts)| prompts.into_iter().map(Arc::from).collect())
+            }
         };
-        validate_slot_prompt_compatibility(fields.slot, &prompts)?;
+        if fields.slot.is_empty() {
+            return Err(mlua::Error::runtime(SLOT_EMPTY));
+        }
+        if fields.slot == INSTRUCTIONS_SLOT {
+            return Err(mlua::Error::runtime(SLOT_RESERVED));
+        }
         Ok(Self {
-            slot: fields.slot,
+            slot: Arc::from(fields.slot),
             name,
             prompts,
             content,
@@ -92,37 +103,25 @@ impl SpecContent {
     }
 }
 
-fn validate_slot_prompt_compatibility(
-    slot: Slot,
-    prompts: &Option<Vec<PromptId>>,
-) -> LuaResult<()> {
-    if let Some(prompts) = prompts {
-        for &pid in prompts {
-            if !pid.has_slot(slot) {
-                return Err(mlua::Error::runtime(format!(
-                    "slot '{}' is not available for prompt '{}'",
-                    slot, pid
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Add a piece of text to an aggregate prompt slot. Multiple plugins can each
-/// contribute to the same slot, and all contributions are concatenated.
+/// Add a piece of text to a `many` slot of a prompt template. Multiple
+/// plugins can each contribute to the same slot, and all contributions are
+/// joined.
 ///
 /// Good for things like tool usage guidelines or extra context that should
 /// appear alongside other plugins' hints. If you need to own the whole slot
 /// (e.g. identity or tone), use `set_prompt` instead.
 ///
-/// Throws for singleton slots or duplicate names within the same plugin and slot.
+/// The templates may register before or after the hint. When a prompt is
+/// assembled, the hint goes into every template that declares its slot as
+/// `many`; one that names a template without such a slot is logged.
+///
+/// Throws for duplicate names within the same plugin and slot.
 ///
 /// @param spec table Hint specification:
-///   slot    (string)         Required. Aggregate slot name (e.g. "tool_usage").
+///   slot    (string)         Required. Slot name (e.g. "tool_usage").
 ///   name    (string)         Optional. Stable name for recorded context. Omit it to use an ordinal. Names must not begin with `#`.
 ///   content (string|function) Required. Static text, or a `function()` that returns a string. Max 1 MiB.
-///   prompt  (string|string[]) Optional. Restrict to specific prompt ids (e.g. "system").
+///   prompt  (string|string[]) Optional. Restrict to these template names (e.g. "system").
 /// @return
 /// @example
 /// makima.api.register_prompt_hint({
@@ -138,14 +137,6 @@ pub(super) fn register_prompt_hint(
 ) -> LuaResult<()> {
     crate::runtime::require_plugin_load(lua, &plugin, "register_prompt_hint")?;
     let slot = spec.slot;
-    if slot.kind() == SlotKind::Singleton {
-        return Err(mlua::Error::runtime(format!(
-            "register_prompt_hint is for aggregate slots ({}); \
-             use set_prompt for singleton slots ({})",
-            Slot::names_for_kind(SlotKind::Aggregate),
-            Slot::names_for_kind(SlotKind::Singleton),
-        )));
-    }
     let mut pending = pending.lock_unpoisoned();
     let registrations = pending.entry(plugin).or_default();
     let name = spec.name.unwrap_or_else(|| {
@@ -168,25 +159,27 @@ pub(super) fn register_prompt_hint(
     registrations.push(PromptHintRegistration {
         prompts: spec.prompts,
         slot,
+        kind: SlotKind::Many,
         name,
         content: spec.content.register(lua)?,
     });
     Ok(())
 }
 
-/// Set a singleton prompt slot. Only one plugin owns each singleton slot at a
-/// time, so calling this replaces any previous value from your plugin.
+/// Set a `single` slot of a prompt template, such as "identity" or "tone".
+/// The last plugin to set a slot wins, so calling this again replaces your
+/// plugin's previous value.
 ///
-/// Use this for slots like "identity" or "tone" where a single coherent value
-/// makes more sense than combining fragments. For aggregate slots like
-/// "tool_usage", use `register_prompt_hint` instead.
-///
-/// Throws if you pass an aggregate slot name.
+/// Use this for slots where a single coherent value makes more sense than
+/// combining fragments. For `many` slots like "tool_usage", use
+/// `register_prompt_hint` instead. As with hints, the templates may register
+/// later, and the value goes into every template that declares its slot as
+/// `single`.
 ///
 /// @param spec table Singleton prompt specification:
-///   slot    (string)         Required. Singleton slot name (e.g. "identity", "tone").
+///   slot    (string)         Required. Slot name (e.g. "identity", "tone").
 ///   content (string|function) Required. Static text or a `function()` returning a string. Max 1 MiB.
-///   prompt  (string|string[]) Optional. Restrict to specific prompt ids.
+///   prompt  (string|string[]) Optional. Restrict to these template names.
 /// @return
 /// @example
 /// makima.api.set_prompt({
@@ -202,23 +195,27 @@ pub(super) fn set_prompt(
 ) -> LuaResult<()> {
     crate::runtime::require_plugin_load(lua, &plugin, "set_prompt")?;
     let slot = spec.slot;
-    if slot.kind() == SlotKind::Aggregate {
+    let mut pending = pending.lock_unpoisoned();
+    let registrations = pending.entry(plugin).or_default();
+    if registrations
+        .iter()
+        .any(|r| r.slot == slot && r.kind == SlotKind::Many && *r.name == *SINGLE_NAME)
+    {
         return Err(mlua::Error::runtime(format!(
-            "set_prompt is for singleton slots ({}); \
-             use register_prompt_hint for aggregate slots ({})",
-            Slot::names_for_kind(SlotKind::Singleton),
-            Slot::names_for_kind(SlotKind::Aggregate),
+            "duplicate prompt hint name '{SINGLE_NAME}' in slot '{slot}'"
         )));
     }
     let reg = PromptHintRegistration {
         prompts: spec.prompts,
-        slot,
-        name: "default".into(),
+        slot: Arc::clone(&slot),
+        kind: SlotKind::Single,
+        name: SINGLE_NAME.into(),
         content: spec.content.register(lua)?,
     };
-    let mut pending = pending.lock_unpoisoned();
-    let registrations = pending.entry(plugin).or_default();
-    if let Some(previous) = registrations.iter_mut().find(|r| r.slot == slot) {
+    if let Some(previous) = registrations
+        .iter_mut()
+        .find(|r| r.slot == slot && r.kind == SlotKind::Single)
+    {
         let previous = std::mem::replace(previous, reg);
         if let HintContent::Callback(key) = previous.content {
             lua.remove_registry_value(key)?;

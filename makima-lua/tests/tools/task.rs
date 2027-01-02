@@ -1503,6 +1503,10 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("AGENTS.md"), DISK).unwrap();
     ctx.cwd = directory.path().to_path_buf();
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    support::load_prompts(&host);
+    ctx.prompt_slots = Arc::new(host.event_handle().collect_prompt_slots());
     ctx.root_context = Some(Arc::new(RootContext {
         instructions: Instructions {
             text: RECORDED.into(),
@@ -1510,8 +1514,6 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         },
         slots: Arc::clone(&ctx.prompt_slots),
     }));
-    let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source_with_opts(
         "recorded_task",
         &format!(
@@ -2035,7 +2037,7 @@ fn assert_task_input(message: &Message, original: &str, interrupted: bool) {
     if interrupted {
         assert!(text.starts_with(USER_INTERRUPT_PREFIX), "{text}");
         assert!(
-            text.ends_with(&format!("\n\n{original}\n</user-interrupt>")),
+            text.ends_with(&format!("\n{original}\n</user-interrupt>")),
             "{text}"
         );
         assert_eq!(message.display_text.as_deref(), Some(original));
@@ -2778,7 +2780,12 @@ makima.agent.resolve_model = function() return { provider = "anthropic", id = "c
         }]);
         let (_, update) = ContextBinding::capture(host.root.target.state_access())
             .unwrap()
-            .prepare(&instructions, &Default::default(), true, policy)
+            .prepare(
+                &instructions,
+                &host.host.event_handle().collect_prompt_slots(),
+                true,
+                policy,
+            )
             .unwrap();
         host.manager
             .journal()

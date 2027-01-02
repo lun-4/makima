@@ -1,5 +1,9 @@
 mod acp;
 mod host;
+#[cfg(test)]
+mod prompt_fixtures;
+#[cfg(test)]
+mod prompt_texts;
 mod stack;
 pub mod stats;
 mod storage;
@@ -285,7 +289,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Prompt {
-            variant,
+            template,
             plan,
             tools,
             names,
@@ -293,7 +297,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             select_store(&cli)?;
             subcmd::prompt(
                 &startup_cwd()?,
-                &variant,
+                template.as_deref(),
                 plan,
                 tools,
                 names,

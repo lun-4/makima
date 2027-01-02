@@ -106,6 +106,8 @@ const HELD_PROMPT: &str = "held prompt";
 const THIRD_REPLY: &str = "reply after the in-turn compaction";
 
 const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
+/// What `contract_strategies` registers as `compaction_continue`.
+const CONTRACT_CONTINUE: &str = "go on after the contract compaction";
 
 /// Strategies covering the contract: one replacement applies, a caught
 /// second one (malformed or not), a raise after recording and returning
@@ -122,6 +124,7 @@ fn contract_strategies() -> String {
             return {{ {{ role = "user", content = {{ {{ type = "text", text = text }} }} }} }}
         end
         pr_seen = {{}}
+        makima.api.register_prompt_text({{ name = "compaction_continue", text = "{CONTRACT_CONTINUE}" }})
         makima.compaction.register("{ONCE_STRATEGY}", function(agent, ctx, opts)
             local history = assert(agent:history(ctx))
             for _, call in ipairs({{
@@ -242,7 +245,7 @@ fn compaction_strategy_contract_and_handles() {
         let continued =
             request_with_command_diagnostics(&fixture.requests, &command, "continued turn").await;
         assert!(continued.mentions(ONCE_CHECKPOINT));
-        assert!(continued.mentions(CONTINUE_AFTER_COMPACT_PREFIX));
+        assert!(continued.mentions(CONTRACT_CONTINUE));
         assert!(!continued.mentions(BUSY_PROMPT));
         continued
             .reply
@@ -685,7 +688,7 @@ enum CacheRetry {
     Mixed,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum CacheChange {
     None,
     ToolsChanged,
@@ -946,10 +949,11 @@ fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
     }
 }
 
-/// When the tools or the history changed since the parent's last request,
-/// `instruct` sends what the parent's next request would: its current
-/// tools and history, so that request is no longer a prefix.
-#[test_case::test_case(CacheChange::ToolsChanged ; "instruct_uses_current_inputs_after_tools_changed")]
+/// `instruct` sends what the parent's next request would. When the tools
+/// changed since the parent's last request, that request keeps the tools
+/// the parent recorded, so it stays a prefix; when the history was
+/// replaced, it sends the current history, so it is no longer one.
+#[test_case::test_case(CacheChange::ToolsChanged ; "instruct_keeps_the_recorded_tools_after_tools_changed")]
 #[test_case::test_case(CacheChange::HistoryReplaced ; "instruct_uses_current_history_after_replace_history")]
 fn instruct_uses_current_request_after_change(change: CacheChange) {
     let (baseline, forks) = split_cache_requests(run_cache_fixture(cache_fixture(
@@ -960,12 +964,15 @@ fn instruct_uses_current_request_after_change(change: CacheChange) {
     let [fork] = forks.as_slice() else {
         panic!("one instruct request, got {}", forks.len())
     };
-    assert!(!cache_view(fork).starts_with(&cache_view(&baseline)));
+    assert_eq!(
+        cache_view(fork).starts_with(&cache_view(&baseline)),
+        change == CacheChange::ToolsChanged
+    );
     let messages: Vec<Message> = serde_json::from_value(fork["messages"].clone()).unwrap();
     let first = messages[0].first_text_content().unwrap();
     match change {
         CacheChange::ToolsChanged => {
-            assert_eq!(request_tool_names(fork), CACHE_TOOLS[..2]);
+            assert_eq!(request_tool_names(fork), CACHE_TOOLS);
             assert_eq!(baseline["messages"][0], fork["messages"][0]);
         }
         CacheChange::HistoryReplaced => {

@@ -26,14 +26,6 @@ pub fn flag_name(arg: &str) -> &str {
 }
 
 #[derive(Clone, ValueEnum, Default)]
-pub enum PromptVariant {
-    #[default]
-    System,
-    Research,
-    General,
-}
-
-#[derive(Clone, ValueEnum, Default)]
 pub enum InputFormat {
     #[default]
     Text,
@@ -442,10 +434,9 @@ pub enum Command {
     },
     /// Show the rendered system prompt or tool definitions
     Prompt {
-        /// Prompt variant: system (default), research, general
-        #[arg(value_enum, default_value_t = PromptVariant::System)]
-        variant: PromptVariant,
-        /// Append the plan mode reminder to the system prompt
+        /// Name of a registered prompt template (default: the root agent's)
+        template: Option<String>,
+        /// Append the plan mode prompt to the root agent's prompt
         #[arg(long)]
         plan: bool,
         /// Show tool definitions (JSON) instead of prompt text

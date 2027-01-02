@@ -522,7 +522,8 @@ fn unmatched_model_argument_gives_the_failed_check() {
 const FAILED: &str = "failed-provider";
 const CHECK_FAILURE: &str = "too old";
 const THINKING_MODEL: &str = "anthropic/claude-opus-4-6";
-const PLAN_HEADING: &str = "# Plan Mode";
+const PLAN_HEADING: &str = "You are in **Plan mode**.";
+const PLAN_PLUGIN: &str = "mode_plan_override";
 const PLAN_MODE: &str = "plan";
 const PLAN_COMMAND_PLUGIN: &str = "plan_mode_command";
 
@@ -603,11 +604,18 @@ fn blank_session_sends_always_thinking_to_the_provider() {
     });
 }
 
+/// `with_event_loop` with the plugin that gives plan mode its directive.
+fn with_plan_directive(test: impl FnOnce(&mut EventLoop<'_>)) {
+    let mut harness = RuntimeHarness::new();
+    super::bars::load_builtins(&mut harness, &[PLAN_PLUGIN]);
+    run_event_loop(harness, |harness| harness.runtime(harness.session()), test);
+}
+
 /// The tab does not know of the change yet when the message leaves.
 #[test_case(true; "model")]
 #[test_case(false; "mode")]
 fn a_message_right_behind_a_change_runs_with_it(changes_model: bool) {
-    with_event_loop(|event_loop| {
+    with_plan_directive(|event_loop| {
         let (before, old_requests) = recording_provider();
         let (after, new_requests) = recording_provider();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
@@ -666,7 +674,7 @@ fn a_message_right_behind_a_change_runs_with_it(changes_model: bool) {
 /// plan mode changes what the next turn sends.
 #[test]
 fn lua_mode_command_reaches_the_provider() {
-    with_event_loop(|event_loop| {
+    with_plan_directive(|event_loop| {
         let host = install_expanders(event_loop);
         host.event_handle()
             .install_orchestration_services(event_loop.ctx.orchestration.clone());

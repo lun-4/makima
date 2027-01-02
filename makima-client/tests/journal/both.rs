@@ -51,6 +51,8 @@ const JOBS: usize = 3;
 const TURNS: usize = 4;
 const TEXTS: [&str; 6] = ["", " \n", "one", "é 😀", "two\nlines", "\u{a0}"];
 const JOURNALS_ENV: &str = "MAKIMA_TEST_JOURNALS";
+const OBSERVATION: &str = "observation";
+const SYSTEM_NOTE: &str = "system_note";
 /// What differs, and what this crate does then.
 const KNOWN: [(&str, &str); 3] = [
     ("last turn", "it does not hear that a rewind cleared a turn"),
@@ -216,6 +218,7 @@ fn shown(piece: &Piece) -> Option<Value> {
             let input: Value = serde_json::from_str(call.input.text()).unwrap();
             Some(json!(["call", call.id, call.name, input]))
         }
+        Piece::SystemNote(text) => Some(json!(["system_note", text])),
         Piece::Milestone(super::Milestone::Result {
             agent, from, text, ..
         }) => Some(json!(["result", agent, from, text])),
@@ -730,7 +733,7 @@ struct Said {
     is_answer: bool,
     content: Vec<Block>,
     display_text: Option<&'static str>,
-    is_observation: bool,
+    kind: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -789,19 +792,21 @@ fn said() -> impl Strategy<Value = Said> {
         1 => Just(Block::Picture),
     ];
     let display_text = prop_oneof![3 => Just(None), 1 => text().prop_map(Some)];
-    let asked = (vec(asked, 0..4), display_text, prop::bool::weighted(0.2));
+    let kind =
+        prop_oneof![8 => Just(None), 1 => Just(Some(OBSERVATION)), 1 => Just(Some(SYSTEM_NOTE))];
+    let asked = (vec(asked, 0..4), display_text, kind);
     prop_oneof![
         vec(answer, 0..4).prop_map(|content| Said {
             is_answer: true,
             content,
             display_text: None,
-            is_observation: false,
+            kind: None,
         }),
-        asked.prop_map(|(content, display_text, is_observation)| Said {
+        asked.prop_map(|(content, display_text, kind)| Said {
             is_answer: false,
             content,
             display_text,
-            is_observation,
+            kind,
         }),
     ]
 }
@@ -947,8 +952,12 @@ impl Writer {
         if let Some(text) = said.display_text {
             message["display_text"] = json!(text);
         }
-        if said.is_observation {
-            message["kind"] = json!("observation");
+        if let Some(kind) = said.kind {
+            message["kind"] = json!(kind);
+        }
+        if said.kind == Some(SYSTEM_NOTE) {
+            message["observation_source"] =
+                json!({ "kind": "frame", "prefix": "p", "values": { "date": "d" } });
         }
         message
     }

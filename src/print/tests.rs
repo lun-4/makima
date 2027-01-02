@@ -50,6 +50,8 @@ const MODES_SET: &str = "plan|build";
 const OUTPUT_ERROR: &str = "print output failed";
 const ROOT_RESPONSE: &str = "root response";
 const PRINT_NESTED_TOOL: &str = "print_nested_task";
+const PROMPTS_PLUGIN: &str = "prompts";
+const PROMPTS_PLUGIN_SRC: &str = include_str!("../../plugins/prompts/init.lua");
 const PRINT_PROMPT: &str = "print request";
 const PRINT_RESPONSE: &str = "done";
 const BACKGROUND_TOOL: &str = "print_background";
@@ -1195,6 +1197,8 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
         makima_lua::ui_sink::HostUi::Sink(Box::new(ui)),
     )
     .unwrap();
+    host.load_source(PROMPTS_PLUGIN, PROMPTS_PLUGIN_SRC)
+        .unwrap();
     if nested {
         host.load_source(
             "print_bundled_task",

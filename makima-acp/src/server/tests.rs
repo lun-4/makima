@@ -402,6 +402,8 @@ async fn managed_test_session(
         include_str!("../../../plugins/task/init.lua"),
     )
     .unwrap();
+    host.load_source("prompts", BUNDLE.file("prompts", "init.lua").unwrap())
+        .unwrap();
     host.load_source(
         "acp_options",
         &format!(
@@ -463,6 +465,7 @@ async fn managed_test_session(
             session_id: Some(id.clone()),
             system_prompt_override: Some(String::new()),
             answers: true,
+            prompt_slots: host.event_handle().prompt_slot_source(),
             ..InteractiveParams::new(
                 spec_providers().model(&model_id(FAST_SPEC)).unwrap(),
                 spec_providers(),
@@ -3582,12 +3585,15 @@ fn child_authentication_failure_does_not_fail_parent_prompt() {
             include_str!("../../../plugins/task/init.lua"),
         )
         .unwrap();
+        host.load_source("prompts", BUNDLE.file("prompts", "init.lua").unwrap())
+            .unwrap();
         let providers = spawn_test_providers(Arc::new(ChildAuthProvider));
         let mut params = test_params(
             providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
             cwd.path().into(),
         );
         params.providers = providers;
+        params.prompt_slots = host.event_handle().prompt_slot_source();
         params.lua_event_handle = host.event_handle();
         params.command_registry = host.command_registry();
         let (out_tx, out_rx) = flume::unbounded();

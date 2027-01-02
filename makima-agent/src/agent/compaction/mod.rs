@@ -19,7 +19,6 @@ use super::streaming::end_conversation_detached;
 use crate::actor::ActorHistory;
 use crate::cancel::CancelToken;
 use crate::tools::registry::BoxFuture;
-use crate::tools::{MEMORY_TOOL_NAME, TODOWRITE_TOOL_NAME};
 use crate::{AgentId, CurrentManagedTurn, RunLedger};
 use makima_domain::id::MakimaId;
 
@@ -188,10 +187,12 @@ pub struct CompactionReplacement {
     pub continue_message: ContinueMessage,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactionMode {
-    /// Inside a turn that goes on after the compaction.
-    InTurn,
+    /// Inside a turn that goes on after the compaction, with the text that
+    /// tells the agent to go on (`TextId::CompactionContinue`), if a plugin
+    /// gave one.
+    InTurn(Option<String>),
     /// Between turns, with no turn waiting to continue.
     Standalone,
 }
@@ -459,13 +460,14 @@ fn selected_strategy<'a>(selected: Option<&'a str>, config: &'a AgentConfig) -> 
     selected.unwrap_or(&config.compaction_strategy)
 }
 
-fn continue_message(config: &AgentConfig) -> String {
-    let message = format!(
-        "Continue with the next step; do not stop just because the turn ended, and only ask for clarification if you are genuinely blocked. If the summary contains a todo list, restore it with {TODOWRITE_TOOL_NAME} and keep it updated. If you learned important project context during this session, consider saving it to {MEMORY_TOOL_NAME} before it's lost."
-    );
-    match normalize(config.post_compaction_instructions.as_deref()) {
-        Some(extra) => format!("{message}\n\n{extra}"),
-        None => message,
+/// The plugin's {text}, then the user's `post_compaction_instructions`:
+/// either alone when the other is missing, and `None` without both.
+fn continue_message(text: Option<String>, config: &AgentConfig) -> Option<String> {
+    let extra = normalize(config.post_compaction_instructions.as_deref());
+    match (text, extra) {
+        (Some(text), Some(extra)) => Some(format!("{text}\n\n{extra}")),
+        (Some(text), None) => Some(text),
+        (None, extra) => extra.map(str::to_owned),
     }
 }
 
@@ -475,9 +477,9 @@ fn trailing_message(
     config: &AgentConfig,
 ) -> Option<String> {
     match (mode, continuation) {
-        (CompactionMode::InTurn, ContinueMessage::Default) => Some(continue_message(config)),
-        (CompactionMode::InTurn, ContinueMessage::Custom(text)) => Some(text),
-        (CompactionMode::InTurn, ContinueMessage::None) => None,
+        (CompactionMode::InTurn(text), ContinueMessage::Default) => continue_message(text, config),
+        (CompactionMode::InTurn(_), ContinueMessage::Custom(text)) => Some(text),
+        (CompactionMode::InTurn(_), ContinueMessage::None) => None,
         (CompactionMode::Standalone, _) => {
             normalize(config.post_compaction_instructions.as_deref()).map(str::to_owned)
         }
@@ -804,9 +806,34 @@ mod tests {
     const RAISED: &str = "strategy raised";
     const CUSTOM: &str = "carry on";
     const POST: &str = "post instructions";
+    const CONTINUE_TEXT: &str = "go on";
+    const CONTINUE_AND_POST: &str = "go on\n\npost instructions";
     const CHECKPOINT_ERROR: &str = "checkpoint could not be saved";
     /// Closers registered for agents that then closed on their own.
     const PRUNED_CLOSERS: usize = 16;
+
+    fn in_turn() -> CompactionMode {
+        CompactionMode::InTurn(Some(CONTINUE_TEXT.into()))
+    }
+
+    #[test_case(Some(CONTINUE_TEXT), Some(POST), Some(CONTINUE_AND_POST) ; "text_then_post")]
+    #[test_case(Some(CONTINUE_TEXT), None, Some(CONTINUE_TEXT) ; "text_alone")]
+    #[test_case(None, Some(POST), Some(POST) ; "post_alone")]
+    #[test_case(None, None, None ; "nothing")]
+    fn continue_message_joins_what_there_is(
+        text: Option<&str>,
+        post: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let config = AgentConfig {
+            post_compaction_instructions: post.map(String::from),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            continue_message(text.map(String::from), &config).as_deref(),
+            expected
+        );
+    }
 
     fn checkpoint() -> Vec<Message> {
         vec![Message::user(CHECKPOINT.into())]
@@ -837,17 +864,18 @@ mod tests {
     /// One `replace_history` call installs the replacement and its trailing
     /// message in one commit; anything else keeps the history. Either way the
     /// invocation is spent once the strategy returns, so a kept ctx fails.
-    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), CompactionMode::InTurn, None; "single_replace_applies_with_continue")]
-    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Custom(CUSTOM.into())), CompactionMode::InTurn, None; "single_replace_custom_continue")]
-    #[test_case(Script::Replace(checkpoint(), ContinueMessage::None), CompactionMode::InTurn, None; "single_replace_without_continue")]
-    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), CompactionMode::Standalone, None; "standalone_replace_sends_post_only")]
-    #[test_case(Script::Skip, CompactionMode::Standalone, Some(CompactionError::NoReplacement); "no_replace_is_failed_and_keeps_history")]
-    #[test_case(Script::ReplaceTwice(checkpoint()), CompactionMode::Standalone, Some(CompactionError::AlreadyReplaced); "caught_duplicate_replace_fails")]
-    #[test_case(Script::Raise(RAISED.into()), CompactionMode::Standalone, Some(CompactionError::Failed(RAISED.into())); "raise_fails_and_keeps_history")]
+    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), in_turn(), Ok(Some(CONTINUE_AND_POST)); "single_replace_applies_with_continue")]
+    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), CompactionMode::InTurn(None), Ok(Some(POST)); "default_continue_without_its_text_sends_post_only")]
+    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Custom(CUSTOM.into())), in_turn(), Ok(Some(CUSTOM)); "single_replace_custom_continue")]
+    #[test_case(Script::Replace(checkpoint(), ContinueMessage::None), in_turn(), Ok(None); "single_replace_without_continue")]
+    #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), CompactionMode::Standalone, Ok(Some(POST)); "standalone_replace_sends_post_only")]
+    #[test_case(Script::Skip, CompactionMode::Standalone, Err(CompactionError::NoReplacement); "no_replace_is_failed_and_keeps_history")]
+    #[test_case(Script::ReplaceTwice(checkpoint()), CompactionMode::Standalone, Err(CompactionError::AlreadyReplaced); "caught_duplicate_replace_fails")]
+    #[test_case(Script::Raise(RAISED.into()), CompactionMode::Standalone, Err(CompactionError::Failed(RAISED.into())); "raise_fails_and_keeps_history")]
     fn single_replace_applies(
         script: Script,
         mode: CompactionMode,
-        failure: Option<CompactionError>,
+        trailing: Result<Option<&str>, CompactionError>,
     ) {
         smol::block_on(async {
             let mut history = History::new(answered_history());
@@ -875,28 +903,17 @@ mod tests {
             assert!(invocation.is_invalidated());
             let ended = provider.ended.1.clone();
             drop(provider);
-            if let Some(failure) = failure {
-                assert_eq!(report.outcome, CompactionOutcome::from(failure));
-                assert_eq!(history.snapshot().epoch, before.epoch);
-                assert_eq!(history.snapshot().messages, before.messages);
-                assert_eq!(ended.recv_async().await.ok(), None);
-                return;
-            }
-            let Script::Replace(_, continuation) = script else {
-                unreachable!()
-            };
-            let trailing = match (mode, continuation) {
-                (CompactionMode::InTurn, ContinueMessage::Default) => {
-                    Some(continue_message(&config))
+            let trailing = match trailing {
+                Ok(trailing) => trailing,
+                Err(failure) => {
+                    assert_eq!(report.outcome, CompactionOutcome::from(failure));
+                    assert_eq!(history.snapshot().epoch, before.epoch);
+                    assert_eq!(history.snapshot().messages, before.messages);
+                    assert_eq!(ended.recv_async().await.ok(), None);
+                    return;
                 }
-                (CompactionMode::InTurn, ContinueMessage::Custom(text)) => Some(text),
-                (CompactionMode::InTurn, ContinueMessage::None) => None,
-                (CompactionMode::Standalone, _) => Some(POST.into()),
             };
-            let expected: Vec<String> = [CHECKPOINT.to_owned()]
-                .into_iter()
-                .chain(trailing)
-                .collect();
+            let expected: Vec<&str> = [CHECKPOINT].into_iter().chain(trailing).collect();
             assert_eq!(texts(&history), expected);
             assert_eq!(
                 report.outcome,
@@ -1104,7 +1121,7 @@ mod tests {
                 ActorHistory::new(&mut history),
                 Some(installed),
                 call(before.clone(), CancelToken::none()),
-                CompactionMode::InTurn,
+                in_turn(),
                 &AgentConfig::default(),
                 &dyn_provider(&provider),
                 None,

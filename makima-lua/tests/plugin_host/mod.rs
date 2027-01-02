@@ -5,15 +5,15 @@ use makima_agent::calls::ModelCall;
 use makima_agent::context::RootContext;
 use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
-use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry, assemble};
+use makima_agent::prompt::SlotEntry;
 use makima_agent::session::AnswerRouter;
 use makima_agent::template::{Vars, env_vars_for};
 use makima_agent::tools::hook::{
     HookCall, HookStage, Layers, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
-use makima_agent::tools::offload::OffloadStore;
 #[cfg(unix)]
-use makima_agent::tools::offload::{INSPECTION_ADVICE, MAX_OFFLOAD_FILE_BYTES};
+use makima_agent::tools::offload::MAX_OFFLOAD_FILE_BYTES;
+use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
@@ -57,6 +57,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The advice of `plugins/lib/makima/output_limits.lua` after a saved log.
+#[cfg(unix)]
+const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
 const BASH_PROBE_COMMAND: &str = "printf '%s_%s\\n' partial probe";
 
 const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";

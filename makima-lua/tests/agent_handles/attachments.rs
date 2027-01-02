@@ -286,7 +286,9 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
             .send(support::canned_tool_use(ATTACHED_TOOL, json!({"round": 5})))
             .unwrap();
         let hidden = request().await.unwrap();
-        assert!(support::tool_names(&hidden.tools).is_empty());
+        // The attachment goes with its owner. The owner's own tool stays in
+        // the tool list the agent recorded, and is refused when called.
+        assert_eq!(support::tool_names(&hidden.tools), [NESTING_TOOL]);
         assert!(last_attachment_output(&hidden).1);
         hidden.reply.send(support::canned_reply("done")).unwrap();
         assert!(matches!(

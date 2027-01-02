@@ -177,7 +177,8 @@ impl ToolCallReply {
             let body = if full {
                 opts.apply_trailer(body)
             } else {
-                opts.apply(body, ctx.offload.clone(), cancel).await
+                opts.apply(body, ctx.offload.clone(), ctx.saved_output_advice(), cancel)
+                    .await
             };
             self.result = if is_error { Err(body) } else { Ok(body) };
         }

@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -22,9 +22,11 @@ use super::compaction::{
 #[cfg(test)]
 use super::history::History;
 use super::instructions::LoadedInstructions;
-use super::request_inputs::{
-    ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
+use super::prefix::{
+    PrefixSlot, PromptFrame, PromptFrames, REQUEST_PREFIX_SOURCE, RequestPrefix,
+    TOOLS_CHANGED_NOTICE, WithheldTools, digest,
 };
+use super::request_inputs::{ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs};
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
@@ -33,9 +35,11 @@ use crate::actor::{
 };
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
+use crate::journal::JournalChange;
 use crate::manager::TemporaryUsage;
 use crate::mcp::{MCP_SERVERS_NOT_READY, McpSession};
 use crate::permissions::PermissionManager;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::AnswerRouter;
 use crate::tools::offload::OffloadStore;
 use crate::tools::{
@@ -48,9 +52,9 @@ use crate::{
     SessionMailbox, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnId, TurnOutcome,
 };
 use makima_config::ToolOutputLines;
-use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
-use makima_storage::session_state::{ContextMeasurement, HistoryTip};
+use makima_domain::{ModelPolicy, Post, PostLevel};
+use makima_storage::session_state::{ContextMeasurement, HistoryTip, StateChange};
 use makima_storage::store::MAX_RECORD_BYTES;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
@@ -65,15 +69,11 @@ const MIN_DOLLAR_DECIMALS: i32 = 4;
 const DOLLAR_SIGNIFICANT_DIGITS: i32 = 3;
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
-const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
 const RESEND_TOO_LARGE: &str = "This conversation has too much text to save a new answer in place of the old one. Send a message instead.";
 /// Room for the first message of a new answer in the record of a resend.
 const RESEND_ANSWER_BYTES: usize = 1 << 20;
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
-const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
-const CONTINUE_PROMPT: &str =
-    "Your previous response was cut off at the output token limit. Continue from where it stopped.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -83,8 +83,8 @@ const RECENT_TOOL_WINDOW: usize = 5;
 /// turn, and a model resuming its own cut-off text can wedge the session
 /// (seen with llama.cpp stuck on an unterminated tool call).
 const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
-const INTERRUPT_NOTE: &str =
-    "The user sent a new message while you were working. Address it and continue.";
+const INTERRUPT_OPEN: &str = "<user-interrupt>";
+const INTERRUPT_CLOSE: &str = "</user-interrupt>";
 
 enum TurnProgress {
     Continue,
@@ -126,7 +126,7 @@ pub struct Agent<'h> {
     mailbox: Option<SessionMailbox>,
     timeouts: makima_domain::Timeouts,
     file_tracker: Arc<FileReadTracker>,
-    prompt_slots: Arc<crate::prompt::ResolvedSlots>,
+    prompt_slots: Arc<ResolvedSlots>,
     root_context: Option<Arc<RootContext>>,
     modes: Arc<crate::ModeRegistry>,
     subagent_cancels: Arc<crate::cancel::CancelMap<String>>,
@@ -151,6 +151,12 @@ pub struct Agent<'h> {
     completion_exhausted: Option<CompletionExhausted>,
     defer_outcome: bool,
     frozen_inputs: Option<Arc<RequestInputs>>,
+    /// Keeps the system prompt and tools this agent sent first, across its
+    /// turns.
+    prefix: Option<PrefixSlot>,
+    frames: PromptFrames,
+    /// Tools the prefix still names that the last request cannot run.
+    withheld_tools: Arc<WithheldTools>,
     tool_abort: ToolAbort,
     /// The strategy the agent selected; `None` uses the configured default.
     compaction: Option<String>,
@@ -200,6 +206,7 @@ impl<'h> Agent<'h> {
         .with_deferred_outcome();
         agent.compactions = context.compactions.clone();
         agent.measurement = context.measurement;
+        agent.prefix = Some(context.prefix.clone());
         if let Some(interrupt) = &context.interrupt {
             agent = agent.with_interrupt_source(Arc::clone(interrupt));
         }
@@ -224,6 +231,7 @@ impl<'h> Agent<'h> {
         )
         .with_loaded_instructions(loaded);
         agent.attachment_manager = assembly.manager.clone();
+        agent.prefix = Some(assembly.prefix.clone());
         agent
     }
 
@@ -320,6 +328,9 @@ impl<'h> Agent<'h> {
             completion_exhausted: None,
             defer_outcome: false,
             frozen_inputs: None,
+            prefix: None,
+            frames: PromptFrames::default(),
+            withheld_tools: Arc::default(),
             tool_abort: ToolAbort::default(),
             compaction: None,
             compactions: None,
@@ -337,6 +348,13 @@ impl<'h> Agent<'h> {
     /// bindings, instead of assembling them from this agent's own setup.
     pub fn with_request_inputs(mut self, inputs: Option<Arc<RequestInputs>>) -> Self {
         self.frozen_inputs = inputs;
+        self
+    }
+
+    /// What this turn's system prompt holds and what those values are now,
+    /// which reach the model as a note while an earlier prompt is kept.
+    pub fn with_prompt_frames(mut self, frames: PromptFrames) -> Self {
+        self.frames = frames;
         self
     }
 
@@ -668,14 +686,14 @@ impl<'h> Agent<'h> {
             resend,
         } = input;
         let connecting_mcp_servers = self.turn_bindings.connecting_mcp_servers();
+        let takes_news = resend.is_none() && !self.answered;
+        let note = takes_news.then(|| self.pending_note()).flatten();
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
-        if resend.is_none()
-            && !self.answered
-            && let Some(mailbox) = &self.mailbox
-        {
+        if takes_news && let Some(mailbox) = &self.mailbox {
             messages.extend(mailbox.drain());
         }
+        messages.extend(note);
         if !message.trim().is_empty() || !images.is_empty() {
             let mut user_message = Message::user_with_images(message.clone(), images);
             if let Some(count) = connecting_mcp_servers {
@@ -744,7 +762,7 @@ impl<'h> Agent<'h> {
             "compacting before the turn"
         );
         let mode = if self.repeat_request {
-            CompactionMode::InTurn
+            self.in_turn()
         } else {
             CompactionMode::Standalone
         };
@@ -815,20 +833,187 @@ impl<'h> Agent<'h> {
         self.assemble_request_inputs()
     }
 
-    /// The one assembly every request goes through.
     fn assemble_request_inputs(&self) -> Result<RequestInputs, AgentError> {
+        Ok(self.assemble_request()?.0)
+    }
+
+    /// The one assembly every request goes through, and the tools of the
+    /// recorded prefix it sends that do not run.
+    fn assemble_request(&self) -> Result<(RequestInputs, WithheldTools), AgentError> {
         if let Some(frozen) = &self.frozen_inputs {
-            return Ok(RequestInputs {
+            let inputs = RequestInputs {
                 provider: Arc::clone(&self.provider),
                 model: Arc::clone(&self.model),
                 options: self.opts,
                 ..RequestInputs::clone(frozen)
-            });
+            };
+            return Ok((inputs, WithheldTools::new()));
         }
+        let (mut fresh, outside_mode) = self.fresh_request_inputs()?;
+        let held = self.held_prefix(&fresh);
+        let withheld = held
+            .as_ref()
+            .map(|prefix| prefix.withheld(&fresh, self.mode_tools(), self.tools.filter()))
+            .unwrap_or_default();
+        fresh.retain_tools(|name| !outside_mode.contains(name));
+        Ok(match held {
+            Some(prefix) => (prefix.inputs(fresh), withheld),
+            None => (fresh, withheld),
+        })
+    }
+
+    /// The tools the current mode allows, when it names them.
+    fn mode_tools(&self) -> Option<&[String]> {
+        self.mode_def.as_ref()?.tools.as_deref()
+    }
+
+    /// Whether this agent is the root of its session, whose prefix alone
+    /// `/reload-context` rebuilds. An agent the journal has no record of
+    /// counts as one.
+    fn is_session_root(&self) -> bool {
+        let Some(journal) = self.history.journal() else {
+            return true;
+        };
+        journal
+            .projection()
+            .agent_revisions
+            .iter()
+            .rev()
+            .find(|(_, record)| record.id == self.agent_id)
+            .is_none_or(|(_, record)| record.parent.is_none())
+    }
+
+    /// The id of the history's first message, which only a compaction
+    /// changes.
+    fn history_origin(&self) -> Option<MakimaId> {
+        self.history.snapshot().ids.first().copied()
+    }
+
+    /// The recorded prefix, while requests under {fresh} still send it.
+    fn held_prefix(&self, fresh: &RequestInputs) -> Option<Arc<RequestPrefix>> {
+        self.prefix
+            .as_ref()
+            .filter(|_| self.frozen_inputs.is_none())?
+            .get()
+            .filter(|prefix| prefix.holds_for(fresh))
+    }
+
+    /// {frame} with the model the identity line names, when the system
+    /// prompt has that line.
+    fn framed(&self, frame: &PromptFrame) -> PromptFrame {
+        if self.exact_system || self.prompt_slots.text(TextId::ModelIdentity).is_none() {
+            frame.clone()
+        } else {
+            frame.with_model(&self.model.id)
+        }
+    }
+
+    /// The note the next request brings while the prefix holds.
+    fn pending_note(&self) -> Option<Message> {
+        let (fresh, _) = self.fresh_request_inputs().ok()?;
+        let prefix = self
+            .held_prefix(&fresh)
+            .filter(|prefix| prefix.holds_history(self.history_origin()))?;
+        prefix.note(
+            self.history.as_slice(),
+            &self.framed(&self.frames.current),
+            self.prompt_slots.text(TextId::ChangedValues),
+        )
+    }
+
+    /// Records a new prefix at a rebuild point, and lands what the model
+    /// has not been told yet: how the tools changed at a rebuild, and the
+    /// prompt values that changed since the prefix.
+    async fn settle_prefix(&mut self) -> Result<(), AgentError> {
+        let Some(slot) = self.prefix.clone().filter(|_| self.frozen_inputs.is_none()) else {
+            return Ok(());
+        };
+        let (fresh, _) = self.fresh_request_inputs()?;
+        let origin = self.history_origin();
+        let held = self
+            .held_prefix(&fresh)
+            .filter(|prefix| prefix.holds_history(origin));
+        let prefix = match held {
+            Some(prefix) => {
+                if self.is_session_root()
+                    && prefix.untold_tool_change(&fresh, self.mode_tools(), self.tools.filter())
+                {
+                    self.post_notice(TOOLS_CHANGED_NOTICE);
+                }
+                prefix
+            }
+            None => {
+                let prefix = Arc::new(RequestPrefix::new(
+                    &fresh,
+                    &self.framed(&self.frames.system),
+                    origin,
+                ));
+                self.journal_prefix(&prefix, &fresh);
+                let previous = slot.last();
+                slot.set(Arc::clone(&prefix));
+                if let Some(note) = previous.and_then(|previous| prefix.tool_note(&previous)) {
+                    self.history.push(note).await?;
+                }
+                prefix
+            }
+        };
+        if let Some(note) = prefix.note(
+            self.history.as_slice(),
+            &self.framed(&self.frames.current),
+            self.prompt_slots.text(TextId::ChangedValues),
+        ) {
+            self.history.push(note).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the prefix in the journal, unless its last record is the same.
+    fn journal_prefix(&mut self, prefix: &RequestPrefix, inputs: &RequestInputs) {
+        let Some(journal) = self.history.journal().cloned() else {
+            return;
+        };
+        let Some(content) = prefix.record(inputs) else {
+            return;
+        };
+        let hash = digest(content.as_bytes());
+        if journal.recorded_context(self.agent_id, REQUEST_PREFIX_SOURCE) == Some(hash.clone()) {
+            return;
+        }
+        self.history.record_changes(vec![JournalChange {
+            agent: Some(self.agent_id),
+            generation: 0,
+            change: StateChange::Context {
+                source: REQUEST_PREFIX_SOURCE.into(),
+                hash,
+                content,
+            },
+        }]);
+    }
+
+    fn post_notice(&self, text: &str) {
+        let post = Post {
+            text: text.into(),
+            level: PostLevel::Warn,
+            agent: None,
+        };
+        if let Some(journal) = self.history.journal() {
+            journal.record_post(self.agent_id, post.clone());
+        }
+        let _ = self.event_tx.send(AgentEvent::Post(post));
+    }
+
+    /// The request this agent's setup builds now, as a new prefix would
+    /// record it: with the tools the mode leaves out, which come second.
+    fn fresh_request_inputs(&self) -> Result<(RequestInputs, HashSet<String>), AgentError> {
         let tools = self.model_request_tools()?;
         let mut system = self.system.clone();
-        if !self.exact_system {
-            crate::prompt::append_model_identity(&mut system, &self.model);
+        if !self.exact_system
+            && let Some(identity) = self.prompt_slots.model_identity(&self.model)
+        {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&identity);
         }
         let mut inputs = RequestInputs::new(
             system,
@@ -842,7 +1027,7 @@ impl<'h> Agent<'h> {
             self.opts,
         );
         inputs.attachment_owner = Some(self.agent_id);
-        Ok(inputs)
+        Ok((inputs, tools.outside_mode))
     }
 
     fn record_request(&self, inputs: RequestInputs, messages: Arc<Vec<Message>>) {
@@ -1016,9 +1201,9 @@ impl<'h> Agent<'h> {
                             if inbox.is_managed_child() && !inbox.has_unsubmitted_instructions() {
                                 self.invalidate_reports();
                                 self.compact_if_pending().await?;
-                                self.history
-                                    .push(Message::user(LATE_REPORTS_NOTE.into()))
-                                    .await?;
+                                if let Some(note) = self.prompt_slots.text(TextId::LateReports) {
+                                    self.history.push(Message::user(note.into())).await?;
+                                }
                             }
                             continue;
                         }
@@ -1031,7 +1216,9 @@ impl<'h> Agent<'h> {
 
     #[cfg(test)]
     fn request_tools(&self) -> Result<Value, AgentError> {
-        Ok(self.model_request_tools()?.definitions)
+        let (mut inputs, outside_mode) = self.fresh_request_inputs()?;
+        inputs.retain_tools(|name| !outside_mode.contains(name));
+        Ok(inputs.schemas)
     }
 
     fn model_request_tools(&self) -> Result<ModelRequestTools, AgentError> {
@@ -1066,9 +1253,6 @@ impl<'h> Agent<'h> {
             self.turn_bindings
                 .extend_mcp_tools(mcp, &ctx.tool_filter, tools.to_mut());
         }
-        if let Some(names) = &def.tools {
-            tools = Cow::Owned(filter_tools(&tools, names));
-        }
         if !attachments.is_empty() {
             ctx.advertised_attachments = Some(Arc::new(attachments));
         }
@@ -1077,9 +1261,21 @@ impl<'h> Agent<'h> {
                 definition
                     .get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| tool_dispatch::authorize_advertised(&ctx, name))
+                    .is_some_and(|name| tool_dispatch::offered_in_any_mode(&ctx, name))
             });
         }
+        let outside_mode = if def.tools.is_some() {
+            tools
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|definition| definition["name"].as_str())
+                .filter(|name| !tool_dispatch::mode_allows(&ctx, name))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         // The answering batch may dispatch only the attachments that actually
         // survived all publication filters. A retry never rebuilds this pair.
         let attachments = ctx.advertised_attachments.and_then(|mut attachments| {
@@ -1093,6 +1289,7 @@ impl<'h> Agent<'h> {
         Ok(ModelRequestTools {
             definitions: tools.into_owned(),
             attachments,
+            outside_mode,
         })
     }
 
@@ -1103,13 +1300,15 @@ impl<'h> Agent<'h> {
         self.compact_if_pending().await?;
         if !self.repeat_request {
             self.consume_turn_inbox().await?;
+            self.settle_prefix().await?;
         }
         // A cancel while this is saved leaves what the request was to take in.
         self.mark_request();
         self.save_history().await?;
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
-        let mut inputs = self.assemble_request_inputs()?;
+        let (mut inputs, withheld) = self.assemble_request()?;
+        self.withheld_tools = Arc::new(withheld);
         let sent_inputs = inputs.overhead_tokens();
         if let Some(inbox) = &self.turn_inbox {
             inbox.instructions_submitted();
@@ -1285,12 +1484,16 @@ impl<'h> Agent<'h> {
             if stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns
                 && !self.serves_compaction()
+                && let Some(prompt) = self
+                    .prompt_slots
+                    .text(TextId::OutputLimit)
+                    .map(str::to_owned)
             {
                 warn!(
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
-                self.push_unfinished_reply(reply, CONTINUE_PROMPT).await;
+                self.push_unfinished_reply(reply, prompt).await;
                 return Ok(TurnProgress::Continue);
             }
             self.history.push_observation(reply)?;
@@ -1389,8 +1592,8 @@ impl<'h> Agent<'h> {
         }
     }
 
-    async fn push_unfinished_reply(&mut self, reply: Message, prompt: &str) {
-        let prompt = Message::synthetic(prompt.into());
+    async fn push_unfinished_reply(&mut self, reply: Message, prompt: String) {
+        let prompt = Message::synthetic(prompt);
         let mut history = self.history.input_batch().await;
         history.push_unfinished_reply(reply, prompt);
     }
@@ -1405,12 +1608,19 @@ impl<'h> Agent<'h> {
         {
             return Ok(false);
         }
+        let Some(prompt) = self
+            .prompt_slots
+            .text(TextId::EmptyResponse)
+            .map(str::to_owned)
+        else {
+            return Ok(false);
+        };
 
         warn!(
             nudges = nudges + 1,
             "empty response after tool calls, nudging model to continue"
         );
-        self.push_unfinished_reply(Message::empty_marker(), NUDGE_PROMPT)
+        self.push_unfinished_reply(Message::empty_marker(), prompt)
             .await;
         self.event_tx.send(AgentEvent::Nudge)?;
         Ok(true)
@@ -1516,6 +1726,7 @@ impl<'h> Agent<'h> {
             tool_claim: None,
             pre_tool_call: self.registry.pre_tool_call_hook(),
             tool_abort: Arc::clone(&self.tool_abort),
+            withheld_tools: Arc::clone(&self.withheld_tools),
         }
     }
 
@@ -1537,8 +1748,7 @@ impl<'h> Agent<'h> {
             return Ok(false);
         }
         info!(context_size = self.context_size, "auto-compacting");
-        self.do_compact(None, None, None, CompactionMode::InTurn)
-            .await?;
+        self.do_compact(None, None, None, self.in_turn()).await?;
         Ok(true)
     }
 
@@ -1612,6 +1822,15 @@ impl<'h> Agent<'h> {
             }
         }
         Ok(())
+    }
+
+    /// A compaction inside the turn, which goes on with the plugin's text.
+    fn in_turn(&self) -> CompactionMode {
+        CompactionMode::InTurn(
+            self.prompt_slots
+                .text(TextId::CompactionContinue)
+                .map(str::to_owned),
+        )
     }
 
     /// Runs a compaction for this agent and settles it: {op} is the queued
@@ -1741,6 +1960,7 @@ impl<'h> Agent<'h> {
             &mut history,
             &self.event_tx,
             self.mailbox.as_ref(),
+            self.prompt_slots.text(TextId::Interrupt),
             instructions.into_iter().map(|(presentation, input)| {
                 (
                     crate::PresentedInput {
@@ -1831,6 +2051,7 @@ impl<'h> Agent<'h> {
                     &mut history,
                     &self.event_tx,
                     self.mailbox.as_ref(),
+                    self.prompt_slots.text(TextId::Interrupt),
                     inputs.into_iter().map(|input| {
                         (
                             crate::PresentedInput {
@@ -1856,6 +2077,7 @@ impl<'h> Agent<'h> {
                     &mut history,
                     &self.event_tx,
                     self.mailbox.as_ref(),
+                    self.prompt_slots.text(TextId::Interrupt),
                     inputs.into_iter().map(|input| (input, None)),
                     || {
                         self.pending_instruction_request = true;
@@ -1877,7 +2099,7 @@ impl<'h> Agent<'h> {
                 // A compaction cancelled on its own changed nothing: the turn
                 // goes on as it was, without another request for it.
                 if !self
-                    .do_compact(instructions.as_deref(), op, cancel, CompactionMode::InTurn)
+                    .do_compact(instructions.as_deref(), op, cancel, self.in_turn())
                     .await?
                 {
                     return Ok(false);
@@ -1898,10 +2120,19 @@ fn append_mcp_notice(message: &mut Message, count: usize) {
     message.content.push(ContentBlock::Text { text: notice });
 }
 
+/// {message} in its interrupt tags, after the plugin's {note} when there is one.
+fn wrap_interrupt(note: Option<&str>, message: &str) -> String {
+    match note {
+        Some(note) => format!("{INTERRUPT_OPEN}\n{note}\n\n{message}\n{INTERRUPT_CLOSE}"),
+        None => format!("{INTERRUPT_OPEN}\n{message}\n{INTERRUPT_CLOSE}"),
+    }
+}
+
 fn consume_presented_inputs(
     history: &mut HistoryBatch<'_>,
     event_tx: &EventSender,
     mailbox: Option<&SessionMailbox>,
+    interrupt: Option<&str>,
     inputs: impl IntoIterator<Item = (crate::PresentedInput, Option<(TurnId, MakimaId)>)>,
     mut consumed: impl FnMut(),
 ) -> Result<(), AgentError> {
@@ -1921,10 +2152,7 @@ fn consume_presented_inputs(
         if let Some(mailbox) = mailbox {
             messages.extend(mailbox.drain());
         }
-        let wrapped = format!(
-            "<user-interrupt>\n{INTERRUPT_NOTE}\n\n{}\n</user-interrupt>",
-            input.message
-        );
+        let wrapped = wrap_interrupt(interrupt, &input.message);
         messages.push(Message {
             display_text: Some(if input.message.is_empty() && !input.images.is_empty() {
                 IMAGE_PLACEHOLDER.into()
