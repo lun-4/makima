@@ -13,13 +13,15 @@ export const REFUSED_CODE = -32001;
 
 export const FAILED_CODE = -32000;
 
+export const LOGIN_BYTES = 8;
+
 export const PRIMARY_OFFLINE_CODE = -32002;
 
 export const CONFIRM_CODE = -32004;
 
 export const NOT_TAKEN_CODE = -32003;
 
-export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean };
+export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean; replaces?: string };
 
 export type Welcome = { protocol_version: number; makima_version: string; node: string; device_token?: string };
 
@@ -51,6 +53,8 @@ export type Requests = {
   "_ukai/threads/take": { thread: GivenThread };
   "_ukai/web/login": Record<string, never>;
   "_ukai/web/logout": Record<string, never>;
+  "_ukai/web/logins": Record<string, never>;
+  "_ukai/web/end_login": { login: string | null };
   "_ukai/plugins/list": Record<string, never>;
   "_ukai/plugins/reload": Record<string, never>;
   "_ukai/plugins/use_defaults": Record<string, never>;
@@ -87,6 +91,8 @@ export type Answers = {
   "_ukai/threads/take": null;
   "_ukai/web/login": string;
   "_ukai/web/logout": null;
+  "_ukai/web/logins": Array<BrowserLogin>;
+  "_ukai/web/end_login": null;
   "_ukai/plugins/list": PluginsInfo;
   "_ukai/plugins/reload": null;
   "_ukai/plugins/use_defaults": null;
@@ -100,6 +106,8 @@ export type GivenThread = { session: string; cwd: string; flags: Array<string>; 
 export type FirstRun = { flags: Array<string>; env: Record<string, string> };
 
 export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean; problem?: string };
+
+export type BrowserLogin = { id: string; since_ms: number | null; online: boolean };
 
 export type Invitation = { ticket: string; phone_ticket: string; url: string | null; qr: Array<string> };
 
