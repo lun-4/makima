@@ -1661,6 +1661,22 @@ impl SessionJournal {
         self.projection().as_ref().clone()
     }
 
+    /// The hash of {agent}'s last context record from {source}.
+    pub(crate) fn recorded_context(&self, agent: AgentId, source: &str) -> Option<String> {
+        self.projection()
+            .state
+            .iter()
+            .rev()
+            .find_map(|record| match &record.change {
+                StateChange::Context {
+                    source: recorded,
+                    hash,
+                    ..
+                } if record.agent == Some(agent) && recorded == source => Some(hash.clone()),
+                _ => None,
+            })
+    }
+
     pub(crate) fn admitted_input_turns(&self, agent: AgentId) -> Result<Vec<TurnId>, JournalError> {
         let snapshot = self.lock().snapshot.clone();
         let view = snapshot.fold()?;

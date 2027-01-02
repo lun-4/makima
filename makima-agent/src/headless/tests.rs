@@ -353,11 +353,13 @@ fn fork_seed_includes_a_running_turn_only_when_live(live: bool) {
 }
 
 /// A fork sends the agent's last request header and extends its messages
-/// while the inputs are unchanged, and sends the current inputs, tools
-/// included, once they changed.
-#[test_case(false ; "reuses_the_agent_request")]
-#[test_case(true ; "uses_current_inputs_after_tools_changed")]
-fn fork_seed_follows_the_agent_request(tools_changed: bool) {
+/// while the agent keeps sending it, which it does with the tools it
+/// recorded when tools change, and sends the current inputs, tools
+/// included, once a rebuild point recorded them.
+#[test_case(false, false ; "reuses_the_agent_request")]
+#[test_case(true, false ; "keeps_the_recorded_tools_after_tools_changed")]
+#[test_case(true, true ; "uses_current_inputs_after_a_rebuild")]
+fn fork_seed_follows_the_agent_request(tools_changed: bool, rebuilt: bool) {
     const FIRST_PROBE: &str = "fork_probe_first";
     const SECOND_PROBE: &str = "fork_probe_second";
     smol::block_on(async {
@@ -389,18 +391,24 @@ fn fork_seed_follows_the_agent_request(tools_changed: bool) {
                 .unwrap();
         }
         let root = bounded(handle.initialized_root()).await.unwrap();
+        if rebuilt {
+            root.actor().unwrap().rebuild_prefix();
+        }
         let seed = bounded(root.manager().fork_seed(root.id(), true, None))
             .await
             .unwrap();
         let agent = bounded(received.recv_async()).await.unwrap();
         assert!(extract_tool_names(&agent.tools).contains(&FIRST_PROBE.to_owned()));
-        assert_eq!(seed.exact, !tools_changed);
+        assert_eq!(seed.exact, !rebuilt);
         assert_eq!(seed.inputs.model.id.to_string(), agent.model);
         assert_eq!(seed.inputs.model.clamp(seed.inputs.options), agent.options);
         assert!(seed.messages.starts_with(&agent.messages));
         assert_eq!(seed.messages.len(), agent.messages.len() + 1);
-        if tools_changed {
-            assert!(extract_tool_names(&seed.inputs.schemas).contains(&SECOND_PROBE.to_owned()));
+        assert_eq!(
+            extract_tool_names(&seed.inputs.schemas).contains(&SECOND_PROBE.to_owned()),
+            rebuilt
+        );
+        if rebuilt {
             assert_ne!(seed.inputs.schemas, agent.tools);
         } else {
             assert_eq!(seed.inputs.system, agent.system);
@@ -696,6 +704,7 @@ fn turn_context(backend: &HeadlessBackend, policy: Option<EffectiveAgentConfig>)
         compactions: None,
         measurement: None,
         request_inputs: None,
+        prefix: Default::default(),
     }
 }
 
@@ -1196,6 +1205,7 @@ fn idle_assembly_waits_for_mcp() {
             admission,
             managed_turn: None,
             manager: None,
+            prefix: Default::default(),
         });
         assert!(future::poll_once(&mut assembly).await.is_none());
         publish();
@@ -2824,11 +2834,12 @@ fn managed_manual_compaction(fail: bool) {
     });
 }
 
+/// The model of the same provider takes the queued turn, under the system
+/// prompt as first sent, and a note names it.
 #[test]
 fn headless_queued_settings_survive_config_change() {
     const FIRST_SYSTEM: &str = "admitted system\n\n# Model identity\n- Model: claude-sonnet-4-20250514\n- Provider: anthropic";
-    const SECOND_SYSTEM: &str =
-        "admitted system\n\n# Model identity\n- Model: claude-opus-4-8\n- Provider: anthropic";
+    const SECOND_MODEL: &str = "claude-opus-4-8";
     smol::block_on(async {
         let first_provider = MockProvider::repeating(|| response(FIRST));
         let second_provider = MockProvider::repeating(|| response(SECOND));
@@ -2841,7 +2852,7 @@ fn headless_queued_settings_survive_config_change() {
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                 model: Some(PreparedProvider {
                     provider: second_provider.clone(),
-                    model: Model::from_id(ModelId::new("anthropic", "claude-opus-4-8")),
+                    model: Model::from_id(ModelId::new("anthropic", SECOND_MODEL)),
                 }),
                 fast: Some(true),
                 workflow: Some(true),
@@ -2863,11 +2874,17 @@ fn headless_queued_settings_survive_config_change() {
         assert_eq!(
             (after.model, after.system, after.options.fast),
             (
-                "anthropic/claude-opus-4-8".into(),
-                SECOND_SYSTEM.into(),
+                format!("anthropic/{SECOND_MODEL}"),
+                FIRST_SYSTEM.into(),
                 true
             )
         );
+        assert!(after.messages.iter().any(|message| {
+            message.is_system_note()
+                && message
+                    .first_text_content()
+                    .is_some_and(|text| text.contains(SECOND_MODEL))
+        }));
         assert!(first_provider.requests.is_empty());
         assert!(second_provider.requests.is_empty());
         handle.task.cancel().await;

@@ -150,7 +150,8 @@ impl ResendFixture {
 
 /// `/resend` sends the request of the last turn again as it was: no message
 /// comes on top, and nothing of what followed it, an answer or the marker of
-/// a cancel, is left. Only what the agent's configuration decides differs.
+/// a cancel, is left. Only what the agent's configuration decides differs,
+/// besides the system prompt, which the agent keeps.
 #[test_case::test_case(false; "after_a_completed_turn")]
 #[test_case::test_case(true; "after_a_cancelled_turn")]
 fn resend_repeats_the_last_request_under_the_current_configuration(cancelled: bool) {
@@ -159,7 +160,7 @@ fn resend_repeats_the_last_request_under_the_current_configuration(cancelled: bo
         let turn = fixture.submit(PROMPT);
         let last = fixture.request().await;
         let (messages, tools) = (last.messages.clone(), last.tools.clone());
-        let (system, model) = (last.system.clone(), support::model_id(&last.model));
+        let system = last.system.clone();
         assert_eq!(last.options, ModelSettings::default());
         if cancelled {
             fixture.actor.cancel_existing();
@@ -182,10 +183,10 @@ fn resend_repeats_the_last_request_under_the_current_configuration(cancelled: bo
                 fast: true,
             }
         );
-        assert_eq!(
-            resent.system,
-            system.replace(&*model.id, &support::model_id(FAST_MODEL).id)
-        );
+        // The system prompt stays as first sent. A resend repeats the request
+        // with nothing on top, so the note that names the model of the same
+        // provider waits for the next request.
+        assert_eq!(resent.system, system);
 
         fixture.answer(resent, FINAL_REPLY).await;
         let history = fixture.actor.full_history(false);

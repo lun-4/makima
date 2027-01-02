@@ -46,6 +46,10 @@ impl Vars {
             .unwrap_or(DEFAULT_IDENTITY_NAME)
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.0.iter().map(|(key, value)| (*key, value.as_str()))
+    }
+
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {
         if self.0.is_empty() || !s.contains('{') {
             return Cow::Borrowed(s);

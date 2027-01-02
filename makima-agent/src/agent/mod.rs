@@ -2,6 +2,7 @@ mod admission;
 pub mod compaction;
 mod history;
 mod instructions;
+pub mod prefix;
 pub mod request_inputs;
 mod run;
 mod streaming;

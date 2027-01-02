@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::actor::{ActorHistory, TurnResult};
 use crate::agent::compaction::CompactionReport;
+use crate::agent::prefix::PrefixSlot;
 use crate::agent::request_inputs::RequestInputs;
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::journal::SessionJournal;
@@ -173,6 +174,8 @@ pub struct TurnContext {
     /// The request the agent's next turn would send, assembled under a
     /// standalone compaction's lease.
     pub request_inputs: Option<RequestInputs>,
+    /// The system prompt and tools the agent keeps sending.
+    pub prefix: PrefixSlot,
 }
 
 impl TurnContext {
