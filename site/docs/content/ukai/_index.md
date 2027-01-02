@@ -183,7 +183,7 @@ makima ukai web
 
 The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. Keys that plugins bind work too, apart from those the browser keeps for itself, such as `Ctrl+T` and `Ctrl+R`. **Keys** at the top of a thread lists them, so a phone can use them as well. **Revoke** under **Machines** shows the same choices as in the TUI before it does anything, and says so once the machine is shut out.
 
-`makima ukai web --log-out` ends all browser sessions of this machine at once.
+**Forget this browser** under **Machines** logs this browser out, on the daemon too. `makima ukai web --logins` lists the browsers that are logged in, `makima ukai web --log-out LOGIN` ends one of them, and `makima ukai web --log-out` ends all browser sessions of this machine at once.
 
 The browser keeps its login, and the port is open to everybody who has an account on this machine. So use the page on a machine whose users you trust, and start the daemon with `--web off` on one that you share with others.
 
