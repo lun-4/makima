@@ -45,10 +45,10 @@ use std::{
 mod catalog;
 mod command_host;
 mod targets;
-pub(crate) use catalog::CatalogMark;
 pub use catalog::{
     ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, Discovery, ListedModel, ModelCatalog, ModelListing,
 };
+pub(crate) use catalog::{CatalogMark, save_choice};
 pub use command_host::PinnedCommandHost;
 pub use targets::AgentOrchestration;
 
@@ -783,6 +783,12 @@ pub trait OrchestrationServices: Send + Sync + 'static {
     }
 
     fn set_reactivator(&self, _reactivator: Arc<dyn AgentReactivator>) {}
+
+    /// Where a model the user switched to is recorded; `None` keeps no
+    /// recent models.
+    fn model_catalog(&self) -> Option<&ModelCatalog> {
+        None
+    }
 
     fn resolve_target(
         &self,

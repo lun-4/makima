@@ -97,17 +97,16 @@ fn push_recent_row(store: &dyn Store, model: &ModelId) -> Result<Vec<String>, St
     Ok(store.push_recent_model(&serde_json::to_string(model)?, MAX_RECENTS)?)
 }
 
+/// Blocking: the stored recent models, newest first.
+pub fn stored_recents(dir: &StateDir) -> Result<Vec<ModelId>, StorageError> {
+    Ok(decode_recents(dir.store()?.recent_models(MAX_RECENTS)?))
+}
+
 pub fn read_recents(dir: &StateDir) -> Vec<ModelId> {
-    match dir
-        .store()
-        .and_then(|store| store.recent_models(MAX_RECENTS))
-    {
-        Ok(rows) => decode_recents(rows),
-        Err(error) => {
-            warn!(%error, "recent models unreadable, starting over");
-            Vec::new()
-        }
-    }
+    stored_recents(dir).unwrap_or_else(|error| {
+        warn!(%error, "recent models unreadable, starting over");
+        Vec::new()
+    })
 }
 
 #[cfg(test)]

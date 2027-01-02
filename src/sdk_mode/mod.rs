@@ -19,6 +19,7 @@ use event_listener::Event;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
+use futures_lite::future::zip;
 use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
@@ -485,8 +486,13 @@ impl SdkRuntime {
         // An explicit mode supersedes ambient YOLO but must not seed the policy checked on resume.
         permissions_config.yolo = cli.permission_mode.is_none() && yolo;
         let providers = &params.providers;
-        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy));
-        catalog.check_auth(AUTH_CHECK_BOUND).await;
+        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy))
+            .remembering(storage.clone());
+        zip(
+            catalog.check_auth(AUTH_CHECK_BOUND),
+            catalog.recents_loaded(AUTH_CHECK_BOUND),
+        )
+        .await;
         let mut services = SdkServices {
             lua: HeadlessServices::new("SDK", &catalog, params.lua_handle.clone())
                 .ignore_stream_closed(),
@@ -1677,9 +1683,14 @@ fn handle_control_request(
         InboundControlRequestType::SetModel => {
             let requested = cr.request.extra.get("model");
             let current = coordinator.read().model();
-            match smol::block_on(requested_model(requested, current, catalog)) {
-                Some(model) => match smol::block_on(coordinator.set_model(model.into())) {
-                    Ok(_) => writer.emit_control_response(&cr.request_id, ok, None),
+            match smol::block_on(requested_model(requested, current.clone(), catalog)) {
+                Some(model) => match smol::block_on(coordinator.set_model(model.clone().into())) {
+                    Ok(_) => {
+                        if current.as_ref() != Some(&model) {
+                            catalog.record(&model);
+                        }
+                        writer.emit_control_response(&cr.request_id, ok, None)
+                    }
                     Err(error) => {
                         writer.emit_control_response(&cr.request_id, None, Some(error.to_string()))
                     }

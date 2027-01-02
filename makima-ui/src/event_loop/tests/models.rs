@@ -1,13 +1,19 @@
+use super::bars::load_builtins;
 use super::*;
+use crate::components::input::Submission;
 use crate::components::{Action, TEST_MODEL_PROVIDER, key};
 use crate::model_id;
 use makima_providers::test_util::offline_registry;
 use makima_providers::{ModelInfo, PreparedProvider};
+use makima_storage::model::push_recent;
 use test_case::test_case;
 
 const LAST_RUN: &str = "gpt-5.4";
 const SWITCHED: &str = "gpt-5.5";
 const CLOSEST: &str = "gpt-5";
+const MODEL_MENTION: &str = "model:";
+/// Offers the models after `@model:`.
+const MODEL_PLUGIN: &str = "model";
 
 #[test]
 fn login_refresh_reprepares_the_originating_session() {
@@ -268,7 +274,9 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId, &M
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
-            harness.ctx().catalog.record(last_run);
+            load_builtins(harness, &[MODEL_PLUGIN]);
+            push_recent(&harness.ctx().storage, last_run).unwrap();
+            smol::block_on(harness.ctx().catalog.refresh_recents());
             harness.runtime(harness.session())
         },
         |event_loop| {
@@ -283,8 +291,8 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId, &M
     );
 }
 
-/// After a switch, `/model` and `@model:` list the model first, also while the
-/// popup is open, and a closer match still comes first once a filter is typed.
+/// After a switch, `/model` lists the model first, also while the popup is
+/// open, and a closer match still comes first once a filter is typed.
 #[test]
 fn a_switched_model_comes_first_until_a_closer_match_is_typed() {
     with_model_popup(|event_loop, last_run, switched, closest| {
@@ -303,6 +311,48 @@ fn a_switched_model_comes_first_until_a_closer_match_is_typed() {
 
         let filtered = [closest, switched, last_run].map(ModelId::to_string);
         pump_until(event_loop, |event_loop| popup_rows(event_loop) == filtered);
+    });
+}
+
+/// The rows of the open `@` popup.
+fn mention_rows(event_loop: &EventLoop<'_>) -> Vec<String> {
+    let completion = &event_loop.sessions[0].app.file_completion;
+    let rows = completion.match_items();
+    rows.iter().map(|row| row.label.to_string()).collect()
+}
+
+fn type_text(event_loop: &mut EventLoop<'_>, text: &str) {
+    for character in text.chars() {
+        event_loop.handle_input(Event::Key(key(KeyCode::Char(character))));
+    }
+}
+
+/// After a switch, `@model:` lists the model first, and a closer match still
+/// comes first once a filter is typed.
+#[test]
+fn a_switched_model_leads_the_model_mentions() {
+    with_model_popup(|event_loop, last_run, switched, closest| {
+        event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
+        pump_until(event_loop, |event_loop| {
+            popup_begins_with(event_loop, switched)
+        });
+        event_loop.handle_input(Event::Key(key(KeyCode::Esc)));
+        event_loop.sessions[0]
+            .app
+            .input_box
+            .replace(Submission::empty());
+        let mention = |model: &ModelId| format!("{MODEL_MENTION}{model}");
+
+        type_text(event_loop, &format!("@{MODEL_MENTION}"));
+        pump_until(event_loop, |event_loop| {
+            mention_rows(event_loop).first() == Some(&mention(switched))
+        });
+        type_text(event_loop, CLOSEST);
+
+        let filtered = [closest, switched, last_run].map(mention);
+        pump_until(event_loop, |event_loop| {
+            mention_rows(event_loop) == filtered
+        });
     });
 }
 

@@ -60,7 +60,6 @@ use makima_config::UiConfig;
 use makima_config::project::TrustQuestion;
 use makima_domain::ModelPolicy;
 use makima_domain::id::SessionRef;
-use makima_lua::orchestration::ModelCatalog;
 use makima_lua::provider_usage::ProviderSlot;
 use makima_lua::session_host::{HostCtx, SessionHost};
 use makima_lua::{
@@ -1120,8 +1119,7 @@ impl RuntimeHarness {
         providers: Arc<ProviderRegistry>,
     ) -> Self {
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
-        let catalog =
-            ModelCatalog::new(Arc::clone(&providers), Arc::default()).remembering(storage.clone());
+        let catalog = SessionHost::model_catalog(&providers, &Arc::default(), &storage);
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::with_standard(
             &[],

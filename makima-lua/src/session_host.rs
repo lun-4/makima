@@ -266,6 +266,16 @@ impl Default for SessionHost {
 }
 
 impl SessionHost {
+    /// The models of every session of a host, the ones the user switched to
+    /// first, remembered in {storage}.
+    pub fn model_catalog(
+        providers: &Arc<ProviderRegistry>,
+        policy: &Arc<ModelPolicy>,
+        storage: &StateDir,
+    ) -> ModelCatalog {
+        ModelCatalog::new(Arc::clone(providers), Arc::clone(policy)).remembering(storage.clone())
+    }
+
     /// Blocks on the MCP configuration files.
     pub fn start(params: HostParams) -> Self {
         let prepare = default_model_preparer(Arc::clone(&params.providers));
@@ -300,8 +310,7 @@ impl SessionHost {
         };
         let active = model.id.provider.to_string();
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
-        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy))
-            .remembering(storage.clone());
+        let catalog = Self::model_catalog(&providers, &model_policy, &storage);
         let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::prepare(
             &cwd,
             project_config.clone(),

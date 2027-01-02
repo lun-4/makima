@@ -15,6 +15,7 @@ use makima_commands::{
 };
 use makima_storage::checkpoint::CheckpointPublication;
 
+use super::catalog::save_choice;
 use super::{
     AgentOrchestration, CLOSED_TARGET_ERR, OrchestrationServices, PinnedCommandTarget,
     TrustedTarget,
@@ -304,17 +305,13 @@ async fn select_model(
         })
         .await
         .map_err(producer_error)?;
-    let switched = selection.model_id().is_some();
-    if let Some(choice) = choice {
-        choice.save(
-            &commit.config,
-            switched,
-            selection.settings.thinking.is_some(),
-        );
-    }
-    if switched && defaults.is_some() {
-        services.catalog().record(&commit.config.model.id);
-    }
+    save_choice(
+        defaults.is_some().then(|| services.catalog()),
+        choice,
+        &commit.config,
+        &selection,
+        false,
+    );
     Ok(HostResponse::Completed)
 }
 

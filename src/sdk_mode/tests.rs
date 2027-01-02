@@ -43,6 +43,7 @@ use makima_providers::{
 };
 use makima_providers::{Model, StopReason};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredCall,
@@ -4633,6 +4634,47 @@ fn control_request_is_answered_by_its_subtype(request: Value, expected_error: Op
         }
         None => assert_eq!(response["response"]["subtype"], "success"),
     }
+    smol::block_on(session.current().close()).unwrap();
+}
+
+/// A model the client switches to is remembered for the next run.
+#[test]
+fn a_set_model_request_is_remembered() {
+    const REQUEST_ID: &str = "switch";
+    const OTHER_MODEL: &str = "sdk-reset/other";
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().to_path_buf();
+    let storage = StateDir::from_path(cwd.clone());
+    let (out_tx, out_rx) = flume::unbounded();
+    let mut params = reset_sdk_params(cwd);
+    let models =
+        [RESET_MODEL, OTHER_MODEL].map(|spec| ModelInfo::id_only(model_id(spec).id.to_string()));
+    params.providers = makima_lua::test_support::offline_registry(
+        RESET_PROVIDER,
+        Arc::new(Mutex::new(models.to_vec())),
+    );
+    let session = SdkSession::new(params, storage.clone(), out_tx).unwrap();
+    let (user_tx, _user_rx) = flume::unbounded();
+    let message = serde_json::json!({
+        "type": "control_request",
+        "request_id": REQUEST_ID,
+        "request": { "subtype": "set_model", "model": OTHER_MODEL },
+    });
+
+    assert!(
+        handle_sdk_message(&session, &user_tx, serde_json::from_value(message).unwrap()).unwrap()
+    );
+
+    let response = from_fn(|| out_rx.recv_timeout(HANG_GUARD).ok())
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .find(|record| record["type"] == "control_response")
+        .expect("the control request is answered");
+    assert_eq!(response["response"]["subtype"], "success");
+    assert!(OrderedSaves::flush_all(HANG_GUARD));
+    assert_eq!(
+        makima_storage::model::read_recents(&storage).first(),
+        Some(&model_id(OTHER_MODEL))
+    );
     smol::block_on(session.current().close()).unwrap();
 }
 

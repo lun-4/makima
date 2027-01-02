@@ -6503,7 +6503,7 @@ impl AuthSession {
             cwd.path().to_path_buf(),
         );
         params.providers = Arc::clone(&providers);
-        srv.catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
+        srv.catalog = acp_catalog(&params);
         handle_request(
             &mut srv,
             "session/new",
@@ -6549,7 +6549,8 @@ impl AuthSession {
     }
 }
 
-/// A switch over ACP puts the model first in the models of the next session.
+/// A switch over ACP puts the model first in the models of the next session,
+/// and of the next run once the server ended.
 #[test_case(true ; "config_option")]
 #[test_case(false ; "model_command")]
 fn a_switched_model_leads_the_models_of_the_next_session(by_option: bool) {
@@ -6581,6 +6582,10 @@ fn a_switched_model_leads_the_models_of_the_next_session(by_option: bool) {
 
         assert_eq!(session.offered_next().await, [OTHER_SPEC, CURRENT_SPEC]);
         close_session(&mut session.srv).await;
+        flush_saves().await;
+        let next_run = acp_catalog(&session.params);
+        next_run.recents_loaded(HANG_GUARD).await;
+        assert_eq!(next_run.ranked(), [OTHER_SPEC, CURRENT_SPEC].map(model_id));
     });
 }
 

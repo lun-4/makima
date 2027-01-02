@@ -50,6 +50,7 @@ use makima_lua::orchestration::{
 };
 use makima_providers::provider::{BoxFuture, failing};
 use makima_providers::{Message, ModelId, PreparedProvider, ProviderRegistry, TokenUsage};
+use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::{StateDir, client_sessions};
@@ -75,6 +76,9 @@ mod operations;
 use operations::{send_background_command, send_command_turn, send_manual_compaction};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
+/// How long an ending server waits for what it still has to save, such as
+/// the model the client switched to last.
+const SAVES_FLUSH_BOUND: Duration = Duration::from_secs(5);
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
 const INVALID_REQUEST_CODE: i32 = -32600;
 const INVALID_PARAMS_CODE: i32 = -32602;
@@ -353,11 +357,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let mut server = Server {
         out_tx,
-        catalog: ModelCatalog::new(
-            Arc::clone(&params.providers),
-            Arc::clone(&params.model_policy),
-        )
-        .remembering(params.storage.clone()),
+        catalog: acp_catalog(&params),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -406,8 +406,25 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     .await;
     drop(server);
     writer_task.await;
+    flush_saves().await;
 
     Ok(())
+}
+
+/// The models of the client's sessions, the ones it switched to first.
+fn acp_catalog(params: &AcpParams) -> ModelCatalog {
+    ModelCatalog::new(
+        Arc::clone(&params.providers),
+        Arc::clone(&params.model_policy),
+    )
+    .remembering(params.storage.clone())
+}
+
+/// Waits, off the executor, for the saves still queued.
+async fn flush_saves() {
+    if !smol::unblock(|| OrderedSaves::flush_all(SAVES_FLUSH_BOUND)).await {
+        warn!(bound = ?SAVES_FLUSH_BOUND, "some saves were still running when ACP ended");
+    }
 }
 
 /// The client closed its input: the prompt still dispatching and the work in
@@ -927,7 +944,11 @@ async fn open_acp_session(
     validated_project: Option<(ProjectConfig, PermissionsConfig)>,
 ) -> Result<(SessionOptionsSnapshot, String), AcpError> {
     // The server outlives logins and logouts made elsewhere.
-    srv.catalog.check_auth(AUTH_CHECK_BOUND).await;
+    smol::future::zip(
+        srv.catalog.check_auth(AUTH_CHECK_BOUND),
+        srv.catalog.recents_loaded(AUTH_CHECK_BOUND),
+    )
+    .await;
     let mut services = AcpServices {
         lua: HeadlessServices::new("ACP", &srv.catalog, srv.lua_event_handle.clone()),
         params,

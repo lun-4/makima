@@ -251,6 +251,10 @@ impl AgentOrchestration {
 }
 
 impl OrchestrationServices for AgentOrchestration {
+    fn model_catalog(&self) -> Option<&ModelCatalog> {
+        Some(&self.catalog)
+    }
+
     fn roots_for_lifecycle(&self) -> Vec<AgentRef> {
         self.roots().into_iter().map(|root| root.target).collect()
     }

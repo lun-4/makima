@@ -428,9 +428,12 @@ impl SessionControl {
             .await
             .map_err(message)?;
         let config = linked.as_ref().unwrap_or(&*committed.config.config);
-        if root {
-            self.orchestration.catalog().record(&config.model.id);
-        }
+        let model = config.model.id.clone();
+        let record = || {
+            if root {
+                self.orchestration.catalog().record(&model);
+            }
+        };
         if let Some(choice) = defaults {
             choice.save(
                 config,
@@ -444,6 +447,7 @@ impl SessionControl {
                 message: last_message,
             };
             let session = self.link_session(&config, &params, &permissions, parent, &prompt)?;
+            record();
             let provider = PreparedProvider {
                 model: config.model.clone(),
                 provider: Arc::clone(&config.provider),
@@ -455,6 +459,7 @@ impl SessionControl {
             .into());
         }
         let ticket = committed.ticket.ok_or(APPROVAL_CHANGED)?;
+        record();
         Ok(Approval {
             approved: Approved::Implementing(Implementation {
                 run,

@@ -23,7 +23,9 @@ use makima_providers::{ModelSelectionPatch, ModelTier, PreparedProvider, Provide
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 
-use crate::orchestration::{AgentOrchestration, DURABLE_CONFIG_UNAVAILABLE, OrchestrationServices};
+use crate::orchestration::{
+    AgentOrchestration, DURABLE_CONFIG_UNAVAILABLE, OrchestrationServices, save_choice,
+};
 use crate::plan_approval::LinkedSessions;
 
 pub const CONFIG_EXPIRED_ERR: &str = "configuration preparation expired";
@@ -193,10 +195,10 @@ impl SessionControl {
             .map_or_else(|_| Arc::clone(&self.model_policy), |own| own.model_policy);
         let on_root = target.snapshot()?.parent_id.is_none();
         let defaults = (on_root && save != SaveDefaults::Nothing).then(|| self.coordinator.clone());
-        let switches = selection.model_id().is_some();
-        let model_picked = save == SaveDefaults::WithModel || switches;
-        let catalog =
-            (defaults.is_some() && switches).then(|| self.orchestration.catalog().clone());
+        let model_picked = save == SaveDefaults::WithModel;
+        let catalog = defaults
+            .is_some()
+            .then(|| self.orchestration.catalog().clone());
         let prepare = Arc::clone(&self.prepare_model);
         Ok(Box::pin(async move {
             let mut choice = None;
@@ -209,16 +211,13 @@ impl SessionControl {
                 ))
             };
             let commit = prepare_config_change(ticket, change, expiry()).await?;
-            if let Some(choice) = choice {
-                choice.save(
-                    &commit.config,
-                    model_picked,
-                    selection.settings.thinking.is_some(),
-                );
-            }
-            if let Some(catalog) = catalog {
-                catalog.record(&commit.config.model.id);
-            }
+            save_choice(
+                catalog.as_ref(),
+                choice,
+                &commit.config,
+                &selection,
+                model_picked,
+            );
             Ok(Configured::default())
         }))
     }

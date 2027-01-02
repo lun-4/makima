@@ -1,8 +1,8 @@
 use std::future::Future;
+use std::iter;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use std::{iter, mem};
 
 use event_listener::Event;
 use flume::Receiver;
@@ -10,11 +10,12 @@ use futures_lite::future::{or, zip};
 use makima_agent::AgentId;
 use makima_agent::actor::{ConfigChange, ConfigPatch, EffectiveAgentConfig};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
+use makima_agent::session::defaults::DefaultsChoice;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_providers::provider::ModelBatch;
-use makima_providers::{Model, ModelId, ModelTier, ProviderRegistry};
+use makima_providers::{Model, ModelId, ModelSelectionPatch, ModelTier, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_storage::model::{MAX_RECENTS, push_recent, read_recents};
+use makima_storage::model::{MAX_RECENTS, push_recent, stored_recents};
 use makima_storage::ordered_saves::OrderedSaves;
 use smol::{Task, Timer};
 use tracing::warn;
@@ -62,17 +63,31 @@ struct Publisher {
 }
 
 /// The models the user switched a session to, newest first.
-#[derive(Default)]
 struct Recents {
     models: Mutex<Vec<ModelId>>,
     /// Without it they last as long as the process.
     saved: Option<SavedRecents>,
+    /// Disconnects once the stored ones were read the first time.
+    loaded: Receiver<()>,
 }
 
 struct SavedRecents {
     state: StateDir,
     /// Keeps the store off the caller's thread, which may be an executor.
     work: OrderedSaves,
+    /// Recorded here and not in the store yet, oldest first: queued, or
+    /// refused by the store. They stay on top of what the store holds.
+    unsaved: Arc<Mutex<Vec<ModelId>>>,
+}
+
+impl Default for Recents {
+    fn default() -> Self {
+        Self {
+            models: Mutex::default(),
+            saved: None,
+            loaded: flume::bounded(0).1,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,20 +197,42 @@ impl ModelCatalog {
     /// Remembers in {state} the models the user switches to, and first
     /// reads those of earlier runs off the caller's thread.
     pub fn remembering(mut self, state: StateDir) -> Self {
-        let work = OrderedSaves::default();
+        let (loading, loaded) = flume::bounded(0);
         self.publisher.recents = Arc::new(Recents {
             models: Mutex::default(),
             saved: Some(SavedRecents {
-                state: state.clone(),
-                work: work.clone(),
+                state,
+                work: OrderedSaves::default(),
+                unsaved: Arc::default(),
             }),
+            loaded,
         });
-        let publisher = self.publisher.clone();
-        work.queue(move || {
-            publisher.recents.adopt(read_recents(&state));
-            publisher.tell();
-        });
+        let refreshed = self.publisher.refresh_recents();
+        smol::spawn(async move {
+            refreshed.await;
+            drop(loading);
+        })
+        .detach();
         self
+    }
+
+    /// Waits until the stored recent models were read, but no longer than
+    /// {bound}.
+    pub async fn recents_loaded(&self, bound: Duration) {
+        let loaded = self.publisher.recents.loaded.clone();
+        or(
+            async {
+                let _ = loaded.recv_async().await;
+            },
+            expired(bound),
+        )
+        .await;
+    }
+
+    /// Reads the recent models again, as another process may have recorded
+    /// some. Those recorded here and not stored yet stay on top.
+    pub async fn refresh_recents(&self) {
+        self.publisher.refresh_recents().await;
     }
 
     /// The models a user can pick now, in the registry's order; see
@@ -215,6 +252,16 @@ impl ModelCatalog {
         self.publisher.recents.rank(models).0
     }
 
+    /// The model the user switched a session to last, listed or not.
+    pub fn latest_recent(&self) -> Option<ModelId> {
+        self.publisher
+            .recents
+            .models
+            .lock_unpoisoned()
+            .first()
+            .cloned()
+    }
+
     /// The user switched a session to {model}. It goes on top of the recent
     /// models, and is saved off the caller's thread.
     pub fn record(&self, model: &ModelId) {
@@ -225,11 +272,17 @@ impl ModelCatalog {
         let Some(saved) = &recents.saved else {
             return;
         };
+        saved.unsaved.lock_unpoisoned().push(model.clone());
         let (state, model) = (saved.state.clone(), model.clone());
-        saved.work.queue(move || {
-            if let Err(error) = push_recent(&state, &model) {
-                warn!(%error, %model, "recent model not saved");
+        let unsaved = Arc::clone(&saved.unsaved);
+        saved.work.queue(move || match push_recent(&state, &model) {
+            Ok(()) => {
+                let mut unsaved = unsaved.lock_unpoisoned();
+                if let Some(at) = unsaved.iter().position(|kept| *kept == model) {
+                    unsaved.remove(at);
+                }
             }
+            Err(error) => warn!(%error, %model, "recent model not saved"),
         });
     }
 
@@ -355,7 +408,8 @@ impl ModelCatalog {
         let publisher = self.publisher.clone();
         let round = smol::spawn(async move {
             let run = publisher.run(landings, |_| {}, |_| {});
-            zip(publisher.refresh_tiers(), zip(checks, run)).await;
+            let refreshed = zip(publisher.refresh_tiers(), publisher.refresh_recents());
+            zip(refreshed, zip(checks, run)).await;
         });
         let replaced = self.checks.lock_unpoisoned().replace(round);
         drop(replaced);
@@ -407,7 +461,8 @@ impl ModelCatalog {
                 ready.take_if(|_| answered.iter().any(|provider| **provider == *active));
             };
             let run = publisher.run(landings, applied, published);
-            zip(publisher.refresh_tiers(), zip(fetch, run)).await;
+            let refreshed = zip(publisher.refresh_tiers(), publisher.refresh_recents());
+            zip(refreshed, zip(fetch, run)).await;
         });
         Discovery {
             _task: task,
@@ -436,15 +491,20 @@ impl Recents {
         true
     }
 
-    /// The {stored} ones go behind those recorded while they loaded.
-    fn adopt(&self, stored: Vec<ModelId>) {
-        let mut models = self.models.lock_unpoisoned();
-        for model in mem::take(&mut *models).into_iter().chain(stored) {
-            if !models.contains(&model) {
-                models.push(model);
+    /// Shows {stored} below the {unsaved} ones, newest first; false when
+    /// nothing changed.
+    fn adopt(&self, unsaved: &[ModelId], stored: Vec<ModelId>) -> bool {
+        let mut adopted: Vec<ModelId> = Vec::new();
+        for model in unsaved.iter().rev().cloned().chain(stored) {
+            if !adopted.contains(&model) {
+                adopted.push(model);
             }
         }
-        models.truncate(MAX_RECENTS);
+        adopted.truncate(MAX_RECENTS);
+        let mut models = self.models.lock_unpoisoned();
+        let changed = *models != adopted;
+        *models = adopted;
+        changed
     }
 
     /// {models} with the recent ones first, and how many those are.
@@ -468,6 +528,36 @@ impl Publisher {
 
     fn ranked(&self) -> Vec<ModelId> {
         self.recents.rank(self.listed()).0
+    }
+
+    /// Reads the stored recent models behind those saved before, and tells
+    /// when that changes what is shown. A store that cannot be read keeps
+    /// what is shown.
+    fn refresh_recents(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (reply, read) = flume::bounded(1);
+        if let Some(saved) = &self.recents.saved {
+            let publisher = self.clone();
+            let (state, unsaved) = (saved.state.clone(), Arc::clone(&saved.unsaved));
+            saved.work.queue(move || {
+                let changed = match stored_recents(&state) {
+                    Ok(stored) => {
+                        let unsaved = unsaved.lock_unpoisoned().clone();
+                        publisher.recents.adopt(&unsaved, stored)
+                    }
+                    Err(error) => {
+                        warn!(%error, "recent models unreadable");
+                        false
+                    }
+                };
+                if changed {
+                    publisher.tell();
+                }
+                let _ = reply.send(());
+            });
+        }
+        async move {
+            let _ = read.recv_async().await;
+        }
     }
 
     fn forget_capabilities(&self) {
@@ -586,6 +676,30 @@ impl Publisher {
     }
 }
 
+/// What the user chose on a session's main agent, which committed {config}:
+/// {choice} saves it where the session saves defaults, and {catalog} records
+/// the model when {selection} switched to one. {model_picked} saves the
+/// model also when the selection names none.
+pub(crate) fn save_choice(
+    catalog: Option<&ModelCatalog>,
+    choice: Option<DefaultsChoice>,
+    config: &EffectiveAgentConfig,
+    selection: &ModelSelectionPatch,
+    model_picked: bool,
+) {
+    let switched = selection.model_id().is_some();
+    if let Some(choice) = choice {
+        choice.save(
+            config,
+            model_picked || switched,
+            selection.settings.thinking.is_some(),
+        );
+    }
+    if let Some(catalog) = catalog.filter(|_| switched) {
+        catalog.record(&config.model.id);
+    }
+}
+
 fn same_target(left: &EffectiveAgentConfig, right: &EffectiveAgentConfig) -> bool {
     Arc::ptr_eq(&left.provider, &right.provider) && left.model.id == right.model.id
 }
@@ -596,6 +710,7 @@ mod tests {
 
     use makima_agent::test_util::{ForbidStoreCalls, GateStore, HANG_GUARD, poll_until};
     use makima_providers::test_util::offline_models;
+    use makima_storage::model::read_recents;
     use makima_storage::store::fault::FaultStore;
     use makima_storage::store::{StoreError, install};
     use tempfile::TempDir;
@@ -666,9 +781,8 @@ mod tests {
     #[test]
     fn stored_models_go_behind_those_recorded_while_they_loaded() {
         let recents = Recents::default();
-        recents.push(&model(SECOND));
 
-        recents.adopt([THIRD, SECOND, FIRST].map(model).into());
+        recents.adopt(&[model(SECOND)], [THIRD, SECOND, FIRST].map(model).into());
 
         assert_eq!(
             *recents.models.lock_unpoisoned(),
@@ -742,6 +856,44 @@ mod tests {
         let stored = poll_until_saved(&tmp, last);
         let newest_first: Vec<ModelId> = specs.iter().rev().map(|spec| model(spec)).collect();
         assert_eq!(stored, newest_first);
+    }
+
+    /// A session opened at once after the start already ranks what the
+    /// store held.
+    #[test]
+    fn the_stored_models_rank_first_once_they_loaded() {
+        let tmp = TempDir::new().unwrap();
+        push_recent(&state(&tmp), &model(THIRD)).unwrap();
+
+        let catalog = catalog().remembering(state(&tmp));
+        smol::block_on(catalog.recents_loaded(HANG_GUARD));
+
+        assert_eq!(catalog.ranked().first(), Some(&model(THIRD)));
+    }
+
+    /// Another process recorded {THIRD}; a model recorded here that the
+    /// store refused stays on top.
+    #[test_case(false, &[THIRD, FIRST, SECOND] ; "other_process")]
+    #[test_case(true, &[SECOND, THIRD, FIRST] ; "unsaved_here_stays_on_top")]
+    fn a_refresh_brings_what_other_processes_recorded(unsaved_here: bool, expected: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let dir = state(&tmp);
+        let fault = Arc::new(FaultStore::new(dir.store().unwrap()));
+        install(&dir, fault.clone());
+        let running = catalog().remembering(dir.clone());
+        smol::block_on(running.recents_loaded(HANG_GUARD));
+        if unsaved_here {
+            fault.fail_writes(Some(StoreError::Disconnected));
+            running.record(&model(SECOND));
+            smol::block_on(running.refresh_recents());
+            fault.fail_writes(None);
+        }
+        push_recent(&dir, &model(THIRD)).unwrap();
+
+        smol::block_on(running.refresh_recents());
+
+        let expected: Vec<ModelId> = expected.iter().map(|spec| model(spec)).collect();
+        assert_eq!(running.ranked(), expected);
     }
 
     /// What the store holds once {spec} is its newest.
