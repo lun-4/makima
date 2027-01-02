@@ -2,8 +2,8 @@
 //!
 //! Markdown could read a token as a link or as HTML, so each token goes into the markdown as one
 //! stand-in character. Once the lines are painted, the spans that a plugin draws for the token, or
-//! else the token itself, take the place of its stand-in, in the style of what surrounds it. Lines wrap after that, so the
-//! spans need not be as wide as the token.
+//! else the token itself, take the place of its stand-in, in the style of what surrounds it. Lines
+//! wrap after that, so the spans need not be as wide as the token.
 
 use std::mem;
 use std::ops::Range;
