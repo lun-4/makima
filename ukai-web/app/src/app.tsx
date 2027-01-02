@@ -218,9 +218,23 @@ function App() {
     go({ tab: "threads", open: place === "new_thread" ? { new: project } : place.thread });
   }, [place]);
 
-  if (!isKnown) return <Gate />;
-  const list = () => go({ tab: view.tab });
   const show = (id: string) => go({ tab: "threads", open: { thread: id } });
+  const shownNotices = (
+    <div className="notices">
+      {notices.map((notice) => (
+        <Notice key={notice.id} notice={notice} open={notice.thread === shownThread ? undefined : show} />
+      ))}
+    </div>
+  );
+  if (!isKnown) {
+    return (
+      <>
+        <Gate />
+        {shownNotices}
+      </>
+    );
+  }
+  const list = () => go({ tab: view.tab });
   const copyTo = async ({ id, name }: Project, to: string) => {
     try {
       const plan = await shell.ask("_ukai/transfer/plan", { project: id, to, from: null });
@@ -281,11 +295,7 @@ function App() {
           {!open && <p className="empty">Open a thread, or start a new one.</p>}
         </main>
       </div>
-      <div className="notices">
-        {notices.map((notice) => (
-          <Notice key={notice.id} notice={notice} open={notice.thread === shownThread ? undefined : show} />
-        ))}
-      </div>
+      {shownNotices}
       {copying && (
         <Pick
           title={`Copy ${copying.name} to`}
