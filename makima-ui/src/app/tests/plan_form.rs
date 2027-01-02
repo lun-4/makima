@@ -1948,6 +1948,8 @@ fn cancel_preserves_panel_window_and_closes_transient() {
     assert!(app.screen.floats.is_open(), "transient float is focused");
 
     app.handle_cancel();
+    let agent = app.selected_agent_id().unwrap();
+    hear_the_stop(&mut app, agent);
 
     assert_eq!(
         app.screen.floats.panel_reqs().len(),

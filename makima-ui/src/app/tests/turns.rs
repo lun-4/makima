@@ -475,6 +475,8 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
                 .iter()
                 .any(|action| matches!(action, Action::CancelAgent))
         );
+        let agent = app.selected_agent_id().unwrap();
+        hear_the_stop(&mut app, agent);
         app.stand_in_stops();
         assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
         observe_root_presentation(&mut app, RUN_ID + 2);

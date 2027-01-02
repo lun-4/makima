@@ -635,6 +635,13 @@ pub(super) fn pump_until(
     }
 }
 
+/// A key waits for the worker's answer to a stop only for one turn.
+pub(super) fn stop_heard(event_loop: &EventLoop<'_>) -> bool {
+    let app = &event_loop.sessions[0].app;
+    app.selected_agent_id()
+        .is_none_or(|agent| !app.is_stopping(agent))
+}
+
 /// A pid no live process on this machine has.
 const FAKE_PID: u32 = u32::MAX - 1;
 /// SQLite rebuilds the WAL index from the copied WAL, so a crash snapshot

@@ -1232,7 +1232,7 @@ fn cancel_app(app: &mut App) {
 
 /// Waits until the app heard the worker answer the stop of {agent}. A key waits for that answer only
 /// for one turn, and shows the stop once it comes.
-fn hear_the_stop(app: &mut App, agent: AgentId) {
+pub(crate) fn hear_the_stop(app: &mut App, agent: AgentId) {
     wait_for(
         || {
             app.hear_until_now();

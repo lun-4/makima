@@ -568,12 +568,6 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 "UI cancel did not dispatch cancellation"
             );
             let cancelled_turn_id = second.turn_id();
-            // Cancellation fences every presentation at or below the id the
-            // actor held when it cut, so the app never lands behind it.
-            assert!(
-                app.run_id >= displayed_presentation,
-                "cancel must fence at or past the pending presentation"
-            );
             assert!(matches!(
                 second.wait().await,
                 TurnOutcome::Cancelled {
@@ -581,6 +575,14 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                     ..
                 }
             ));
+            let agent = app.selected_agent_id().unwrap();
+            crate::app::tests::hear_the_stop(&mut app, agent);
+            // Cancellation fences every presentation at or below the id the
+            // actor held when it cut, so the app never lands behind it.
+            assert!(
+                app.run_id >= displayed_presentation,
+                "cancel must fence at or past the pending presentation"
+            );
             assert!(queue.is_empty());
             assert!(released.is_empty());
             for envelope in buffered {

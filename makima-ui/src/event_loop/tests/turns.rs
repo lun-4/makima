@@ -728,6 +728,7 @@ fn a_message_joins_a_goal_follow_up(steering: GoalSteering, status: &str) {
                 let escape = Event::Key(crate::components::key(KeyCode::Esc));
                 event_loop.handle_input(escape.clone());
                 event_loop.handle_input(escape);
+                pump_until(event_loop, stop_heard);
                 assert!(actor.pending_submissions().is_empty());
             }
         }
@@ -1445,6 +1446,7 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
                 for _ in 0..2 {
                     event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
                 }
+                pump_until(event_loop, stop_heard);
                 let app = &event_loop.sessions[0].app;
                 assert!(!actor.input_held());
                 assert!(app.queue.is_empty());
