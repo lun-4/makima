@@ -473,15 +473,17 @@ fn label_policies_reply_per_label_and_announce_each_change() {
     );
 }
 
-/// A renderer draws the tokens of its prefix. Without one, or when it fails, a token has no look,
-/// and a change of renderers is announced.
+/// A renderer draws the tokens of its prefix. Without one, or when it fails, a token has no look.
+/// One that runs too long is cut off. A failed load leaves none behind, and unloading the plugin
+/// that drew a prefix gives it back to the one before. Each change is announced.
 #[test]
 fn reference_renderers_draw_their_tokens_and_announce_each_change() {
     use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
-    use makima_lua::{RenderedToken, UiAction};
+    use makima_lua::{EventHandle, RenderedToken, UiAction};
     use makima_protocol::reference::IntentToken;
 
-    const PLAIN: &str = "@skill:rev";
+    const PLAIN: &str = "#skill:rev";
+    const EARLIER_PLAIN: &str = "@skill:rev";
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let actions = host.ui_action_rx();
     actions.drain();
@@ -490,11 +492,28 @@ fn reference_renderers_draw_their_tokens_and_announce_each_change() {
         prefix: prefix.to_owned(),
         value: "rev".to_owned(),
     };
+    let skill_text = |handle: &EventHandle| {
+        let rendered = handle.render_references_for_test(vec![token("skill")]);
+        rendered[0]
+            .as_ref()
+            .map(|it| (it.text.clone(), it.spans.spans.len()))
+    };
+    assert_eq!(skill_text(&handle), None);
+    host.load_source(
+        "earlier",
+        &format!(
+            r#"makima.api.register_reference_renderer("skill", function(ref)
+                return {{ text = "{EARLIER_PLAIN}", spans = {{ {{ ref.prefix }}, {{ ref.value }} }} }}
+            end)"#
+        ),
+    )
+    .unwrap();
+    assert_eq!(skill_text(&handle), Some((EARLIER_PLAIN.to_owned(), 2)));
     host.load_source(
         "draws",
         &format!(
             r#"makima.api.register_reference_renderer("skill", function(ref)
-                return {{ text = "{PLAIN}", spans = {{ {{ ref.prefix, "keyword" }}, {{ ref.value }} }}, chip = true }}
+                return {{ text = "{PLAIN}", spans = {{ {{ ref.prefix, "keyword" }}, {{ ref.value }}, {{ "!" }} }}, chip = true }}
             end)
             makima.api.register_reference_renderer("broken", function() error("boom") end)"#
         ),
@@ -512,22 +531,41 @@ fn reference_renderers_draw_their_tokens_and_announce_each_change() {
             spans: vec![
                 span("skill", SpanStyle::Named("keyword".to_owned())),
                 span("rev", SpanStyle::Default),
+                span("!", SpanStyle::Default),
             ],
         },
         chip: true,
     };
     assert_eq!(rendered, [Some(drawn), None, None]);
 
-    host.unload("draws").unwrap();
-    let bundled = handle.render_references_for_test(vec![token("skill")]);
-    assert_eq!(
-        bundled,
-        [None],
-        "the renderer of the skill plugin was replaced, not kept"
+    let failed = host.load_source(
+        "fails",
+        r#"makima.api.register_reference_renderer("none", function() return { text = "x" } end)
+        error("the load fails")"#,
     );
+    assert!(failed.is_err());
+    assert_eq!(
+        handle.render_references_for_test(vec![token("none")]),
+        [None]
+    );
+
+    host.load_source(
+        "waits",
+        r#"makima.api.register_reference_renderer("slow", function()
+            makima.async.sleep(60000)
+            return { text = "never" }
+        end)"#,
+    )
+    .unwrap();
+    let rendered = handle.render_references_for_test(vec![token("skill"), token("slow")]);
+    assert!(rendered[0].is_some());
+    assert_eq!(rendered[1], None, "a renderer that waits is cut off");
+
+    host.unload("draws").unwrap();
+    assert_eq!(skill_text(&handle), Some((EARLIER_PLAIN.to_owned(), 2)));
     let changes = actions
         .try_iter()
         .filter(|action| matches!(action, UiAction::RenderersChanged))
         .count();
-    assert_eq!(changes, 3);
+    assert_eq!(changes, 4);
 }

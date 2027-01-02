@@ -9,7 +9,7 @@ use crate::api::completion::{CompletionStore, ExpanderStore, PendingPrefixFns};
 use crate::api::keymap::{KeymapStore, PendingKeymapStore, PendingKeymaps};
 use crate::api::options::{PendingPluginOptionSpecs, PluginOptionSpecs};
 use crate::api::provider::{PendingProviders, ProviderStore};
-use crate::api::renderer::Renderers;
+use crate::api::renderer::{PendingRenderers, Renderers};
 use crate::api::session_option::PendingSessionOptions;
 use crate::api::slot::{PendingSlotStore, SlotStore};
 use crate::api::state::{PendingState, StateStore};
@@ -151,6 +151,7 @@ pub(crate) struct PluginRegistrations {
     pub(crate) options: PendingPluginOptionSpecs,
     pub(crate) sources: PendingPrefixFns,
     pub(crate) expanders: PendingPrefixFns,
+    pub(crate) renderers: PendingRenderers,
     pub(crate) slots: PendingSlotStore,
     pub(crate) prompts: PendingPromptHintCallbacks,
     pub(crate) hint: PendingHintStore,
@@ -185,6 +186,7 @@ impl PluginRegistrations {
             options: Arc::default(),
             sources: Arc::default(),
             expanders: Arc::default(),
+            renderers: Arc::default(),
             slots: Arc::new(Mutex::new(slots)),
             prompts: Arc::default(),
             hint: Arc::default(),
@@ -266,6 +268,7 @@ impl PluginRegistrations {
         if let Some(mut store) = lua.app_data_mut::<ExpanderStore>() {
             store.0.insert(Arc::clone(plugin), expanders);
         }
+        crate::api::renderer::commit_pending(lua, plugin, &self.renderers);
     }
 
     fn commit_keymaps(&self, lua: &Lua, plugin: &Arc<str>) {

@@ -167,8 +167,8 @@ struct SelectedMessage<'a> {
 
 impl<'a> SelectedMessage<'a> {
     /// All of `text`, however much of the message was selected.
-    fn whole(prefix: &str, text: &'a str, width: u16) -> Self {
-        let (text, lines) = render_message(text, width, None);
+    fn whole(prefix: &str, text: Cow<'a, str>, width: u16) -> Self {
+        let (_, lines) = render_message(&text, width, None);
         let start = Position { line: 0, offset: 0 };
         let end = Position {
             line: lines.len().saturating_sub(1),
@@ -237,10 +237,17 @@ impl Selected<'_> {
         }
         let prefix = message_prefix(message, &style);
         if is_image_only(message) {
-            let image = SelectedMessage::whole(prefix, IMAGE_PLACEHOLDER, segment.layout_width);
+            let image =
+                SelectedMessage::whole(prefix, IMAGE_PLACEHOLDER.into(), segment.layout_width);
             return Some(image);
         }
         let text = visible_message_text(message);
+        // Plugins draw its intent tokens in columns that the text does not have, so any part of
+        // it stands for all of it, with the text that stands in for each token.
+        if !message.references.is_empty() {
+            let text = makima_client::plain(text, &message.references);
+            return Some(SelectedMessage::whole(prefix, text, segment.layout_width));
+        }
         let (text, lines) = render_message(text, segment.layout_width, style.max_line_bytes);
 
         // A plan has a rule above it. A prefix that does not share the first line has

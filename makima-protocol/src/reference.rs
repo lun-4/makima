@@ -93,21 +93,21 @@ pub struct Rendering {
 /// The intent tokens in {text}, each with its byte range, `<` and `>` included. A prefix starts with
 /// an ASCII letter and has letters, digits, `_` and `-`; the value has no `<`, `>` or line break.
 pub fn intent_tokens(text: &str) -> impl Iterator<Item = (Range<usize>, IntentToken)> + '_ {
+    let is_prefix = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     text.match_indices('<').filter_map(move |(start, _)| {
         let rest = &text[start + 1..];
-        let colon = rest.find(':')?;
-        let prefix = &rest[..colon];
-        let mut chars = prefix.chars();
-        let is_prefix = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        let after = &rest[colon + 1..];
-        let close = after.find(['>', '<', '\n'])?;
-        let is_closed = after[close..].starts_with('>');
-        (is_prefix && is_closed && close > 0).then(|| {
-            let end = start + 1 + colon + 1 + close + 1;
+        let prefix_len = rest.find(|c| !is_prefix(c)).unwrap_or(rest.len());
+        let prefix = &rest[..prefix_len];
+        let value = rest[prefix_len..].strip_prefix(':')?;
+        let close = value.find(['>', '<', '\n'])?;
+        let is_token = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && close > 0
+            && value[close..].starts_with('>');
+        is_token.then(|| {
+            let end = start + 1 + prefix_len + 1 + close + 1;
             let token = IntentToken {
                 prefix: prefix.to_owned(),
-                value: after[..close].to_owned(),
+                value: value[..close].to_owned(),
             };
             (start..end, token)
         })

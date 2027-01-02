@@ -40,6 +40,7 @@ use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
+use futures_lite::future::or;
 use luau_host::INTERRUPT_DEADLINE_MSG;
 use makima_agent::cancel::{CancelMap, CancelToken};
 use makima_agent::permissions::PluginRuleStore;
@@ -61,7 +62,7 @@ use std::time::{Duration, Instant};
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
-/// A token shows as it is while its renderer runs, so one that takes longer is cut off.
+/// Tokens show as they are while their renderers run, so those that take longer are cut off.
 const RENDERER_DEADLINE: Duration = Duration::from_millis(500);
 
 /// The argument a tool buffer's click handler receives.
@@ -937,6 +938,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::RenderReferences { tokens, reply } => {
                             let lua = rt.lua.clone();
                             let slot = GateGuard::new(&gate);
+                            // One deadline for all of them: a slow renderer must not keep the
+                            // others from the screen. What is not done by then shows as it is.
+                            let deadline = Instant::now() + RENDERER_DEADLINE;
                             ex.spawn(async move {
                                 let mut rendered = Vec::with_capacity(tokens.len());
                                 for token in &tokens {
@@ -944,14 +948,17 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         rendered.push(None);
                                         continue;
                                     };
-                                    let deadline = Instant::now() + RENDERER_DEADLINE;
                                     let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
                                     let call = ScopedFuture::new(
                                         lua.clone(),
                                         cell.into_handle(),
                                         renderer::render(&lua, f, token),
                                     );
-                                    rendered.push(call.await);
+                                    let late = async {
+                                        smol::Timer::at(deadline).await;
+                                        None
+                                    };
+                                    rendered.push(or(call, late).await);
                                 }
                                 drop(slot);
                                 reply(rendered);

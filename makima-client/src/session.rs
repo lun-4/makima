@@ -33,7 +33,7 @@ use makima_protocol::{
         TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
-    reference::{ExpandParams, InputSurface, IntentToken},
+    reference::{ExpandParams, InputSurface},
     rpc::NO_CLIENT_ATTACHED_CODE,
     session::{HoldParams, SESSION_REFUSED_CODE},
     subscribe::{SessionParams, SubscribeParams},
@@ -58,7 +58,7 @@ use crate::{
     items::Items,
     journal::{Cursor, Journal, ModelCall},
     live::Lives,
-    looks::Looks,
+    looks::{self, Looks},
     out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, json, read},
     queue::{Queue, Unsettled, Waits, Way},
     setup::Setups,
@@ -178,8 +178,8 @@ enum About {
     History,
     /// What plugins call somebody who writes.
     Name(Writer),
-    /// How plugins draw these tokens.
-    Looks(Vec<IntentToken>),
+    /// How plugins draw the tokens that were asked for.
+    Looks(looks::Question),
     /// What the user wrote into a file.
     Saved,
     /// The same, after the editor with this number was over.
@@ -1664,11 +1664,11 @@ impl Session {
                     composer.remembers(entries.into_iter().map(|entry| entry.text).collect());
                 }
             }
-            (About::Looks(tokens), answer) => {
+            (About::Looks(asked), answer) => {
                 let drawn = answer.ok();
                 let drawn =
                     drawn.and_then(|it| read::<Renderings>(turn.out, REFERENCES_RENDER, &it));
-                let changed = self.looks.answered(tokens, drawn.map(|it| it.renderings));
+                let changed = self.looks.answered(asked, drawn.map(|it| it.renderings));
                 self.items.relooked(&changed);
                 self.conversations.relooked(&changed);
             }
@@ -2654,14 +2654,18 @@ impl Session {
             for (call, asked) in self.calls.ask_refused(&self.journal) {
                 self.ask(turn, &asked, About::LateBody(call));
             }
+            if let Some(title) = self.journal.title() {
+                self.looks.want(title);
+            }
+            self.queue.want_looks(&mut self.looks);
             self.ask_looks(turn);
         }
         parts
     }
 
     fn ask_looks(&mut self, turn: &mut Turn<'_>) {
-        if let Some((tokens, call)) = self.looks.ask() {
-            self.ask(turn, &call, About::Looks(tokens));
+        if let Some((asked, call)) = self.looks.ask() {
+            self.ask(turn, &call, About::Looks(asked));
         }
     }
 

@@ -17,7 +17,7 @@ pub use ukai_core_host::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, MadeCall, Milestone,
         Model, NewThread, Notice, Place, Placement, PlanChoice, PlanOffer, Project, ProjectCopy,
-        Question, QuestionOption, Queued, Revocation, SessionLink as ThreadLink,
+        Question, QuestionOption, Queued, Reference, Revocation, SessionLink as ThreadLink,
         SessionPart as ThreadPart, Setup, Spent, StartQuestion, Status, Surface, Task,
         ThinkingChoice, Thread, ThreadState, ToolState, Used, Waiting,
     },
@@ -677,11 +677,20 @@ pub struct Agent {
     pub name: String,
 }
 
+#[uniffi::remote(Record)]
+pub struct Reference {
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
+    pub look: Raw,
+}
+
 #[uniffi::remote(Enum)]
 pub enum Item {
     User {
         text: String,
         pictures: u32,
+        references: Vec<Reference>,
     },
     Agent {
         text: String,

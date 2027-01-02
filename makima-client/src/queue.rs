@@ -599,6 +599,20 @@ impl Queue {
         self.moves_until.take_if(|until| *until <= now);
     }
 
+    /// The tokens in what waits, of every agent, are on screen.
+    pub(crate) fn want_looks(&self, looks: &mut Looks) {
+        for sent in self.sent.values() {
+            looks.want(&sent.message.text);
+        }
+        for standing in self.standings.values() {
+            for entry in &standing.queue {
+                if let Queueing::Message { text, .. } = entry {
+                    looks.want(text);
+                }
+            }
+        }
+    }
+
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, looks: &mut Looks, parts: &mut Vec<SessionPart>) {
         let mut waiting = Waiting {

@@ -131,6 +131,15 @@ fn snapshot_inline(style: &buffer::InlineStyle) -> InlineStyle {
     }
 }
 
+pub(in crate::wire) fn rendering(rendered: RenderedToken) -> Rendering {
+    let RenderedToken { text, spans, chip } = rendered;
+    Rendering {
+        text,
+        spans: wire_line(&spans).spans,
+        chip,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,14 +154,5 @@ mod tests {
             .map(|line| old.iter().any(|known| Arc::ptr_eq(known, line)))
             .collect();
         assert_eq!(shared, [true, false, true, true]);
-    }
-}
-
-pub(in crate::wire) fn rendering(rendered: RenderedToken) -> Rendering {
-    let RenderedToken { text, spans, chip } = rendered;
-    Rendering {
-        text,
-        spans: wire_line(&spans).spans,
-        chip,
     }
 }

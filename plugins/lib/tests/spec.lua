@@ -2385,6 +2385,21 @@ case("partial_cut_of_an_empty_collector_claims_no_output", function()
   eq(reply.output_limits.trailer, "[timed out after 30s, no output before the cut]")
 end)
 
+case("reference_chip_draws_the_prefix_and_the_value_as_two_parts", function()
+  local render = require("makima.reference_chip").renderer("skill")
+  local drawn = render({ prefix = "skill", value = "rev" })
+  eq(drawn.text, "@skill:rev")
+  eq(drawn.chip, true)
+  eq(drawn.spans[1][1], "skill")
+  eq(drawn.spans[1][2], "completion.skill")
+  eq(drawn.spans[2][1], "rev")
+end)
+
+case("reference_chip_quotes_a_value_as_the_popup_writes_it", function()
+  local render = require("makima.reference_chip").renderer("model")
+  eq(render({ prefix = "model", value = 'a "b"' }).text, '@model:"a \\"b\\""')
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

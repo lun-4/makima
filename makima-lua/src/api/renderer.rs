@@ -1,19 +1,23 @@
 //! `makima.api.register_reference_renderer`: how plugins draw the intent tokens, such as
-//! `<skill:rev>`, that expanders leave in messages. One renderer per prefix, the last
-//! registration winning. Clients ask for the tokens they show, cache the answer, and ask again
-//! once a renderer changes.
+//! `<skill:rev>`, that expanders leave in messages. Of the renderers for one prefix the last one
+//! registered draws; when its plugin unloads, the one before it draws again. What a plugin
+//! registers while it loads counts once the load succeeds. Clients ask for the tokens they show,
+//! cache the answer, and ask again once the renderers change.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::mem;
+use std::sync::{Arc, Mutex};
+
+use makima_domain::LockExt;
 
 use makima_agent::SnapshotLine;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_protocol::reference::IntentToken;
-use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
+use mlua::{Function, Lua, Result as LuaResult};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_errors::AgentApiError;
-use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::registry::PluginRegistry;
 use crate::api::ui::buf::LuaLine;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::lua_serde::{from_lua, to_lua};
@@ -43,36 +47,61 @@ pub struct RenderedToken {
     pub chip: bool,
 }
 
+/// A renderer, and when it was registered.
+pub(crate) struct Registered {
+    order: u64,
+    f: Function,
+}
+
+/// What one plugin registered, by prefix.
+pub(crate) type PluginRenderers = HashMap<String, Registered>;
+/// What a plugin that loads registered, until the load succeeds.
+pub(crate) type PendingRenderers = Arc<Mutex<PluginRenderers>>;
+
 #[derive(Default)]
-pub(crate) struct Renderers(HashMap<String, (Arc<str>, RegistryKey)>);
+pub(crate) struct Renderers {
+    by_plugin: HashMap<Arc<str>, PluginRenderers>,
+    registered: u64,
+}
 
 impl Renderers {
-    fn function(&self, lua: &Lua, prefix: &str) -> Option<Function> {
-        lua.registry_value(&self.0.get(prefix)?.1).ok()
+    fn function(&self, prefix: &str) -> Option<Function> {
+        let owned = self.by_plugin.values().filter_map(|it| it.get(prefix));
+        owned.max_by_key(|it| it.order).map(|it| it.f.clone())
+    }
+
+    fn next(&mut self, f: Function) -> Registered {
+        self.registered += 1;
+        Registered {
+            order: self.registered,
+            f,
+        }
     }
 }
 
 impl PluginRegistry for Renderers {
-    type Released = Vec<RegistryKey>;
+    type Released = Option<PluginRenderers>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Self::Released {
-        let owned: Vec<String> = self
-            .0
-            .iter()
-            .filter(|(_, (owner, _))| owner.as_ref() == plugin)
-            .map(|(prefix, _)| prefix.clone())
-            .collect();
-        owned
-            .iter()
-            .filter_map(|prefix| Some(self.0.remove(prefix)?.1))
-            .collect()
+        self.by_plugin.remove(plugin)
     }
 
     fn settle(lua: &Lua, released: Self::Released) {
-        if !released.is_empty() {
-            release_keys(lua, released);
+        if released.is_some_and(|it| !it.is_empty()) {
             notify(lua);
         }
+    }
+}
+
+/// What {plugin} registered while it loaded takes the place of what it had.
+pub(crate) fn commit_pending(lua: &Lua, plugin: &Arc<str>, pending: &PendingRenderers) {
+    let registered = mem::take(&mut *pending.lock_unpoisoned());
+    let has_any = !registered.is_empty();
+    let replaced = lua
+        .app_data_mut::<Renderers>()
+        .and_then(|mut store| store.by_plugin.insert(Arc::clone(plugin), registered));
+    if has_any || replaced.is_some_and(|it| !it.is_empty()) {
+        notify(lua);
     }
 }
 
@@ -107,6 +136,7 @@ fn notify(lua: &Lua) {
 fn register_reference_renderer(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
+    #[ctx] pending: PendingRenderers,
     prefix: String,
     f: Option<Function>,
 ) -> LuaResult<Pair<bool>> {
@@ -114,40 +144,44 @@ fn register_reference_renderer(
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let key = f.map(|f| lua.create_registry_value(f)).transpose()?;
-    let replaced = {
-        let mut renderers = lua
-            .app_data_mut::<Renderers>()
-            .ok_or_else(|| mlua::Error::runtime("reference renderers not available"))?;
-        match key {
-            Some(key) => renderers.0.insert(prefix, (plugin, key)),
-            None if renderers
-                .0
-                .get(&prefix)
-                .is_some_and(|(owner, _)| *owner == plugin) =>
-            {
-                renderers.0.remove(&prefix)
-            }
-            None => return Ok((Some(true), None)),
+    let mut store = lua
+        .app_data_mut::<Renderers>()
+        .ok_or_else(|| mlua::Error::runtime("reference renderers not available"))?;
+    let registered = f.map(|f| store.next(f));
+    if crate::runtime::loading_plugin_is(lua, &plugin) {
+        let mut pending = pending.lock_unpoisoned();
+        match registered {
+            Some(registered) => pending.insert(prefix, registered),
+            None => pending.remove(&prefix),
+        };
+        return Ok((Some(true), None));
+    }
+    let own = store.by_plugin.entry(plugin).or_default();
+    let changed = match registered {
+        Some(registered) => {
+            own.insert(prefix, registered);
+            true
         }
+        None => own.remove(&prefix).is_some(),
     };
-    release_keys(lua, replaced.map(|(_, key)| key));
-    notify(lua);
+    drop(store);
+    if changed {
+        notify(lua);
+    }
     Ok((Some(true), None))
 }
 
 lua_table! {
     /// How intent tokens such as `<skill:rev>` are drawn in messages. The built-in `skill`,
     /// `task`, and `model` plugins draw theirs as chips.
-    extend "makima.api" => pub(crate) fn add_renderer_fns(plugin: Arc<str>), DOCS [
-        register_reference_renderer(plugin),
+    extend "makima.api" => pub(crate) fn add_renderer_fns(plugin: Arc<str>, pending: PendingRenderers), DOCS [
+        register_reference_renderer(plugin, pending),
     ]
 }
 
 /// The renderer of {token}'s prefix, if a plugin registered one.
 pub(crate) fn renderer_for(lua: &Lua, token: &IntentToken) -> Option<Function> {
-    lua.app_data_ref::<Renderers>()?
-        .function(lua, &token.prefix)
+    lua.app_data_ref::<Renderers>()?.function(&token.prefix)
 }
 
 /// Runs {f} for {token}. `None` when it fails or returns something else; both log a warning.

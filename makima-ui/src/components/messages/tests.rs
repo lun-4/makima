@@ -3690,40 +3690,40 @@ fn what_is_above_a_change_is_not_laid_out_again() {
 }
 
 /// A token that a plugin draws shows as its spans once the session knows them. One without a
-/// rendering stays as it is, and search finds the text that stands in for the token.
+/// rendering stays as it is. Search and copying find the text that stands in for the token.
 #[test]
 fn intent_tokens_show_as_their_plugins_draw_them() {
     const SAID: &str = "<skill:rev> and <x:y>";
     const PLAIN: &str = "@skill:rev";
-    let mut panel = panel_with_tools(&[]);
+    const SHOWN_PLAIN: &str = "@skill:rev and <x:y>";
+    let mut panel = Shown::of(MessagesPanel::new(
+        UiConfig {
+            copy_markdown: true,
+            ..UiConfig::default()
+        },
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    ));
     let said = |references| Item::User {
         text: SAID.into(),
         pictures: 0,
         references,
     };
     panel.add(said(Vec::new()));
-    render(&mut panel, 80, 4);
-    assert!(line_text(&panel, 0).contains(SAID));
+    assert!(buffer_text(&render(&mut panel, 80, 4)).contains("<x:y>"));
     let look = json!({ "text": PLAIN, "chip": true,
         "spans": [{ "text": "skill", "style": { "named": "keyword" } }, { "text": "rev" }] });
-    let reference = from_value(json!({
-        "start": 0, "end": 11, "text": PLAIN, "look": look,
-    }))
-    .unwrap();
-    panel.items[0] = said(vec![reference]);
+    let reference = from_value(json!({ "start": 0, "end": 11, "text": PLAIN, "look": look }));
+    panel.items[0] = said(vec![reference.unwrap()]);
     panel.show(0);
-    render(&mut panel, 80, 4);
-    let shown = line_text(&panel, 0);
+    let shown = buffer_text(&render(&mut panel, 80, 4));
     assert!(
         shown.contains(" skill ") && shown.contains(" rev "),
         "{shown}"
     );
     assert!(!shown.contains("<skill:rev>"), "{shown}");
     assert!(shown.contains(" and <x:y>"), "{shown}");
+    assert!(line_text(&panel, 0).ends_with(SHOWN_PLAIN));
     let texts = panel.search_texts();
-    assert!(
-        texts
-            .iter()
-            .any(|(_, text)| text.contains("@skill:rev and <x:y>"))
-    );
+    assert!(texts.iter().any(|(_, text)| text.ends_with(SHOWN_PLAIN)));
 }
