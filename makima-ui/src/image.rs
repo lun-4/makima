@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use image::{ImageBuffer, ImageFormat, ImageReader, RgbaImage};
@@ -24,6 +25,10 @@ const LINK_TAIL: char = ')';
 const LINK_OPEN: char = '(';
 const WEB_SCHEMES: [&str; 2] = ["http", "https"];
 pub(crate) const NOT_AN_IMAGE: &str = "the address gives no PNG, JPEG, GIF or WebP image";
+/// How long reading the address of an image may take in all, redirects and
+/// retries included. After that its text stays as it is.
+const LINK_DEADLINE: Duration = Duration::from_secs(15);
+const LINK_TIMED_OUT: &str = "the address timed out after";
 pub(crate) const NO_CLIPBOARD_IMAGE: &str = "the clipboard holds no image, and no path of one";
 
 /// `![alt](url)` in a prompt, with a web address.
@@ -182,7 +187,19 @@ pub(crate) fn url_name(url: &str) -> String {
 /// Reads {url} through the guard against private addresses of
 /// `makima.net.request`, and takes only what is an image.
 pub(crate) fn load_url(url: &str) -> Result<Pasted, String> {
-    let bytes = smol::block_on(makima_lua::fetch_guarded(url, MAX_IMAGE_BYTES))?;
+    load_url_within(url, LINK_DEADLINE)
+}
+
+fn load_url_within(url: &str, deadline: Duration) -> Result<Pasted, String> {
+    let timed_out = async {
+        smol::Timer::after(deadline).await;
+        Err(format!(
+            "{LINK_TIMED_OUT} {} s: {url}",
+            deadline.as_secs_f32()
+        ))
+    };
+    let fetched = makima_lua::fetch_guarded(url, MAX_IMAGE_BYTES);
+    let bytes = smol::block_on(smol::future::or(fetched, timed_out))?;
     let source = image_of(&bytes)?;
     Ok(Pasted {
         source,
@@ -271,10 +288,24 @@ fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, S
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::net::TcpListener;
+    use std::slice;
 
     use super::*;
     use tempfile::tempdir;
     use test_case::test_case;
+
+    /// A server that takes the connection and never answers.
+    #[test]
+    fn an_address_that_never_answers_times_out() {
+        const SHORT_DEADLINE: Duration = Duration::from_millis(200);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        makima_lua::set_allowed_private_hosts(slice::from_ref(&authority));
+        let url = format!("http://{authority}/shot.png");
+        let error = load_url_within(&url, SHORT_DEADLINE).err().unwrap();
+        assert!(error.starts_with(LINK_TIMED_OUT), "{error}");
+    }
 
     #[test_case("file:///home/user/photo.png",      "/home/user/photo.png",  ImageMediaType::Png  ; "file_uri_png")]
     #[test_case("file:///home/user/photo.jpg",      "/home/user/photo.jpg",  ImageMediaType::Jpeg ; "file_uri_jpg")]
