@@ -539,7 +539,8 @@ mod tests {
                 if i > 0 {
                     cache.push(Segment::spacer(i));
                 }
-                let lines = build_message_lines(message, layout_width);
+                let lines =
+                    build_message_lines(message, layout_width, super::super::mark::chip_end(false));
                 let mut segment = Segment::drawn(Some(RowName::Message(i)), lines);
                 segment.layout_width = layout_width;
                 cache.push(segment);

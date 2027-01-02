@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Item, Project, Queued, SessionAction } from "../generated/core.ts";
+import type { Item, Project, Queued, Reference, SessionAction } from "../generated/core.ts";
 import type {
   BufferSnapshot,
   BuiltinAction,
@@ -110,6 +110,22 @@ function clip(text: string): string {
   return lines.length > SHOWN_LINES ? `${shown}\n… ${lines.length - SHOWN_LINES} more lines` : shown;
 }
 
+/** {text} with the text that plugins draw for each of its intent tokens, which {references} has in bytes. */
+function plain(text: string, references: Array<Reference> = []): string {
+  if (references.length === 0) {
+    return text;
+  }
+  const bytes = new TextEncoder().encode(text);
+  const decoder = new TextDecoder();
+  let at = 0;
+  let shown = "";
+  for (const reference of references) {
+    shown += decoder.decode(bytes.subarray(at, reference.start)) + reference.text;
+    at = reference.end;
+  }
+  return shown + decoder.decode(bytes.subarray(at));
+}
+
 function Writer({ name }: { name: string | null }) {
   return name ? <div className="writer">{name}</div> : null;
 }
@@ -122,7 +138,7 @@ const Entry = memo(function Entry(props: { thread: string; at: number; item: Exc
         {Array.from({ length: item.user.pictures }, (_, picture) => (
           <Image key={picture} thread={thread} item={at} picture={picture} />
         ))}
-        <div className="pre">{item.user.text}</div>
+        <div className="pre">{plain(item.user.text, item.user.references)}</div>
       </div>
     );
   }

@@ -4,6 +4,7 @@ local REFERENCE_FILE = "lua-api.md"
 local REFERENCE_UNAVAILABLE = "(unavailable; full reference inlined below)"
 local shorten_path = require("makima.shorten_path")
 local ToolView = require("makima.tool_view")
+local ReferenceChip = require("makima.reference_chip")
 local helpers = require("skill_helpers")
 local parse_frontmatter = helpers.parse_frontmatter
 local build_skill_list = helpers.build_skill_list
@@ -284,6 +285,7 @@ end
 
 makima.api.register_expander("skill", expand_skill)
 makima.api.register_expander("s", expand_skill)
+makima.api.register_reference_renderer("skill", ReferenceChip.renderer("skill"))
 
 -- `after_instructions` is a system-only slot, so this teaches the main agent
 -- what the token means without costing subagent prompts any tokens.

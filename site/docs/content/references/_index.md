@@ -88,3 +88,21 @@ makima.api.register_expander("ticket", function(ref)
   return "<ticket:" .. ref.value .. ">", nil
 end)
 ```
+
+## How sent references look
+
+The message keeps the intent token, because that is what the agent reads. A plugin decides how the token looks on screen. The built-in ones draw `<skill:pdf>` as a chip with two parts, `skill` and `pdf`, and the session title, the search and the queue show `@skill:pdf`, as you typed it. A token without a renderer shows as it is.
+
+A renderer gets the prefix and the value and returns spans, in the same form as `buf:line`, and a plain text. It cannot change the rest of the message. When it fails or takes too long, the token shows as it is.
+
+```lua
+makima.api.register_reference_renderer("ticket", function(ref)
+  return {
+    text = "@ticket:" .. ref.value,
+    spans = { { "ticket", "keyword" }, { ref.value } },
+    chip = true,
+  }
+end)
+```
+
+See [`register_reference_renderer`](/docs/lua-api/#makima-api-register_reference_renderer).

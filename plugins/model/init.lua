@@ -5,6 +5,8 @@
 -- at submit. Standalone `@model:` with no subagent has no effect: use `/model`
 -- to switch the session model.
 
+local ReferenceChip = require("makima.reference_chip")
+
 makima.api.register_completion_source("model", {
   get_items = function(ctx)
     local models = ctx.models or {}
@@ -27,6 +29,7 @@ end
 
 makima.api.register_expander("model", expand_model)
 makima.api.register_expander("m", expand_model)
+makima.api.register_reference_renderer("model", ReferenceChip.renderer("model"))
 
 -- `after_instructions` is a system-only slot, so this teaches the main agent
 -- what the token means without costing subagent prompts any tokens.

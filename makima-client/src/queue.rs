@@ -24,6 +24,7 @@ use makima_protocol::queue::{
 use crate::{
     composer::{Message, Picture},
     drafts::Whereabouts,
+    looks::Looks,
     session::{IDLE, RUNNING},
     time::Time,
     values::Raw,
@@ -599,11 +600,17 @@ impl Queue {
     }
 
     /// What changed of `agent`, which is on screen.
-    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<SessionPart>) {
-        let waiting = Waiting {
+    pub(crate) fn show(&mut self, agent: &str, looks: &mut Looks, parts: &mut Vec<SessionPart>) {
+        let mut waiting = Waiting {
             is_moving: self.moves_until.is_some(),
             ..self.rows_of(agent)
         };
+        for text in &mut waiting.sending {
+            *text = looks.plain(text).into_owned();
+        }
+        for queued in &mut waiting.queued {
+            queued.text = looks.plain(&queued.text).into_owned();
+        }
         if waiting != self.told {
             self.told.clone_from(&waiting);
             parts.push(SessionPart::Waiting(waiting));
@@ -807,7 +814,7 @@ mod tests {
                 json!({ "agent": ROOT, "status": "running", "presentation": 3, "queue": entries });
             queue.stands(from_str(&standing.to_string()).unwrap());
             let mut parts = Vec::new();
-            queue.show(ROOT, &mut parts);
+            queue.show(ROOT, &mut Looks::default(), &mut parts);
             (queue.told.sending.len(), queue.told.queued.len())
         };
         let mut queue = Queue::default();
@@ -919,7 +926,7 @@ mod tests {
             queue.stands(from_str(&standing.to_string()).unwrap());
             queue.late(Time(now));
             queue.look_up(Time(now), ROOT);
-            queue.show(ROOT, &mut Vec::new());
+            queue.show(ROOT, &mut Looks::default(), &mut Vec::new());
             queue.told.is_moving
         };
         let both = [entry(1), entry(2)];
@@ -942,7 +949,7 @@ mod tests {
         queue.stands(from_str(&standing.to_string()).unwrap());
         queue.sends(1, "child".to_owned(), message(SECOND), Way::Sent);
         let mut parts = Vec::new();
-        queue.show(ROOT, &mut parts);
+        queue.show(ROOT, &mut Looks::default(), &mut parts);
         let Some(SessionPart::Waiting(waiting)) = parts.pop() else {
             panic!("nothing waits");
         };
@@ -956,7 +963,7 @@ mod tests {
             (r#"{"operation":5}"#, COMPACTION)
         );
         assert_eq!(queue.messages(ROOT).len(), 1);
-        queue.show(ROOT, &mut parts);
+        queue.show(ROOT, &mut Looks::default(), &mut parts);
         assert_eq!(parts, []);
     }
 

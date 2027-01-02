@@ -1624,7 +1624,7 @@ fn child_result_uses_distinct_styles_and_separate_action() {
     let agent = AgentId::generate();
     let text = "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS + 1);
     let notice = format_child_result_notice("reviewer", &text, &[], Some(agent));
-    let lines = build_message_lines(&notice, 80);
+    let lines = build_message_lines(&notice, 80, mark::chip_end(false));
     let theme = theme::current();
     assert_eq!(lines[0].spans[0].style, theme.accent);
     assert_eq!(lines[2].spans[0].style, theme.assistant);
@@ -3556,6 +3556,7 @@ fn wrapped_rows_stay_clear_of_the_gutter() {
     panel.add(Item::User {
         text: LONG.into(),
         pictures: 0,
+        references: Vec::new(),
     });
     panel.add(failure(LONG.into()));
     panel.tool_start(ToolStartEvent {
@@ -3686,4 +3687,43 @@ fn what_is_above_a_change_is_not_laid_out_again() {
     panel.rewrite(1, Vec::new());
     anew.rewrite(0, rows(&["one"]));
     assert_eq!(shown(&mut panel), shown(&mut anew));
+}
+
+/// A token that a plugin draws shows as its spans once the session knows them. One without a
+/// rendering stays as it is, and search finds the text that stands in for the token.
+#[test]
+fn intent_tokens_show_as_their_plugins_draw_them() {
+    const SAID: &str = "<skill:rev> and <x:y>";
+    const PLAIN: &str = "@skill:rev";
+    let mut panel = panel_with_tools(&[]);
+    let said = |references| Item::User {
+        text: SAID.into(),
+        pictures: 0,
+        references,
+    };
+    panel.add(said(Vec::new()));
+    render(&mut panel, 80, 4);
+    assert!(line_text(&panel, 0).contains(SAID));
+    let look = serde_json::json!({ "text": PLAIN, "chip": true,
+        "spans": [{ "text": "skill", "style": { "named": "keyword" } }, { "text": "rev" }] });
+    let reference = serde_json::from_value(serde_json::json!({
+        "start": 0, "end": 11, "text": PLAIN, "look": look,
+    }))
+    .unwrap();
+    panel.items[0] = said(vec![reference]);
+    panel.show(0);
+    render(&mut panel, 80, 4);
+    let shown = line_text(&panel, 0);
+    assert!(
+        shown.contains(" skill ") && shown.contains(" rev "),
+        "{shown}"
+    );
+    assert!(!shown.contains("<skill:rev>"), "{shown}");
+    assert!(shown.contains(" and <x:y>"), "{shown}");
+    let texts = panel.search_texts();
+    assert!(
+        texts
+            .iter()
+            .any(|(_, text)| text.contains("@skill:rev and <x:y>"))
+    );
 }

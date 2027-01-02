@@ -23,6 +23,7 @@ use crate::api::fs::FsBackend;
 use crate::api::keymap::{KeymapReader, KeymapStore, KeymapWriter};
 use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
+use crate::api::renderer;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
 use crate::api::top::deliver_host_notice;
@@ -60,6 +61,8 @@ use std::time::{Duration, Instant};
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
+/// A token shows as it is while its renderer runs, so one that takes longer is cut off.
+const RENDERER_DEADLINE: Duration = Duration::from_millis(500);
 
 /// The argument a tool buffer's click handler receives.
 #[derive(Serialize)]
@@ -928,6 +931,30 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                     ),
                                 );
                                 reply(call.await);
+                            })
+                            .detach();
+                        }
+                        Request::RenderReferences { tokens, reply } => {
+                            let lua = rt.lua.clone();
+                            let slot = GateGuard::new(&gate);
+                            ex.spawn(async move {
+                                let mut rendered = Vec::with_capacity(tokens.len());
+                                for token in &tokens {
+                                    let Some(f) = renderer::renderer_for(&lua, token) else {
+                                        rendered.push(None);
+                                        continue;
+                                    };
+                                    let deadline = Instant::now() + RENDERER_DEADLINE;
+                                    let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
+                                    let call = ScopedFuture::new(
+                                        lua.clone(),
+                                        cell.into_handle(),
+                                        renderer::render(&lua, f, token),
+                                    );
+                                    rendered.push(call.await);
+                                }
+                                drop(slot);
+                                reply(rendered);
                             })
                             .detach();
                         }

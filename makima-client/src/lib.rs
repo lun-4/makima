@@ -28,6 +28,7 @@ mod items;
 mod journal;
 mod lines;
 mod live;
+mod looks;
 mod out;
 mod queue;
 #[cfg(any(test, feature = "saved"))]
@@ -70,6 +71,7 @@ pub use self::{
     items::CallNews,
     journal::ModelCall,
     lines::Lines,
+    looks::plain,
     out::{Effect, FieldNews, Go, Notice, Out, Reply, Why, decode},
     queue::Unsettled,
     session::{Around, Cells, NOT_CONNECTED, Screen, Session, Turn, Word},

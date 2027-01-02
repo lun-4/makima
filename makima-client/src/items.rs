@@ -10,10 +10,13 @@ use std::{
     mem,
 };
 
+use makima_protocol::reference::{IntentToken, intent_tokens};
+
 use crate::{
     calls::{Calls, MADE_ROWS},
     connection::Call,
     journal::{Change, Journal, Piece},
+    looks::Looks,
     view::{Item, MadeCall, Milestone, SessionPart, ToolState},
     writers::{Names, Writer, Writers},
 };
@@ -58,6 +61,8 @@ pub(crate) struct Items {
     writers: Writers,
     /// They have another name than the screen shows.
     renamed: BTreeSet<Writer>,
+    /// Plugins draw them otherwise than the screen shows.
+    relooked: BTreeSet<IntentToken>,
 }
 
 /// What one step has room for. The first item always fits.
@@ -108,6 +113,7 @@ impl Default for Items {
             told_made: BTreeMap::new(),
             writers: Writers::default(),
             renamed: BTreeSet::new(),
+            relooked: BTreeSet::new(),
         }
     }
 }
@@ -187,6 +193,11 @@ impl Items {
         }
     }
 
+    /// Plugins draw {tokens} otherwise now.
+    pub(crate) fn relooked(&mut self, tokens: &BTreeSet<IntentToken>) {
+        self.relooked.extend(tokens.iter().cloned());
+    }
+
     /// Plugins name writers in another way now.
     pub(crate) fn names_changed(&mut self, is_thinking: bool) {
         self.writers.changed(is_thinking);
@@ -237,17 +248,18 @@ impl Items {
         &mut self,
         journal: &Journal,
         calls: &mut Calls,
+        looks: &mut Looks,
         parts: &mut Vec<SessionPart>,
     ) {
         let changed = changed(journal, calls);
-        self.step(journal, calls, &changed, Room::of_a_step(), parts);
+        self.step(journal, (calls, looks), &changed, Room::of_a_step(), parts);
     }
 
     /// Everything at once. `changed` is from [`changed`].
     pub(crate) fn show_all(
         &mut self,
         journal: &Journal,
-        calls: &mut Calls,
+        (calls, looks): (&mut Calls, &mut Looks),
         changed: &Changed,
         parts: &mut Vec<SessionPart>,
     ) -> Vec<CallNews> {
@@ -281,7 +293,7 @@ impl Items {
             self.told_made.clear();
         }
         let from = parts.len();
-        self.step(journal, calls, &left, Room::endless(), parts);
+        self.step(journal, (calls, looks), &left, Room::endless(), parts);
         for part in &parts[from..] {
             let SessionPart::Items { items, .. } = part else {
                 continue;
@@ -307,7 +319,7 @@ impl Items {
     fn step(
         &mut self,
         journal: &Journal,
-        calls: &mut Calls,
+        (calls, looks): (&mut Calls, &mut Looks),
         changed: &Changed,
         mut room: Room,
         parts: &mut Vec<SessionPart>,
@@ -321,6 +333,7 @@ impl Items {
             }
             self.is_cut = false;
             self.renamed.clear();
+            self.relooked.clear();
             self.told = total;
             self.first = total;
             self.show_before(journal, calls, &agent, &mut room, parts);
@@ -331,15 +344,21 @@ impl Items {
             }
             self.show_new(journal, calls, &agent, &mut room, parts);
         }
-        for part in &parts[from..] {
+        for part in &mut parts[from..] {
             let SessionPart::Items { items, .. } = part else {
                 continue;
             };
             for item in items {
-                if let Item::Tool { call, made, .. } = item {
-                    self.new_calls.push(call.clone());
-                    let made = made.iter().map(|made| made.call.clone());
-                    self.new_calls.extend(made);
+                match item {
+                    Item::Tool { call, made, .. } => {
+                        self.new_calls.push(call.clone());
+                        let made = made.iter().map(|made| made.call.clone());
+                        self.new_calls.extend(made);
+                    }
+                    Item::User {
+                        text, references, ..
+                    } => *references = looks.of(text),
+                    _ => {}
                 }
             }
         }
@@ -374,6 +393,7 @@ impl Items {
         parts: &mut Vec<SessionPart>,
     ) {
         let renamed = mem::take(&mut self.renamed);
+        let relooked = mem::take(&mut self.relooked);
         let is_here = |call: &&String| journal.has_call(agent, call);
         // They are usually among the last ones, so that is where this begins.
         let mut left = changed.keys().filter(is_here).count();
@@ -381,13 +401,14 @@ impl Items {
         let pieces = places.zip(journal.pieces(agent, self.first).rev());
         let mut found = Vec::new();
         for (at, piece) in pieces {
-            if left == 0 && renamed.is_empty() {
+            if left == 0 && renamed.is_empty() && relooked.is_empty() {
                 break;
             }
             let call = piece.call().filter(|call| changed.contains_key(*call));
             left = left.saturating_sub(usize::from(call.is_some()));
             let writer = writer_of(agent, piece).filter(|writer| renamed.contains(writer));
-            if at < self.told && (call.is_some() || writer.is_some()) {
+            let is_relooked = has_any(piece, &relooked);
+            if at < self.told && (call.is_some() || writer.is_some() || is_relooked) {
                 found.push((at, piece, call, writer));
             }
         }
@@ -396,6 +417,11 @@ impl Items {
             let item = self.item(journal, calls, agent, piece);
             if !room.takes(&item) {
                 self.renamed.extend(writer);
+                if let Piece::User { text, .. } = piece {
+                    let tokens = intent_tokens(text).map(|(_, token)| token);
+                    self.relooked
+                        .extend(tokens.filter(|token| relooked.contains(token)));
+                }
                 if let Some(call) = call {
                     calls.put_off(call);
                 }
@@ -526,6 +552,14 @@ fn news_of(
     })
 }
 
+/// Whether {piece} is a message of the user with one of {tokens}.
+fn has_any(piece: &Piece, tokens: &BTreeSet<IntentToken>) -> bool {
+    let Piece::User { text, .. } = piece else {
+        return false;
+    };
+    !tokens.is_empty() && intent_tokens(text).any(|(_, token)| tokens.contains(&token))
+}
+
 fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
     match piece {
         Piece::Answer {
@@ -590,7 +624,7 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::out::Out;
+    use crate::{out::Out, values::Raw, wire::Rendering};
 
     const ROOT: &str = "root";
     const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
@@ -623,6 +657,7 @@ pub(crate) mod tests {
         journal: Journal,
         calls: Calls,
         items: Items,
+        looks: Looks,
         screen: Screen,
     }
 
@@ -632,6 +667,7 @@ pub(crate) mod tests {
                 journal: Journal::default(),
                 calls: Calls::new(false, false),
                 items: Items::default(),
+                looks: Looks::default(),
                 screen: Screen::default(),
             };
             session.record(records);
@@ -649,7 +685,8 @@ pub(crate) mod tests {
 
         fn step(&mut self) -> usize {
             let mut parts = Vec::new();
-            self.items.show(&self.journal, &mut self.calls, &mut parts);
+            self.items
+                .show(&self.journal, &mut self.calls, &mut self.looks, &mut parts);
             self.screen.draw(parts)
         }
 
@@ -828,6 +865,44 @@ pub(crate) mod tests {
         assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
         session.items.lost();
         assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
+    }
+
+    #[test]
+    fn a_message_of_the_user_comes_again_once_its_tokens_are_drawn() {
+        const SAID: &str = "<skill:rev> and <model:m>";
+        const SKILL: &str = "skill rev";
+        let said = json!({ "t": "msg", "id": "u", "agent": ROOT,
+            "d": { "role": "user", "content": [{ "type": "text", "text": SAID }] } });
+        let mut session = Session::new([said, of(ROOT, "a")]);
+        let references = |session: &Session| match &session.screen.0[0] {
+            Some(Item::User { references, .. }) => references.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(session.step(), 2);
+        assert!(references(&session).is_empty());
+        let (tokens, _) = session.looks.ask().unwrap();
+        assert_eq!(tokens.len(), 2);
+        let drawn = Rendering {
+            text: SKILL.to_owned(),
+            look: Raw::default(),
+        };
+        let drawn = tokens
+            .iter()
+            .map(|token| (token.prefix == "skill").then(|| drawn.clone()));
+        let drawn = drawn.collect();
+        let changed = session.looks.answered(tokens, Some(drawn));
+        session.items.relooked(&changed);
+        assert_eq!(session.step(), 1);
+        let shown = references(&session);
+        assert_eq!(
+            shown
+                .iter()
+                .map(|it| (it.start, it.end, it.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, 11, SKILL)]
+        );
+        assert_eq!(crate::plain(SAID, &shown), "skill rev and <model:m>");
+        assert_eq!(session.step(), 0);
     }
 
     /// What was written while the names were known keeps them once it is saved.

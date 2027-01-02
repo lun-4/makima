@@ -1,4 +1,5 @@
 local ToolView = require("makima.tool_view")
+local ReferenceChip = require("makima.reference_chip")
 local output_limits = require("makima.output_limits")
 local plan_spec = require("makima.plan_spec")
 
@@ -1003,6 +1004,7 @@ end
 
 makima.api.register_expander("subagent", expand_subagent)
 makima.api.register_expander("a", expand_subagent)
+makima.api.register_reference_renderer("subagent", ReferenceChip.renderer("subagent"))
 
 -- `after_instructions` is a system-only slot, so this teaches the main agent
 -- what the token means without costing subagent prompts any tokens.

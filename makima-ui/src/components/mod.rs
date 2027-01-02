@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, BufferSnapshot, PostLevel, SharedBuf, ToolInput, ToolOutput};
+use makima_client::view::Reference;
 use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
@@ -291,6 +292,8 @@ pub struct DisplayMessage {
     pub live_body: Option<Arc<SharedBuf>>,
     /// The call left its turn.
     pub backgrounded: bool,
+    /// The intent tokens in the text of a message of the user that plugins draw.
+    pub references: Vec<Reference>,
 }
 
 impl DisplayMessage {
@@ -323,6 +326,7 @@ impl DisplayMessage {
             cut_short: false,
             live_body: None,
             backgrounded: false,
+            references: Vec::new(),
         }
     }
 

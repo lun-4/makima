@@ -472,3 +472,62 @@ fn label_policies_reply_per_label_and_announce_each_change() {
         ]
     );
 }
+
+/// A renderer draws the tokens of its prefix. Without one, or when it fails, a token has no look,
+/// and a change of renderers is announced.
+#[test]
+fn reference_renderers_draw_their_tokens_and_announce_each_change() {
+    use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+    use makima_lua::{RenderedToken, UiAction};
+    use makima_protocol::reference::IntentToken;
+
+    const PLAIN: &str = "@skill:rev";
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
+    let actions = host.ui_action_rx();
+    actions.drain();
+    let handle = host.event_handle();
+    let token = |prefix: &str| IntentToken {
+        prefix: prefix.to_owned(),
+        value: "rev".to_owned(),
+    };
+    host.load_source(
+        "draws",
+        &format!(
+            r#"makima.api.register_reference_renderer("skill", function(ref)
+                return {{ text = "{PLAIN}", spans = {{ {{ ref.prefix, "keyword" }}, {{ ref.value }} }}, chip = true }}
+            end)
+            makima.api.register_reference_renderer("broken", function() error("boom") end)"#
+        ),
+    )
+    .unwrap();
+    let rendered =
+        handle.render_references_for_test(vec![token("skill"), token("none"), token("broken")]);
+    let span = |text: &str, style| SnapshotSpan {
+        text: text.to_owned(),
+        style,
+    };
+    let drawn = RenderedToken {
+        text: PLAIN.to_owned(),
+        spans: SnapshotLine {
+            spans: vec![
+                span("skill", SpanStyle::Named("keyword".to_owned())),
+                span("rev", SpanStyle::Default),
+            ],
+        },
+        chip: true,
+    };
+    assert_eq!(rendered, [Some(drawn), None, None]);
+
+    host.unload("draws").unwrap();
+    let bundled = handle.render_references_for_test(vec![token("skill")]);
+    assert_eq!(
+        bundled,
+        [None],
+        "the renderer of the skill plugin was replaced, not kept"
+    );
+    let changes = actions
+        .try_iter()
+        .filter(|action| matches!(action, UiAction::RenderersChanged))
+        .count();
+    assert_eq!(changes, 3);
+}

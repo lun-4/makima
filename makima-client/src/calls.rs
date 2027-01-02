@@ -572,6 +572,7 @@ impl Calls {
             Piece::User { text, pictures } => Item::User {
                 text: text.clone(),
                 pictures: u32::try_from(pictures.len()).unwrap_or(u32::MAX),
+                references: Vec::new(),
             },
             Piece::Answer {
                 text,

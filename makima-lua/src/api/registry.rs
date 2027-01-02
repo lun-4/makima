@@ -9,6 +9,7 @@ use crate::api::completion::{CompletionStore, ExpanderStore, PendingPrefixFns};
 use crate::api::keymap::{KeymapStore, PendingKeymapStore, PendingKeymaps};
 use crate::api::options::{PendingPluginOptionSpecs, PluginOptionSpecs};
 use crate::api::provider::{PendingProviders, ProviderStore};
+use crate::api::renderer::Renderers;
 use crate::api::session_option::PendingSessionOptions;
 use crate::api::slot::{PendingSlotStore, SlotStore};
 use crate::api::state::{PendingState, StateStore};
@@ -75,6 +76,7 @@ unload_order!(
     KeymapStore,
     HintStore,
     LabelPolicies,
+    Renderers,
     BarStore,
     ToastStore,
     CompletionStore,

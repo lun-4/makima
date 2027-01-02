@@ -19,6 +19,7 @@ use makima_commands::{
 };
 use makima_config::PluginsConfig;
 use makima_domain::LockExt;
+use makima_protocol::reference::IntentToken;
 use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::test_util::FakeAuth;
@@ -43,12 +44,13 @@ use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
     CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request, RequestLanes,
+    reply_to,
 };
 use crate::session_host::SessionHost;
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
     Bundle, CommandArgumentItem, EventHandle, HostEnd, KeymapReader, Loopback, LuaPort,
-    NoticeLevel, PickerEvent, PluginError, PluginHost, SplashFrame, UiAction,
+    NoticeLevel, PickerEvent, PluginError, PluginHost, RenderedToken, SplashFrame, UiAction,
 };
 
 pub use crate::api::fs::{
@@ -1016,6 +1018,9 @@ pub trait EventHandleTestExt {
     /// declined pull (superseded, or a render killed at its deadline on a
     /// starved thread) is retried.
     fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame;
+
+    /// How plugins draw {tokens}, as a client that asks over the wire gets it.
+    fn render_references_for_test(&self, tokens: Vec<IntentToken>) -> Vec<Option<RenderedToken>>;
 }
 
 impl EventHandleTestExt for EventHandle {
@@ -1063,6 +1068,17 @@ impl EventHandleTestExt for EventHandle {
             .expect("restore batch never completed");
     }
 
+    fn render_references_for_test(&self, tokens: Vec<IntentToken>) -> Vec<Option<RenderedToken>> {
+        let (reply, rendered) = flume::bounded(1);
+        self.post(Request::RenderReferences {
+            tokens,
+            reply: reply_to(reply),
+        });
+        rendered
+            .recv_timeout(HANG_GUARD)
+            .expect("the host never rendered the references")
+    }
+
     fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
         let deadline = Instant::now() + HANG_GUARD;
         loop {
@@ -1108,6 +1124,10 @@ impl EventHandleTestExt for LuaPort {
 
     fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
         self.host_for_test().wait_for_splash_frame(needle)
+    }
+
+    fn render_references_for_test(&self, tokens: Vec<IntentToken>) -> Vec<Option<RenderedToken>> {
+        self.host_for_test().render_references_for_test(tokens)
     }
 }
 
