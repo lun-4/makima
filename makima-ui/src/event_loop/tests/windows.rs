@@ -25,7 +25,9 @@ const DIAGRAM_REPLY: &str = "Like this:\n```mermaid\ngraph LR\n  one --> two\n``
 const DRAWN_EDGE: &str = "│ one ├──▶│ two │";
 const GANTT_REPLY: &str = "Like this:\n```mermaid\ngantt\n  title launch plan\n```";
 const GANTT_LINE: &str = "title launch plan";
-const PLUGINS: [&str; 7] = ["btw", "context", "diagram", "history", "sessions", "thinking", "usage"];
+const PLUGINS: [&str; 7] = [
+    "btw", "context", "diagram", "history", "sessions", "thinking", "usage",
+];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
