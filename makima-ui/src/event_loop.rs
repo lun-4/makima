@@ -98,7 +98,7 @@ impl LeftTab {
         let (id, saved) = (app.session_id(), app.saved());
         Self {
             id,
-            title: saved.title().to_owned(),
+            title: app.title(),
             has_content: saved.has_content(),
             again: saved.reopen(id),
         }

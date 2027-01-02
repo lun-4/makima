@@ -40,6 +40,7 @@ use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
+use futures::future::join_all;
 use futures_lite::future::or;
 use luau_host::INTERRUPT_DEADLINE_MSG;
 use makima_agent::cancel::{CancelMap, CancelToken};
@@ -938,28 +939,25 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::RenderReferences { tokens, reply } => {
                             let lua = rt.lua.clone();
                             let slot = GateGuard::new(&gate);
-                            // One deadline for all of them: a slow renderer must not keep the
-                            // others from the screen. What is not done by then shows as it is.
+                            // They run side by side until one deadline, so a slow renderer keeps
+                            // no other from the screen. What is not done by then shows as it is.
                             let deadline = Instant::now() + RENDERER_DEADLINE;
                             ex.spawn(async move {
-                                let mut rendered = Vec::with_capacity(tokens.len());
-                                for token in &tokens {
-                                    let Some(f) = renderer::renderer_for(&lua, token) else {
-                                        rendered.push(None);
-                                        continue;
-                                    };
+                                let renders = tokens.iter().map(|token| {
+                                    let f = renderer::renderer_for(&lua, token);
                                     let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
-                                    let call = ScopedFuture::new(
-                                        lua.clone(),
-                                        cell.into_handle(),
-                                        renderer::render(&lua, f, token),
-                                    );
-                                    let late = async {
-                                        smol::Timer::at(deadline).await;
-                                        None
-                                    };
-                                    rendered.push(or(call, late).await);
-                                }
+                                    let lua = lua.clone();
+                                    async move {
+                                        let render = async { renderer::render(&lua, f?, token).await };
+                                        let call = ScopedFuture::new(lua.clone(), cell.into_handle(), render);
+                                        let late = async {
+                                            smol::Timer::at(deadline).await;
+                                            None
+                                        };
+                                        or(call, late).await
+                                    }
+                                });
+                                let rendered = join_all(renders).await;
                                 drop(slot);
                                 reply(rendered);
                             })

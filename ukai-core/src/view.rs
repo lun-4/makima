@@ -2,6 +2,7 @@
 //! texts, lists, and enums with named fields. What a thread
 //! shows is of `makima-client`.
 
+pub use makima_client::plain;
 pub use makima_client::view::{
     Agent, Answers, Ask, Attached, Choice, Dialog, DialogField, DialogKind, DialogOption, Draft,
     Field, Item, Live, MOMENT, MadeCall, Milestone, PAUSE, PlanChoice, PlanOffer, Question,

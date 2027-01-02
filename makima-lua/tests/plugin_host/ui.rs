@@ -474,7 +474,7 @@ fn label_policies_reply_per_label_and_announce_each_change() {
 }
 
 /// A renderer draws the tokens of its prefix. Without one, or when it fails, a token has no look.
-/// One that runs too long is cut off. A failed load leaves none behind, and unloading the plugin
+/// One that runs too long is cut off, and one that breaks the line fails. A failed load leaves none behind, and unloading the plugin
 /// that drew a prefix gives it back to the one before. Each change is announced.
 #[test]
 fn reference_renderers_draw_their_tokens_and_announce_each_change() {
@@ -557,9 +557,21 @@ fn reference_renderers_draw_their_tokens_and_announce_each_change() {
         end)"#,
     )
     .unwrap();
-    let rendered = handle.render_references_for_test(vec![token("skill"), token("slow")]);
-    assert!(rendered[0].is_some());
-    assert_eq!(rendered[1], None, "a renderer that waits is cut off");
+    let rendered = handle.render_references_for_test(vec![token("slow"), token("skill")]);
+    assert_eq!(rendered[0], None, "a renderer that waits is cut off");
+    assert!(rendered[1].is_some(), "the others draw meanwhile");
+
+    host.load_source(
+        "breaks",
+        r#"makima.api.register_reference_renderer("lines", function()
+            return { text = "two\nlines" }
+        end)"#,
+    )
+    .unwrap();
+    assert_eq!(
+        handle.render_references_for_test(vec![token("lines")]),
+        [None]
+    );
 
     host.unload("draws").unwrap();
     assert_eq!(skill_text(&handle), Some((EARLIER_PLAIN.to_owned(), 2)));
@@ -567,5 +579,5 @@ fn reference_renderers_draw_their_tokens_and_announce_each_change() {
         .try_iter()
         .filter(|action| matches!(action, UiAction::RenderersChanged))
         .count();
-    assert_eq!(changes, 4);
+    assert_eq!(changes, 5);
 }

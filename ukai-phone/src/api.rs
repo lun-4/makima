@@ -22,7 +22,7 @@ pub use ukai_core_host::{
         ThinkingChoice, Thread, ThreadState, ToolState, Used, Waiting,
     },
 };
-use ukai_core_host::{Input, Screen, Start, fresh_seed};
+use ukai_core_host::{Input, Screen, Start, fresh_seed, view::plain};
 
 use crate::shell::{self, Asking, NO_CORE, Order};
 
@@ -85,6 +85,13 @@ pub trait Listener: Send + Sync {
     /// The core ended by a mistake. What it showed of threads and forms counts for nothing, and the
     /// next one shows all of it from the beginning.
     fn begin_anew(&self);
+}
+
+/// {text} with the text that plugins draw in place of each of its {references}.
+#[uniffi::export]
+#[must_use]
+pub fn plain_text(text: String, references: Vec<Reference>) -> String {
+    plain(&text, &references).into_owned()
 }
 
 /// One for the whole app.
@@ -690,6 +697,7 @@ pub enum Item {
     User {
         text: String,
         pictures: u32,
+        #[uniffi(default = [])]
         references: Vec<Reference>,
     },
     Agent {

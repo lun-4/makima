@@ -3,7 +3,6 @@
 //! build, reusing its strings, so a frame that changed nothing allocates
 //! nothing.
 
-use std::borrow::Cow;
 use std::fmt::{Display, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -99,10 +98,7 @@ impl App {
         view.focused = focused;
         let saved = self.saved();
         let outbox = self.queue.outbox.as_ref();
-        let title = outbox.map_or(Cow::Borrowed(saved.title()), |outbox| {
-            outbox.plain(saved.title())
-        });
-        set_text(&mut view.title, &title);
+        set_text(&mut view.title, &self.title());
         set_opt_display(
             &mut view.displayed_agent,
             self.chats[self.resolve_render_chat()].agent_id,

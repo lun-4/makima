@@ -135,16 +135,7 @@ impl Looks {
         changed
     }
 
-    /// What was asked is void.
-    pub(crate) fn lost(&mut self) {
-        self.generation += 1;
-        let asked = self.looks.values_mut();
-        for look in asked.filter(|look| look.standing == Standing::Asked) {
-            look.standing = Standing::Wanted;
-        }
-    }
-
-    /// Plugins draw tokens in another way now.
+    /// Plugins draw tokens in another way now, or may do so: a link that went missed what changed.
     pub(crate) fn changed(&mut self) {
         self.generation += 1;
         for look in self.looks.values_mut() {
@@ -222,20 +213,6 @@ mod tests {
         assert!(looks.answered(asked, answer).is_empty());
         assert_eq!(looks.plain(MODEL), MODEL);
         assert!(looks.ask().is_none());
-    }
-
-    #[test]
-    fn what_was_asked_before_the_link_went_is_asked_again() {
-        let mut looks = Looks::default();
-        looks.of(SKILL);
-        let (asked, _) = looks.ask().unwrap();
-        looks.lost();
-        assert!(
-            looks
-                .answered(asked, Some(vec![drawn(SKILL_TEXT)]))
-                .is_empty()
-        );
-        assert_eq!(looks.ask().unwrap().0.tokens, [token(SKILL)]);
     }
 
     #[test]

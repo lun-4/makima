@@ -712,7 +712,7 @@ impl Session {
         self.calls.lost();
         self.items.lost();
         self.conversations.lost();
-        self.looks.lost();
+        self.looks.changed();
         self.asks.lost();
         self.commands.lost();
         self.answer_none(turn.out);

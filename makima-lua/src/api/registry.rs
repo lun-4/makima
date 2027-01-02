@@ -219,6 +219,10 @@ impl PluginRegistrations {
                 .flatten()
                 .filter_map(|reg| reg.content.into_key()),
         );
+        // The closures that registered them hold these maps, so they would go with the collector.
+        drop(std::mem::take(&mut *self.sources.lock_unpoisoned()));
+        drop(std::mem::take(&mut *self.expanders.lock_unpoisoned()));
+        drop(std::mem::take(&mut *self.renderers.lock_unpoisoned()));
     }
 
     /// Publishes the plugin-owned registrations of a load that passed every

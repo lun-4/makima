@@ -5,6 +5,7 @@
 //! cache the answer, and ask again once the renderers change.
 
 use std::collections::HashMap;
+use std::iter;
 use std::mem;
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +23,9 @@ use crate::api::ui::buf::LuaLine;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::lua_serde::{from_lua, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+
+/// A token stays on its line, and the text for it goes where there is one line only.
+const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 
 /// A token as the renderer sees it.
 #[derive(Serialize)]
@@ -191,15 +195,21 @@ pub(crate) async fn render(lua: &Lua, f: Function, token: &IntentToken) -> Optio
         let arg = to_lua(lua, &RendererRef { prefix, value })?;
         from_lua::<RendererOutput>(f.call_async(arg).await?)
     };
-    match rendered.await {
-        Ok(RendererOutput { text, spans, chip }) => Some(RenderedToken {
+    let drawn = match rendered.await {
+        Ok(RendererOutput { text, spans, chip }) => RenderedToken {
             spans: spans.map_or_else(|| SnapshotLine::plain(text.clone()), |LuaLine(line)| line),
             text,
             chip,
-        }),
+        },
         Err(error) => {
             tracing::warn!(%prefix, %value, %error, "reference renderer failed; the token shows as it is");
-            None
+            return None;
         }
+    };
+    let texts = iter::once(&drawn.text).chain(drawn.spans.spans.iter().map(|span| &span.text));
+    if texts.into_iter().any(|text| text.contains(LINE_BREAKS)) {
+        tracing::warn!(%prefix, %value, "reference renderer broke the line; the token shows as it is");
+        return None;
     }
+    Some(drawn)
 }
