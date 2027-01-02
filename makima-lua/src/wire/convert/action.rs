@@ -52,6 +52,7 @@ mirror_enum!(
         LineStart,
         LineEnd,
         Undo,
+        PasteImage,
     }
 );
 

@@ -58,6 +58,7 @@ pub enum BuiltinAction {
     LineStart,
     LineEnd,
     Undo,
+    PasteImage,
 }
 
 /// The agent that a plugin asked for, when one did. What it opens belongs to

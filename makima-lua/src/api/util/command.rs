@@ -624,6 +624,7 @@ pub enum BuiltinAction {
     LineStart,
     LineEnd,
     Undo,
+    PasteImage,
 }
 
 /// `OpenWin`, `OpenListPicker` and `Builtin` act in the session of their

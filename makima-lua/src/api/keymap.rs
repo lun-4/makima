@@ -1,4 +1,5 @@
 use makima_domain::LockExt;
+use std::borrow::Borrow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +57,7 @@ pub const DEFAULT_KEYS: &[DefaultKey] = &[
     DefaultKey::new(BuiltinAction::EditInput, KeyCode::Char('o'), ALT),
     DefaultKey::new(BuiltinAction::Undo, KeyCode::Char('z'), ALT),
     DefaultKey::new(BuiltinAction::DeferInput, KeyCode::Char('m'), ALT),
+    DefaultKey::new(BuiltinAction::PasteImage, KeyCode::Char('v'), CTRL),
     DefaultKey::new(BuiltinAction::CopyPrompt, KeyCode::Char('y'), CTRL),
     DefaultKey::new(
         BuiltinAction::CutPrompt,
@@ -407,30 +409,20 @@ impl KeymapStore {
         self.bindings.iter().position(|b| b.chord() == chord)
     }
 
-    /// Binds a key, in place of what was on it. A binding to an action or a
-    /// name takes it from every other key, so it moves. What a bundled plugin
-    /// binds gives way to what `init.lua` bound. Returns the callbacks that no
-    /// binding holds any more.
-    pub(crate) fn set(&mut self, binding: StoredKeymap) -> Vec<RegistryKey> {
-        let chord = binding.chord();
-        let replaces = |old: &StoredKeymap| old.chord() == chord || binding.rhs.moves(&old.rhs);
-        if !is_user(&binding.plugin)
-            && self
-                .bindings
-                .iter()
-                .any(|old| replaces(old) && is_user(&old.plugin))
-        {
-            return binding.rhs.into_callback().into_iter().collect();
-        }
-        let (replaced, kept) = std::mem::take(&mut self.bindings)
+    /// Binds a key, in place of what was on it (see [`replaced_by`]). Returns
+    /// whether it took the key, and the callbacks that no binding holds any
+    /// more.
+    pub(crate) fn set(&mut self, binding: StoredKeymap) -> (bool, Vec<RegistryKey>) {
+        let Some(replaced) = replaced_by(&self.bindings, &binding) else {
+            return (false, binding.rhs.into_callback().into_iter().collect());
+        };
+        let released = replaced
             .into_iter()
-            .partition::<Vec<_>, _>(|old| replaces(old));
-        self.bindings = kept;
+            .rev()
+            .filter_map(|index| self.bindings.remove(index).rhs.into_callback())
+            .collect();
         self.bindings.push(binding);
-        replaced
-            .into_iter()
-            .filter_map(|old| old.rhs.into_callback())
-            .collect()
+        (true, released)
     }
 
     /// Names {function}, in place of one of the same name.
@@ -454,25 +446,13 @@ impl KeymapStore {
         old.map(|old| old.callback)
     }
 
-    /// Unbinds a key. A key that no plugin bound loses its built-in default
-    /// instead, until {plugin} loads again. A released key stays released,
-    /// and a bundled plugin does not unbind what `init.lua` bound.
+    /// Unbinds a key, see [`Deletion`].
     pub(crate) fn del(&mut self, chord: Chord, plugin: &Arc<str>) -> Option<RegistryKey> {
-        match self.position(chord) {
-            Some(index) => {
-                let old = &self.bindings[index];
-                if matches!(old.rhs, StoredRhs::Released)
-                    || (is_user(&old.plugin) && !is_user(plugin))
-                {
-                    return None;
-                }
-                self.bindings.remove(index).rhs.into_callback()
-            }
-            None => {
-                let released = StoredRhs::Released;
-                let released =
-                    StoredKeymap::new(chord, released, Arc::clone(plugin), &KeymapOpts::default());
-                self.bindings.push(released);
+        match deletion(&self.bindings, chord, plugin) {
+            Deletion::Removes(index) => self.bindings.remove(index).rhs.into_callback(),
+            Deletion::Keeps => None,
+            Deletion::Releases => {
+                self.bindings.push(released(chord, plugin));
                 None
             }
         }
@@ -528,6 +508,63 @@ impl KeymapStore {
             });
         names.filter(|name| self.function(name).is_none()).collect()
     }
+}
+
+/// The indexes in {bindings} that {binding} replaces: what is on its key, and
+/// for an action or a name, the key it had before, so it moves. None when it
+/// gives way, as a bundled plugin does to what `init.lua` bound.
+fn replaced_by<B: Borrow<StoredKeymap>>(
+    bindings: &[B],
+    binding: &StoredKeymap,
+) -> Option<Vec<usize>> {
+    let chord = binding.chord();
+    let replaced: Vec<usize> = bindings
+        .iter()
+        .enumerate()
+        .filter(|(_, old)| {
+            let old = (*old).borrow();
+            old.chord() == chord || binding.rhs.moves(&old.rhs)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let gives_way = !is_user(&binding.plugin)
+        && replaced
+            .iter()
+            .any(|index| is_user(&bindings[*index].borrow().plugin));
+    (!gives_way).then_some(replaced)
+}
+
+/// What `del` does to a key.
+enum Deletion {
+    /// Unbinds what a plugin bound there, so a default comes back.
+    Removes(usize),
+    /// A released key stays released, and a bundled plugin does not unbind
+    /// what `init.lua` bound.
+    Keeps,
+    /// A key that no plugin bound loses its default, until the plugin that
+    /// deleted it loads again.
+    Releases,
+}
+
+fn deletion<B: Borrow<StoredKeymap>>(bindings: &[B], chord: Chord, plugin: &str) -> Deletion {
+    let Some(index) = bindings.iter().position(|b| b.borrow().chord() == chord) else {
+        return Deletion::Releases;
+    };
+    let old = bindings[index].borrow();
+    if matches!(old.rhs, StoredRhs::Released) || (is_user(&old.plugin) && !is_user(plugin)) {
+        Deletion::Keeps
+    } else {
+        Deletion::Removes(index)
+    }
+}
+
+fn released(chord: Chord, plugin: &Arc<str>) -> StoredKeymap {
+    StoredKeymap::new(
+        chord,
+        StoredRhs::Released,
+        Arc::clone(plugin),
+        &KeymapOpts::default(),
+    )
 }
 
 /// The bindings and named functions of a keymap, which may lie over each
@@ -842,7 +879,7 @@ fn parse_action(name: &str) -> Result<BuiltinAction, String> {
 fn with_keymaps<R>(
     lua: &Lua,
     pending: &PendingKeymapStore,
-    plugin: &str,
+    plugin: &Arc<str>,
     f: impl FnOnce(&Keymaps<'_>) -> R,
 ) -> Option<R> {
     let live = lua.app_data_ref::<KeymapStore>()?;
@@ -850,22 +887,40 @@ fn with_keymaps<R>(
         return Some(f(&live.view()));
     }
     let pending = pending.lock_unpoisoned();
-    let others = |owner: &Arc<str>| owner.as_ref() != plugin;
-    let keymaps = Keymaps {
-        bindings: live
-            .bindings
-            .iter()
-            .filter(|b| others(&b.plugin))
-            .chain(&pending.store.bindings)
-            .collect(),
-        functions: live
-            .functions
-            .iter()
-            .filter(|function| others(&function.plugin))
-            .chain(&pending.store.functions)
-            .collect(),
-    };
-    Some(f(&keymaps))
+    let others = |owner: &Arc<str>| owner != plugin;
+    let markers: Vec<_> = pending
+        .deletions
+        .iter()
+        .map(|chord| released(*chord, plugin))
+        .collect();
+    let mut bindings: Vec<&StoredKeymap> =
+        live.bindings.iter().filter(|b| others(&b.plugin)).collect();
+    for marker in &markers {
+        match deletion(&bindings, marker.chord(), plugin) {
+            Deletion::Removes(index) => _ = bindings.remove(index),
+            Deletion::Keeps => {}
+            Deletion::Releases => bindings.push(marker),
+        }
+    }
+    for binding in &pending.store.bindings {
+        if let Some(replaced) = replaced_by(&bindings, binding) {
+            for index in replaced.into_iter().rev() {
+                bindings.remove(index);
+            }
+            bindings.push(binding);
+        }
+    }
+    let pending_names = |name: &str| pending.store.function(name).is_some();
+    let functions = live
+        .functions
+        .iter()
+        .filter(|function| others(&function.plugin) && !pending_names(&function.name))
+        .chain(&pending.store.functions)
+        .collect();
+    Some(f(&Keymaps {
+        bindings,
+        functions,
+    }))
 }
 
 fn parse_chord(lhs: &str) -> LuaResult<Chord> {
@@ -909,7 +964,7 @@ fn parse_chord(lhs: &str) -> LuaResult<Chord> {
 /// makima.keymap.set("n", "<C-t>", function()
 ///   print("toggle!")
 /// end, { desc = "Toggle panel" })
-/// -- Copy the prompt with Alt+C, and leave Ctrl+Y to the terminal:
+/// -- Copy the prompt with Alt+C. Ctrl+Y then does nothing:
 /// makima.keymap.set("n", "<M-c>", "copy_prompt")
 #[lua_fn]
 fn set(
@@ -972,28 +1027,31 @@ fn set(
             }
         };
         let binding = StoredKeymap::new(chord, rhs, Arc::clone(&plugin), &opts);
-        let bind = |store: &mut KeymapStore| -> Vec<RegistryKey> {
+        let bind = |store: &mut KeymapStore| -> (bool, Vec<RegistryKey>) {
             let mut released: Vec<_> = function
                 .map(|f| store.define(f))
                 .into_iter()
                 .flatten()
                 .collect();
-            released.extend(store.set(binding));
-            released
+            let (taken, replaced) = store.set(binding);
+            released.extend(replaced);
+            (taken, released)
         };
         if loading(lua, &plugin) {
             let mut pending = pending.lock_unpoisoned();
             pending.deletions.retain(|deleted| *deleted != chord);
-            let released = bind(&mut pending.store);
+            let (_, released) = bind(&mut pending.store);
             drop(pending);
             release_keys(lua, released);
         } else {
             let mut store = lua
                 .app_data_mut::<KeymapStore>()
                 .ok_or_else(|| mlua::Error::runtime("keymap store not initialized"))?;
-            let released = bind(&mut store);
+            let (taken, released) = bind(&mut store);
             drop(store);
-            if !released.is_empty() {
+            if !taken {
+                tracing::warn!(key = %lhs, plugin = %plugin, "keymap gives way to what init.lua bound");
+            } else if !released.is_empty() {
                 tracing::warn!(key = %lhs, plugin = %plugin, "keymap shadowed by plugin");
             }
             release_keys(lua, released);
@@ -1010,6 +1068,12 @@ fn set(
 /// loses its default, so `del` twice frees a key of both, and more calls
 /// change nothing. The default comes back when the plugin that took it
 /// loads again.
+///
+/// `init.lua` loads before the bundled plugins, so there one `del` already
+/// frees a key of both: the default, and what a bundled plugin binds to it
+/// later. To take a key from a bundled plugin and keep the default on it,
+/// bind the action instead, as `makima.keymap.set("n", "<C-t>",
+/// "plan_toggle")`.
 ///
 /// @param mode string Mode letter (reserved for future modes).
 /// @param lhs string Key to unmap, in Vim notation.
@@ -1437,7 +1501,7 @@ mod tests {
         store.del(COPY_KEY, &user);
 
         define_todo(&lua, &mut store);
-        assert_eq!(store.set(callback(&lua, FREE_KEY, OTHER_PLUGIN)).len(), 1);
+        assert!(!store.set(callback(&lua, FREE_KEY, OTHER_PLUGIN)).0);
         store.del(MOVED_KEY, &Arc::from(OTHER_PLUGIN));
 
         assert_eq!(
@@ -1467,9 +1531,9 @@ mod tests {
     fn keymap_store_set_and_shadow() {
         let lua = Lua::new();
         let mut store = KeymapStore::new();
-        assert!(store.set(callback(&lua, PLAN_KEY, PLUGIN)).is_empty());
+        assert!(store.set(callback(&lua, PLAN_KEY, PLUGIN)).1.is_empty());
         let first = store.bindings[0].id;
-        assert_eq!(store.set(callback(&lua, PLAN_KEY, OTHER_PLUGIN)).len(), 1);
+        assert_eq!(store.set(callback(&lua, PLAN_KEY, OTHER_PLUGIN)).1.len(), 1);
         assert_eq!(store.bindings.len(), 1);
         assert_ne!(store.bindings[0].id, first);
     }

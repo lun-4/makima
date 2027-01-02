@@ -227,7 +227,7 @@ fn write_overrides(out: &mut String) {
     );
     out.push_str(
         "```lua\n\
-         -- Copy the prompt with Alt+C. Ctrl+Y is free again.\n\
+         -- Copy the prompt with Alt+C. Ctrl+Y then does nothing.\n\
          makima.keymap.set(\"n\", \"<M-c>\", \"copy_prompt\")\n\
          -- Switch the mode with Ctrl+G instead of Shift+Tab.\n\
          makima.keymap.set(\"n\", \"<C-g>\", \"toggle_mode\")\n\
@@ -243,7 +243,11 @@ fn write_overrides(out: &mut String) {
     );
     out.push_str(
         "What `init.lua` binds, moves or deletes stays so, although the \
-         bundled plugins load after it and bind keys of their own. A name \
+         bundled plugins load after it and bind keys of their own. So one \
+         `del` in `init.lua` frees a key of both the default and the bundled \
+         plugin. To take `Ctrl+T` from the todo panel and keep the plan on \
+         it, bind the action instead: \
+         `makima.keymap.set(\"n\", \"<C-t>\", \"plan_toggle\")`. A name \
          that no plugin defined once all plugins loaded is most likely \
          mistyped, and Makima warns of it.\n\n",
     );
@@ -286,12 +290,13 @@ fn write_overrides(out: &mut String) {
     );
     out.push_str("## Shell and images\n\n");
     out.push_str(
-        "These are input conventions, not remappable key rows:\n\n\
-         - Prefix a line with `!` to run a shell command yourself (5 minute \
+        "- Prefix a line with `!` to run a shell command yourself (5 minute \
          timeout). The selected agent receives the result with its next user turn, \
-         even after reopening the session. Use `!!` to hide the command and its output from the agent.\n\
-         - `Ctrl+V` pastes an image from the clipboard into the prompt when the \
-         model supports vision. You can also paste image file paths.\n",
+         even after reopening the session. Use `!!` to hide the command and its output from the agent. \
+         This is an input convention, not a key.\n\
+         - `Ctrl+V` (the action `paste_image`) pastes an image from the clipboard \
+         into the prompt when the model supports vision. You can also paste \
+         image file paths.\n",
     );
 }
 

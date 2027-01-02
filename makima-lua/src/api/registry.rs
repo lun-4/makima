@@ -279,7 +279,7 @@ impl PluginRegistrations {
                 old_callbacks.extend(live.define(function));
             }
             for binding in bindings {
-                old_callbacks.extend(live.set(binding));
+                old_callbacks.extend(live.set(binding).1);
             }
         }
         crate::api::keymap::publish_keymap_snapshot(lua);

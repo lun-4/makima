@@ -12,6 +12,7 @@ const MODE_MOVED_TO: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers
 const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
 const PLAN_MODE: &str = "plan";
 const CTRL_G: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers::CONTROL);
+const CTRL_V: (KeyCode, KeyModifiers) = (KeyCode::Char('v'), KeyModifiers::CONTROL);
 const CTRL_TAB: (KeyCode, KeyModifiers) = (KeyCode::Tab, KeyModifiers::CONTROL);
 const ESC: (KeyCode, KeyModifiers) = (KeyCode::Esc, KeyModifiers::NONE);
 const WAITS_FOR_SECOND_ESC_MS: u64 = 3_600_000;
@@ -339,4 +340,20 @@ fn transcript_hints_follow_a_key_that_moved_after_they_were_drawn() {
         "{after}"
     );
     assert!(after.contains(&format!("Alt+G {TASKS_HINT}")), "{after}");
+}
+
+#[test]
+fn a_keymap_moves_the_image_paste_off_ctrl_v() {
+    let mut app = test_app();
+    bind(
+        &mut app,
+        MOVED_TO,
+        KeymapRhs::Action(BuiltinAction::PasteImage),
+    );
+
+    press(&mut app, CTRL_V);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+    press(&mut app, MOVED_TO);
+    assert_eq!(notices(&app).len(), 1, "the paste starts and says so");
 }

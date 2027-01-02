@@ -2172,6 +2172,10 @@ impl App {
             BuiltinAction::LineStart => return self.edit_prompt(key::LINE_START),
             BuiltinAction::LineEnd => return self.edit_prompt(key::LINE_END),
             BuiltinAction::Undo => return self.edit_prompt(key::UNDO),
+            BuiltinAction::PasteImage if self.image_paste_rx.is_empty() => {
+                self.start_image_paste();
+            }
+            BuiltinAction::PasteImage => {}
         }
         // A script may switch the chat and go on with its input, with no
         // `update` in between.
@@ -2325,9 +2329,7 @@ impl App {
             Some(Bound::Callback(_)) | None => {}
         }
         if is_ctrl(&key) {
-            if key.code == KeyCode::Char('v') && self.image_paste_rx.is_empty() {
-                self.start_image_paste();
-            } else if !released {
+            if !released {
                 let action = self.input_box.handle_key(key);
                 return self.handle_input_action(action);
             }

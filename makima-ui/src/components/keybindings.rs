@@ -539,6 +539,12 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
+        label: KeyLabel::Action(BuiltinAction::PasteImage),
+        description: "Paste an image from the clipboard",
+        context: KeybindContext::Editing,
+        platform: Platform::All,
+    },
+    Keybind {
         label: KeyLabel::Action(BuiltinAction::LineEnd),
         description: "Jump to end of line",
         context: KeybindContext::Editing,

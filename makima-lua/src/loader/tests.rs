@@ -42,6 +42,12 @@ use std::time::Instant;
 use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
+const USER: &str = GLOBAL_INIT_OWNER;
+const PROJECT: &str = PROJECT_INIT_OWNER;
+const BUNDLED: &str = "bundled";
+const LUA_NIL: &str = "nil";
+const TODO_PLUGIN: &str =
+    r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#;
 const REJECTED_LOAD: &str = "reject tool";
 const OPTION_OWNER: &str = "option_invocation";
 const USAGE_PROVIDER: &str = "provider:1:0";
@@ -1573,10 +1579,10 @@ fn keymap_deletion_is_transactional_across_owners() {
     assert!(host.keymap_reader().load().entries.is_empty());
 }
 
-const USER: &str = crate::loader::GLOBAL_INIT_OWNER;
-const BUNDLED: &str = "bundled";
-const TODO_PLUGIN: &str =
-    r#"makima.keymap.set("n", "<C-t>", function() end, { name = "todo_toggle" })"#;
+/// {key} as a Lua literal.
+fn lua_key(key: Option<&str>) -> String {
+    key.map_or_else(|| LUA_NIL.to_owned(), |key| format!("{key:?}"))
+}
 
 /// Loads {plugins} in order, then asserts in another plugin that
 /// `makima.keymap.chord(action)` is {expected}, or nil.
@@ -1585,7 +1591,7 @@ fn chord_after_all(plugins: &[(&str, &str)], action: &str, expected: Option<&str
     for (name, source) in plugins {
         host.load_source(name, source).unwrap();
     }
-    let expected = expected.map_or_else(|| "nil".to_owned(), |key| format!("{key:?}"));
+    let expected = lua_key(expected);
     host.load_source(
         "probe",
         &format!(
@@ -1630,11 +1636,33 @@ fn a_keymap_to_an_action_moves_it_off_its_default_key() {
     );
 }
 
-#[test]
-fn del_twice_from_init_lua_frees_a_key_of_both() {
-    let user = r#"makima.keymap.del("n", "<C-t>")
-        makima.keymap.del("n", "<C-t>")"#;
-    chord_after_all(&[(USER, user), (BUNDLED, TODO_PLUGIN)], "plan_toggle", None);
+#[test_case("plan_toggle", None ; "the_default")]
+#[test_case("todo_toggle", None ; "the_bundled_function")]
+fn del_once_from_init_lua_frees_a_key_of_both(action: &str, expected: Option<&str>) {
+    let user = r#"makima.keymap.del("n", "<C-t>")"#;
+    chord_after_all(&[(USER, user), (BUNDLED, TODO_PLUGIN)], action, expected);
+}
+
+#[test_case("plan_toggle", Some("Ctrl+T") ; "the_default")]
+#[test_case("todo_toggle", None ; "the_bundled_function")]
+fn init_lua_keeps_only_the_default_on_a_key(action: &str, expected: Option<&str>) {
+    let user = r#"makima.keymap.set("n", "<C-t>", "plan_toggle")"#;
+    chord_after_all(&[(USER, user), (BUNDLED, TODO_PLUGIN)], action, expected);
+}
+
+#[test_case(r#"makima.keymap.set("n", "<M-d>", "copy_prompt")"#, "copy_prompt", Some("Alt+D") ; "a_move_over_another_owner")]
+#[test_case(r#"makima.keymap.del("n", "<C-S-y>")"#, "cut_prompt", None ; "a_deletion")]
+fn chord_is_final_while_a_plugin_loads(project: &str, action: &str, expected: Option<&str>) {
+    let global = r#"makima.keymap.set("n", "<M-c>", "copy_prompt")"#;
+    let expected = lua_key(expected);
+    let project = format!(
+        r#"{project}
+        local key = makima.keymap.chord("{action}")
+        assert(key == {expected}, tostring(key))"#
+    );
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(USER, global).unwrap();
+    host.load_source(PROJECT, &project).unwrap();
 }
 
 #[test]
