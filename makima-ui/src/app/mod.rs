@@ -1253,6 +1253,7 @@ impl App {
             ClickTarget::Question => {
                 if self.takes_click_on(Kind::Question) {
                     self.act_on_question(|form| form.click(pos));
+                    self.sync_question_completion();
                 }
                 vec![]
             }
@@ -2673,11 +2674,19 @@ impl App {
         self.apply_completion_replacement(item.replacement(), close);
     }
 
+    /// Replaces the token that the popup completes, if the caret is still on it.
     fn apply_completion_replacement(&mut self, replacement: String, close: bool) {
-        let (start, end) = self.file_completion.token_byte_range();
-        if close {
+        let range = self.file_completion.token_byte_range();
+        let is_current = self
+            .at_token(self.completing)
+            .is_some_and(|(current, _)| current == range);
+        if close || !is_current {
             self.file_completion.close();
         }
+        if !is_current {
+            return;
+        }
+        let (start, end) = range;
         if self.completing == AtField::Question {
             if let Some(question) = &mut self.question {
                 question.form.replace_typed(start, end, &replacement);

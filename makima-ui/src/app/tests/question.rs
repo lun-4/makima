@@ -15,6 +15,9 @@ const PLAN: &str = "test-plan.md";
 const MANY_OPTIONS: usize = 40;
 const EVERYWHERE: &str = "model:zai/glm-5";
 const PROMPT_ONLY: &str = "skill:review";
+const SHORT_LINE: &str = "qj";
+const MULTIBYTE_LINE: &str = "ééééé";
+const LONG_PREFIX: &str = "wxyzvw ";
 
 fn question_event(pending: &PendingAnswer, questions: Value) -> AgentEvent {
     AgentEvent::Question {
@@ -80,14 +83,15 @@ fn a_popup_over_the_form_has_the_keys_until_it_closes() {
 
 /// Where {text} is on screen.
 fn find(app: &mut App, text: &str) -> (u16, u16) {
-    rendered_area(app)
+    let screen = rendered_area(app);
+    screen
         .iter()
         .enumerate()
         .find_map(|(y, row)| {
             let before = row.find(text)?;
             Some((row[..before].chars().count() as u16, y as u16))
         })
-        .unwrap_or_else(|| panic!("{text} is not on screen"))
+        .unwrap_or_else(|| panic!("{text} is not on screen:\n{}", screen.join("\n")))
 }
 
 fn idle_tick(app: &mut App) {
@@ -376,22 +380,20 @@ fn reference(label: &str) -> ItemSpec {
     }
 }
 
-/// A form whose own answer has `@` typed in it, with the popup that it opened.
-fn typing_a_reference() -> (TempDir, App, PendingAnswer) {
+/// A form with {keys} pressed on {questions}, where the last of them opened the popup.
+fn typing_a_reference_in(questions: Value, keys: &[KeyCode]) -> (TempDir, App, PendingAnswer) {
     let (tmp, mut app, backend) = completion_app();
     bind_root(&mut app, parked_root());
     backend.register_source("model", vec![reference(EVERYWHERE)]);
     backend.register_source_in("skill", vec![reference(PROMPT_ONLY)], InputSurface::Prompt);
-    let pending = ask_colour(&mut app, false);
-    press(
-        &mut app,
-        &[
-            KeyCode::Down,
-            KeyCode::Down,
-            KeyCode::Enter,
-            KeyCode::Char('@'),
-        ],
-    );
+    let pending = register_root_answer(&mut app);
+    ask(&mut app, question_event(&pending, questions), None);
+    press(&mut app, keys);
+    wait_for_references(&mut app);
+    (tmp, app, pending)
+}
+
+fn wait_for_references(app: &mut App) {
     wait_for(
         || {
             app.hear_lines();
@@ -400,7 +402,19 @@ fn typing_a_reference() -> (TempDir, App, PendingAnswer) {
         },
         "the popup never offered a reference",
     );
-    (tmp, app, pending)
+}
+
+/// A form whose own answer has `@` typed in it, with the popup that it opened.
+fn typing_a_reference() -> (TempDir, App, PendingAnswer) {
+    typing_a_reference_in(
+        colours(false),
+        &[
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char('@'),
+        ],
+    )
 }
 
 fn own_answer(app: &App) -> String {
@@ -446,4 +460,59 @@ fn the_popup_goes_with_the_form() {
     assert!(app.file_completion.is_active());
     assert!(app.drop_ask(shown_key(&pending)));
     assert!(!app.file_completion.is_active());
+}
+
+#[test]
+fn the_feedback_offers_what_a_question_may_hold() {
+    let two_questions = json!([colours(false)[0], colours(false)[0]]);
+    let (_tmp, mut app, pending) = typing_a_reference_in(
+        two_questions,
+        &[KeyCode::Enter, KeyCode::Enter, KeyCode::Char('@')],
+    );
+    let screen = rendered_area(&mut app).join("\n");
+    assert!(screen.contains(EVERYWHERE), "{screen}");
+    assert!(!screen.contains(PROMPT_ONLY), "{screen}");
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
+    assert_eq!(answer_of(&app, &pending), None, "Enter took the reference");
+}
+
+/// The popup was opened on the first line, and the caret went to another one.
+#[test_case(SHORT_LINE, true; "short_line_clicked")]
+#[test_case(MULTIBYTE_LINE, true; "multibyte_line_clicked")]
+#[test_case(SHORT_LINE, false; "short_line_unsynced")]
+#[test_case(MULTIBYTE_LINE, false; "multibyte_line_unsynced")]
+fn a_reference_is_not_taken_on_another_line(line: &str, through_click: bool) {
+    let (_tmp, mut app, pending) = typing_a_reference();
+    press(&mut app, &[KeyCode::Esc, KeyCode::Backspace]);
+    for typed in format!("{LONG_PREFIX}\n{line}").chars() {
+        let key = match typed {
+            '\n' => KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            typed => key(KeyCode::Char(typed)),
+        };
+        assert!(app.update(Msg::Key(key)).is_empty());
+    }
+    press(&mut app, &[KeyCode::Up, KeyCode::End, KeyCode::Char('@')]);
+    wait_for_references(&mut app);
+    let typed = own_answer(&app);
+    let (x, y) = find(&mut app, line);
+    let pos = Position::new(x + 1, y);
+    if through_click {
+        for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+            app.update(mouse_event(kind(MouseButton::Left), pos.x, pos.y));
+        }
+        assert!(
+            !app.file_completion.is_active(),
+            "the popup went with the caret"
+        );
+    } else {
+        app.act_on_question(|form| form.click(pos));
+    }
+    press(&mut app, &[KeyCode::Enter]);
+    assert!(!app.file_completion.is_active());
+    if through_click {
+        assert_eq!(answer_to(&app, &pending), json!({ "answers": [[typed]] }));
+    } else {
+        assert_eq!(own_answer(&app), typed);
+    }
 }

@@ -29,7 +29,9 @@ use crate::api::util::command::{
     ArgumentScalar, ArgumentValues, CommandArgumentItem, CommandCompletionCallbacks,
     CommandHandlerMap,
 };
-use crate::api::util::lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua};
+use crate::api::util::lua_serde::{
+    error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{
     CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
@@ -146,13 +148,21 @@ pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, PrefixFn>>>;
 /// `register_completion_source` spec: `{ get_items = function(ctx), surfaces = {...}? }`.
 struct CompletionSourceSpec {
     get_items: Function,
-    surfaces: Option<Vec<String>>,
+    /// Where the source is offered, or what is wrong with the rest of the spec.
+    surfaces: Result<SurfaceSet, String>,
 }
 
 /// The data half of [`CompletionSourceSpec`], and the options of an expander.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SurfaceNames {
     surfaces: Option<Vec<String>>,
+}
+
+impl SurfaceNames {
+    fn into_set(self) -> Result<SurfaceSet, String> {
+        SurfaceSet::named(self.surfaces)
+    }
 }
 
 impl FromLua for CompletionSourceSpec {
@@ -161,7 +171,10 @@ impl FromLua for CompletionSourceSpec {
             return Err(table_expected(&value, SOURCE_SPEC_TYPE));
         };
         let get_items = spec.get(GET_ITEMS_KEY)?;
-        let SurfaceNames { surfaces } = from_lua_data(value)?;
+        let surfaces = reject_unknown_callbacks(spec.pairs(), &[GET_ITEMS_KEY])
+            .and_then(|()| from_lua_data::<SurfaceNames>(value))
+            .map_err(|error| error_text(&error))
+            .and_then(SurfaceNames::into_set);
         Ok(Self {
             get_items,
             surfaces,
@@ -171,6 +184,7 @@ impl FromLua for CompletionSourceSpec {
 
 /// `makima.api.expand_references` options.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExpandOpts {
     surface: Option<String>,
 }
@@ -201,7 +215,7 @@ fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
 ///
 /// @param prefix string The prefix this source owns (e.g. "skill"); labels typically carry the prefix (`skill:review`) so the fuzzy filter narrows by kind as the user types.
 /// @param spec table `{ get_items = function(ctx) -> { {label, kind, insertion, description?} }, surfaces = { string }? }`.
-/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
+/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `spec` has a key it does not know or `surfaces` names an unknown surface.
 /// @example
 /// makima.api.register_completion_source("skill", {
 ///   get_items = function(ctx)
@@ -223,7 +237,7 @@ fn register_completion_source(
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let source = PrefixFn {
         f: spec.get_items,
-        surfaces: try_pair!(SurfaceSet::named(spec.surfaces)),
+        surfaces: try_pair!(spec.surfaces),
     };
     register_prefix_fn::<Sources>(lua, plugin, &pending, prefix, source)?;
     Ok((Some(true), None))
@@ -265,7 +279,7 @@ fn register_prefix_fn<S: 'static>(
 /// @param prefix string The prefix this expander owns (e.g. "skill" or "s").
 /// @param f function `{ value = string } -> (string, string|nil)`.
 /// @param opts table? `{ surfaces = { string }? }`.
-/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
+/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `opts` has a key it does not know or `surfaces` names an unknown surface.
 /// @example
 /// makima.api.register_expander("skill", function(ref)
 ///   return "<skill:" .. ref.value .. ">", nil
@@ -286,13 +300,15 @@ fn register_expander(
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let names = match opts {
-        Some(opts) => from_lua::<SurfaceNames>(opts)?.surfaces,
-        None => None,
+    let surfaces = match opts {
+        Some(opts) => from_lua::<SurfaceNames>(opts)
+            .map_err(|error| error_text(&error))
+            .and_then(SurfaceNames::into_set),
+        None => Ok(SurfaceSet::default()),
     };
     let expander = PrefixFn {
         f,
-        surfaces: try_pair!(SurfaceSet::named(names)),
+        surfaces: try_pair!(surfaces),
     };
     register_prefix_fn::<Expanders>(lua, plugin, &pending, prefix, expander)?;
     Ok((Some(true), None))
@@ -305,7 +321,7 @@ fn register_expander(
 ///
 /// @param text string The text as the user typed it.
 /// @param opts table? `{ surface = string? }`.
-/// @return (string|nil, string|nil) The rewritten text, or nil and the error of the expander that refused it, or of an unknown surface.
+/// @return (string|nil, string|nil) The rewritten text, or nil and the error of the expander that refused it, of an unknown surface, or of a key in `opts` it does not know.
 /// @example
 /// local text, err = makima.api.expand_references(answer, { surface = "question" })
 /// if err then makima.notify(err, "error") end

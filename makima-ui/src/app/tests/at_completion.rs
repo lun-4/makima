@@ -201,8 +201,9 @@ fn at_completion_insertion_synchronizes_argument_completion() {
                 as Arc<dyn makima_commands::CommandCompletion>)],
         }])
         .unwrap();
-    app.input_box.set_input("/deploy @rev".into());
-    let _ = app.command_palette.sync("/deploy @rev");
+    let typed = "/deploy @rev";
+    app.input_box.edit_input(typed, typed.len());
+    let _ = app.command_palette.sync(typed);
     settle_command_palette(&mut app);
     let value = app.input_box.buffer.value();
     app.sync_command_arguments(&value, app.input_box.buffer.cursor_byte_offset());
