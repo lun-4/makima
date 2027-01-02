@@ -71,37 +71,53 @@ function M.classify_stream(instance)
   end
 end
 
-local function env_keys(env_var)
-  local keys = {}
-  for part in (makima.uv.os_getenv(env_var) or ""):gmatch("[^,]+") do
-    local key = util.trim(part)
-    if key ~= "" then
-      keys[#keys + 1] = key
-    end
+local function env_names(env_var)
+  if type(env_var) == "table" then
+    return env_var
   end
-  return #keys > 0 and keys or nil
+  return { env_var }
 end
 
--- Read a comma-separated key pool from {env_var}, with no credential fallback.
+local function env_keys(names)
+  for _, name in ipairs(names) do
+    if name then
+      local keys = {}
+      for part in (makima.uv.os_getenv(name) or ""):gmatch("[^,]+") do
+        local key = util.trim(part)
+        if key ~= "" then
+          keys[#keys + 1] = key
+        end
+      end
+      if #keys > 0 then
+        return keys, name
+      end
+    end
+  end
+end
+
+-- Read a comma-separated key pool from {env_var} (a name or a list of names),
+-- with no credential fallback.
 function M.env_api_keys(ctx, env_var)
-  local keys = env_var and env_keys(env_var)
+  local names = env_names(env_var)
+  local keys = env_keys(names)
   if keys then
     return keys, "env"
   end
-  local missing = env_var and env_var .. " not set" or "no API key environment variable"
+  local missing = env_var and table.concat(names, ", ") .. " not set" or "no API key environment variable"
   return nil, M.config_error(string.format("%s for '%s'", missing, ctx.id))
 end
 
--- Keys in precedence order: {env_var} (or `config.api_key_env`) as a
--- comma-separated pool, then the saved `api_key`, then `config.api_key`. An
--- empty variable counts as unset. Returns the keys and their source (`env`,
--- `saved` or `configured`, which are also `auth_status` states), or nil plus
--- a config error that says how to log in.
+-- Keys in precedence order: {env_var} (a name or a list of names, or
+-- `config.api_key_env`) as a comma-separated pool, then the saved `api_key`,
+-- then `config.api_key`. An empty variable counts as unset. Returns the keys
+-- and their source (`env`, `saved` or `configured`, which are also
+-- `auth_status` states) plus the env name that supplied them, or nil plus a
+-- config error that says how to log in.
 function M.api_keys(ctx, config, env_var)
-  env_var = config.api_key_env or env_var
-  local keys = env_var and env_keys(env_var)
+  local names = env_names(config.api_key_env or env_var)
+  local keys, env_name = env_keys(names)
   if keys then
-    return keys, "env"
+    return keys, "env", env_name
   end
   local saved, err = ctx.credentials:read()
   if saved and type(saved.api_key) == "string" and saved.api_key ~= "" then
@@ -113,7 +129,8 @@ function M.api_keys(ctx, config, env_var)
   if err then
     return nil, err
   end
-  local missing = env_var and env_var .. " not set and no saved credentials" or "no saved credentials"
+  local missing = #names > 0 and table.concat(names, ", ") .. " not set and no saved credentials"
+    or "no saved credentials"
   return nil, M.config_error(string.format("%s for '%s'; run `makima auth login %s`", missing, ctx.id, ctx.id))
 end
 

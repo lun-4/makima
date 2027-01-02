@@ -141,6 +141,7 @@ local ALL = "off " .. ALWAYS_ON
 t.case("every_curated_model_that_thinks_declares_the_levels_it_sends", function()
   local own = {
     anthropic_provider = ANTHROPIC,
+    commandcode = { env = { COMMANDCODE_API_KEY = KEY } },
     openai = OPENAI,
     google = { env = { GEMINI_API_KEY = KEY } },
     vertex = { env = { GOOGLE_CLOUD_PROJECT = "project" } },
