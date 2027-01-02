@@ -365,14 +365,18 @@ function ListPicker.open(items, opts)
   local confirming = nil
   local delete_key = HeldKey.new()
 
-  local function move_cursor(to)
-    if #filtered > 0 then
-      cursor = math.max(math.min(to, #filtered), 1)
-    end
+  local function redraw()
     buf:set_lines(build_lines())
     if item_lines[cursor] then
       win:set_cursor(item_lines[cursor])
     end
+  end
+
+  local function move_cursor(to)
+    if #filtered > 0 then
+      cursor = math.max(math.min(to, #filtered), 1)
+    end
+    redraw()
     confirming = nil
   end
 
@@ -401,7 +405,8 @@ function ListPicker.open(items, opts)
         buf:set_lines(build_lines())
       end
     elseif ev.type == "resize" then
-      move_cursor(cursor)
+      -- A notice can make the room smaller while the user is asked to press Ctrl+D again.
+      redraw()
     elseif ev.type == "click" then
       if ev.row > input_start and ev.row <= input_start + #input_render.lines then
         input:click(input_render, ev.row - input_start, ev.col)

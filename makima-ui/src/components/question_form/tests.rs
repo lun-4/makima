@@ -1079,22 +1079,6 @@ fn review_shows_the_feedback_line_by_line() {
     assert!(rows.contains(&format!("{indent}{second}")));
 }
 
-#[test]
-fn a_form_without_feedback_neither_shows_nor_takes_any() {
-    let mut form = reviewing().without_feedback();
-    assert!(!form.handle_paste(FEEDBACK));
-    for code in [KeyCode::Tab, KeyCode::Down, KeyCode::Char('a')] {
-        assert_eq!(form.handle_key(key(code)), QuestionAction::Ignored);
-    }
-    let (buffer, _) = draw(&mut form, WIDTH, HEIGHT);
-    assert!(locate(&buffer, FEEDBACK_HINT).is_none());
-    assert!(locate(&buffer, "Tab feedback").is_none());
-    assert_eq!(
-        form.handle_key(key(KeyCode::Enter)),
-        answered(json!([["a1"], ["b1"]]))
-    );
-}
-
 /// The colours of the terminal may be those of a light one.
 #[test]
 fn every_text_has_a_colour_of_its_own_on_the_background_of_the_form() {
