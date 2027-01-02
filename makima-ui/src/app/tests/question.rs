@@ -2,7 +2,7 @@ use super::input_demand::{keys_in, open_popup};
 use super::*;
 use crate::app::view::QUESTION_WAITS;
 use crate::components::front::Front;
-use makima_lua::{Answered, AskNews};
+use makima_lua::{Answered, AskNews, InputSurface, ItemSpec};
 use serde_json::from_str;
 use test_case::test_case;
 
@@ -13,6 +13,8 @@ const OWN: &str = "by hand";
 const OTHER_CLIENT: &str = "phone";
 const PLAN: &str = "test-plan.md";
 const MANY_OPTIONS: usize = 40;
+const EVERYWHERE: &str = "model:zai/glm-5";
+const PROMPT_ONLY: &str = "skill:review";
 
 fn question_event(pending: &PendingAnswer, questions: Value) -> AgentEvent {
     AgentEvent::Question {
@@ -362,4 +364,75 @@ fn a_question_that_cannot_be_shown_is_left_for_another_client() {
     assert!(!app.awaiting_input());
     assert!(app.last_notice().unwrap().starts_with(UNSHOWABLE_QUESTION));
     assert_eq!(answer_of(&app, &pending), None);
+}
+
+fn reference(label: &str) -> ItemSpec {
+    let (kind, _) = label.split_once(':').unwrap();
+    ItemSpec {
+        label: label.to_owned(),
+        kind: kind.to_owned(),
+        insertion: format!("@{label}"),
+        description: None,
+    }
+}
+
+/// A form whose own answer has `@` typed in it, with the popup that it opened.
+fn typing_a_reference() -> (TempDir, App, PendingAnswer) {
+    let (tmp, mut app, backend) = completion_app();
+    bind_root(&mut app, parked_root());
+    backend.register_source("model", vec![reference(EVERYWHERE)]);
+    backend.register_source_in("skill", vec![reference(PROMPT_ONLY)], InputSurface::Prompt);
+    let pending = ask_colour(&mut app, false);
+    press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter, KeyCode::Char('@')]);
+    wait_for(
+        || {
+            app.hear_lines();
+            let _ = app.file_completion.tick();
+            app.file_completion.has_selectable()
+        },
+        "the popup never offered a reference",
+    );
+    (tmp, app, pending)
+}
+
+fn own_answer(app: &App) -> String {
+    let form = &app.question.as_ref().unwrap().form;
+    form.typing().unwrap().value()
+}
+
+#[test]
+fn the_own_answer_offers_what_a_question_may_hold() {
+    let (_tmp, mut app, pending) = typing_a_reference();
+    let screen = rendered_area(&mut app).join("\n");
+    assert!(screen.contains(EVERYWHERE), "{screen}");
+    assert!(!screen.contains(PROMPT_ONLY), "{screen}");
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
+    assert_eq!(answer_of(&app, &pending), None, "Enter took the reference");
+    press(&mut app, &[KeyCode::Enter]);
+    let expected = json!({ "answers": [[format!("@{EVERYWHERE}")]] });
+    assert_eq!(answer_to(&app, &pending), expected);
+}
+
+#[test]
+fn a_click_on_the_popup_takes_the_reference() {
+    let (_tmp, mut app, pending) = typing_a_reference();
+    let (x, y) = find(&mut app, EVERYWHERE);
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), x, y));
+    }
+    assert_eq!(own_answer(&app), format!("@{EVERYWHERE}"));
+    assert_eq!(answer_of(&app, &pending), None);
+}
+
+#[test]
+fn the_popup_goes_with_the_form() {
+    let (_tmp, mut app, pending) = typing_a_reference();
+    press(&mut app, &[KeyCode::Esc]);
+    assert!(!app.file_completion.is_active(), "Esc closes the popup first");
+    assert_eq!(own_answer(&app), "@");
+    press(&mut app, &[KeyCode::Char('m')]);
+    assert!(app.file_completion.is_active());
+    assert!(app.drop_ask(shown_key(&pending)));
+    assert!(!app.file_completion.is_active());
 }

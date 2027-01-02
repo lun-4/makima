@@ -20,7 +20,7 @@ use crate::components::modal::panel_block;
 use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
 use crate::components::truncate::{ELLIPSIS, head};
 use crate::markdown::paint_semantic;
-use crate::text_buffer::{EditResult, TextBuffer, is_newline_key};
+use crate::text_buffer::{EditKind, EditResult, TextBuffer, is_newline_key};
 use crate::theme::{self, Theme};
 
 const TITLE: &str = "Question";
@@ -384,6 +384,44 @@ impl QuestionForm {
 
     fn on_review(&self) -> bool {
         matches!(self.mode, Mode::Reviewing | Mode::Feedback)
+    }
+
+    /// The field that the user types in: the own answer or the feedback.
+    pub fn typing(&self) -> Option<&TextBuffer> {
+        match self.mode {
+            Mode::Editing => Some(&self.editor),
+            Mode::Feedback => Some(&self.feedback),
+            Mode::Selecting | Mode::Reviewing => None,
+        }
+    }
+
+    /// Puts `text` in place of the bytes `start..end` of the line with the
+    /// caret, in the field that the user types in.
+    pub fn replace_typed(&mut self, start: usize, end: usize, text: &str) {
+        if !self.is_editing() {
+            return;
+        }
+        self.input().edit(EditKind::Single, |input| {
+            input.replace_range_on_current_line(start, end, text);
+        });
+        self.changed();
+    }
+
+    /// Where the last [`Self::view`] drew the row with the caret of the field
+    /// that the user types in.
+    pub fn caret_row(&self) -> Option<Rect> {
+        let input = self.typing()?;
+        let line = input.line(input.y());
+        let caret = TextBuffer::char_to_byte(line, input.x());
+        let holds_caret = |row: &InputRow| {
+            row.line == input.y()
+                && row.start <= caret
+                && (caret < row.end || row.end == line.len())
+        };
+        self.targets.iter().find_map(|(rect, target)| match target {
+            Target::Input(row) if holds_caret(row) => Some(*rect),
+            _ => None,
+        })
     }
 
     /// The text field of the tab that is shown.

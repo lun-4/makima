@@ -16,7 +16,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Widget};
 
-use super::{App, Mode};
+use super::{App, AtField, Mode};
 
 #[cfg(test)]
 mod test_support;
@@ -274,7 +274,13 @@ impl App {
         if let Some(question) = &mut self.question {
             let ask = AskOnScreen::Question(&mut question.form);
             self.screen.draw_ask(frame, rect, ask);
+            let caret_row = question.form.caret_row();
             self.render_soon(frame, rect);
+            if let Some(row) = caret_row.filter(|_| self.completing == AtField::Question) {
+                self.file_completion.view(frame, row);
+                let hits = self.file_completion.hits();
+                self.absorb_hits(hits);
+            }
         } else {
             self.screen.floats.view_split(frame, Split::Below, rect);
             let hits = self.screen.floats.take_hits();
