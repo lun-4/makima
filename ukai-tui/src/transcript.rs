@@ -47,7 +47,7 @@ pub fn transcript(records: &[(u64, String)]) -> Result<Vec<Said>, ReplicaError> 
     Ok(messages
         .into_iter()
         .flat_map(|messages| messages.iter())
-        .filter(|message| !message.is_observation())
+        .filter(|message| !message.is_observation() && !message.is_system_note())
         .flat_map(said)
         .collect())
 }

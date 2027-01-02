@@ -558,6 +558,11 @@ td {
   text-align: center;
 }
 
+.system-note {
+  color: var(--dim);
+  font-size: 0.85rem;
+}
+
 .writer {
   color: var(--dim);
   font-size: 0.85rem;

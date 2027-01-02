@@ -31,6 +31,16 @@ pub fn went_back(turn: usize) -> DisplayMessage {
     DisplayMessage::new(DisplayRole::Done, format!("Rewound from turn {turn}"))
 }
 
+/// What makima told the model of what changed since its system prompt, folded to its first line.
+pub fn system_note(text: String) -> DisplayMessage {
+    let first = text.lines().next().filter(|first| first.len() < text.len());
+    let preview = first.map(str::to_owned);
+    DisplayMessage {
+        result_preview: preview,
+        ..DisplayMessage::new(DisplayRole::SystemNote, text)
+    }
+}
+
 pub(crate) fn parse_agent_link(id: Option<&str>) -> Option<AgentId> {
     id.and_then(|id| id.parse().ok())
 }

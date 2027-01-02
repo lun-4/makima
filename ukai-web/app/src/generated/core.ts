@@ -253,6 +253,7 @@ export type Item =
   | { agent: { text: string; writer: string | null; pictures: number } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }
+  | { system_note: { text: string } }
   | { tool: { call: string; name: string; header: string; state: ToolState; lines: Array<string>; duration_ms: number | null; annotation: string | null; output_lines: number; made: Array<MadeCall>; made_before: number; shows_made: boolean; spent: Spent | null } }
   | { milestone: Milestone };
 
