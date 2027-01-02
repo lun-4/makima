@@ -38,6 +38,8 @@ pub(crate) const MAX_IMAGE_ROWS: u16 = 20;
 const MAX_DECODE_ALLOC: u64 = MAX_IMAGE_PIXELS * 4;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
 const DECODE_THREAD: &str = "inline-image";
+#[cfg(test)]
+const TEST_DECODE_WAIT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 #[cfg(unix)]
 const PROBE_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -505,16 +507,38 @@ impl InlineImage {
     }
 
     pub fn poll(&mut self) -> Dirty {
-        let ImageState::Pending { width, result, .. } = &self.state else {
+        let ImageState::Pending { result, .. } = &self.state else {
             return Dirty::NO;
         };
-        let result = match result.try_recv() {
-            Ok(result) => result,
+        match result.try_recv() {
+            Ok(result) => self.settle(Some(result)),
             Err(flume::TryRecvError::Empty) => return Dirty::NO,
-            Err(flume::TryRecvError::Disconnected) => {
-                self.state = ImageState::Failed;
-                return Dirty::YES;
-            }
+            Err(flume::TryRecvError::Disconnected) => self.settle(None),
+        }
+        Dirty::YES
+    }
+
+    /// Blocks until a pending decode is done.
+    #[cfg(test)]
+    pub(crate) fn wait(&mut self) {
+        if let ImageState::Pending { result, .. } = &self.state {
+            let result = result.recv_timeout(TEST_DECODE_WAIT);
+            assert!(
+                !matches!(result, Err(flume::RecvTimeoutError::Timeout)),
+                "decode hangs"
+            );
+            self.settle(result.ok());
+        }
+    }
+
+    /// Takes the result of a pending decode, `None` when it never came.
+    fn settle(&mut self, result: Option<Result<SlicedProtocol>>) {
+        let ImageState::Pending { width, .. } = &self.state else {
+            return;
+        };
+        let Some(result) = result else {
+            self.state = ImageState::Failed;
+            return;
         };
         self.state = match result {
             Ok(protocol) => ImageState::Ready {
@@ -526,7 +550,6 @@ impl InlineImage {
                 ImageState::Failed
             }
         };
-        Dirty::YES
     }
 
     pub fn protocol(&self, width: u16) -> Option<&SlicedProtocol> {

@@ -16,12 +16,12 @@ use crate::terminal_image::{self, InlineImage};
 use crate::theme;
 
 const DECODING: &str = "Decoding…";
-const NO_GRAPHICS: &str = "This terminal draws no images. Set ui.inline_images to try.";
+const NO_GRAPHICS: &str = "No pixels here: the terminal draws none, or ui.inline_images is off.";
 const FAILED: &str = "The image could not be decoded.";
 /// Of the rows of the terminal, what the image may take at most, as the
 /// window does.
-const MAX_ROWS_PERCENT: u16 = 70;
-const PERCENT: u16 = 100;
+const MAX_ROWS_PERCENT: u32 = 70;
+const PERCENT: u32 = 100;
 
 struct Shown {
     title: String,
@@ -85,7 +85,8 @@ impl ImageViewer {
             return Rect::default();
         };
         let width = Modal::inner_width(area);
-        let rows = (area.height * MAX_ROWS_PERCENT / PERCENT).saturating_sub(CHROME_LINES);
+        let rows = u32::from(area.height) * MAX_ROWS_PERCENT / PERCENT;
+        let rows = (rows as u16).saturating_sub(CHROME_LINES);
         if shown
             .image
             .as_ref()

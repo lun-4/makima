@@ -51,9 +51,7 @@ use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::front::{Front, Kind};
 use crate::components::help_modal::HelpModal;
 use crate::components::image_viewer::ImageViewer;
-use crate::components::input::{
-    ImagePaste, InputAction, InputBox, ParkedInput, Pasted, Submission,
-};
+use crate::components::input::{ImagePaste, InputAction, InputBox, ParkedInput, Submission};
 use crate::components::keybindings::{self, Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -400,7 +398,7 @@ pub struct App {
     pub(crate) image_paste_rx: Vec<ImagePaste>,
     /// Images read from the web for `![alt](url)`, by address. `None` while
     /// one is read.
-    pub(crate) fetched_images: HashMap<String, Option<Pasted>>,
+    pub(crate) fetched_images: HashMap<String, image_paste::Fetched>,
     pub(super) image_viewer: ImageViewer,
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,

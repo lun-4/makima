@@ -21,6 +21,7 @@ const CLIPBOARD_NAME: &str = "clipboard.png";
 const LINK_HEAD: &str = "![";
 const LINK_MIDDLE: &str = "](";
 const LINK_TAIL: char = ')';
+const LINK_OPEN: char = '(';
 const WEB_SCHEMES: [&str; 2] = ["http", "https"];
 pub(crate) const NOT_AN_IMAGE: &str = "the address gives no PNG, JPEG, GIF or WebP image";
 pub(crate) const NO_CLIPBOARD_IMAGE: &str = "the clipboard holds no image, and no path of one";
@@ -136,10 +137,7 @@ fn link_at(text: &str) -> Option<ImageLink> {
     if alt.contains(['[', ']', '\n']) {
         return None;
     }
-    let end = rest.find(|c: char| c == LINK_TAIL || c.is_whitespace())?;
-    if !rest[end..].starts_with(LINK_TAIL) {
-        return None;
-    }
+    let end = link_end(rest)?;
     let url = &rest[..end];
     let parsed = Url::parse(url).ok()?;
     if !WEB_SCHEMES.contains(&parsed.scheme()) {
@@ -150,6 +148,22 @@ fn link_at(text: &str) -> Option<ImageLink> {
         markdown: text[..length].to_owned(),
         url: url.to_owned(),
     })
+}
+
+/// Where the address that {rest} starts with ends, at the `)` that closes the
+/// link. Parentheses inside it come in pairs, as in `Foo_(bar).png`.
+fn link_end(rest: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, c) in rest.char_indices() {
+        match c {
+            LINK_OPEN => depth += 1,
+            LINK_TAIL if depth == 0 => return Some(at),
+            LINK_TAIL => depth -= 1,
+            c if c.is_whitespace() => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The last part of the path of {url}, or its host.
@@ -165,13 +179,13 @@ pub(crate) fn url_name(url: &str) -> String {
 
 /// Reads {url} through the guard against private addresses of
 /// `makima.net.request`, and takes only what is an image.
-pub(crate) fn load_url(link: ImageLink) -> Result<Pasted, String> {
-    let bytes = smol::block_on(makima_lua::fetch_guarded(&link.url, MAX_IMAGE_BYTES))?;
+pub(crate) fn load_url(url: &str) -> Result<Pasted, String> {
+    let bytes = smol::block_on(makima_lua::fetch_guarded(url, MAX_IMAGE_BYTES))?;
     let source = image_of(&bytes)?;
     Ok(Pasted {
         source,
-        name: url_name(&link.url),
-        replaces: Some(link.markdown),
+        name: url_name(url),
+        replaces: None,
     })
 }
 
@@ -365,6 +379,7 @@ mod tests {
     #[test_case("![](https://a.b/c d)", None ; "space_in_the_address")]
     #[test_case("![](https://a.b/c.png", None ; "not_closed")]
     #[test_case("[](https://a.b/c.png)", None ; "a_link_but_no_image")]
+    #[test_case("![](https://a.b/Foo_(bar).png)", Some("https://a.b/Foo_(bar).png") ; "parentheses_in_pairs")]
     fn image_links_are_read_from_markdown(text: &str, url: Option<&str>) {
         let links = image_links(text);
         assert_eq!(links.first().map(|link| link.url.as_str()), url);

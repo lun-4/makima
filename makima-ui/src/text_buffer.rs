@@ -70,10 +70,11 @@ impl Recall {
     /// Whether `buffer`, which covers the draft, still has the prompt as it was
     /// sent.
     pub fn is_untouched_in(&self, buffer: &TextBuffer) -> bool {
-        buffer.holds(&with_all_markers(
-            self.prompt.text().to_owned(),
-            buffer.images().len(),
-        ))
+        let text = self.prompt.text();
+        match buffer.images().len() {
+            0 => buffer.holds(text),
+            count => buffer.holds(&with_all_markers(text.to_owned(), count)),
+        }
     }
 }
 
@@ -201,14 +202,16 @@ impl TextBuffer {
     }
 
     /// Puts the marker of {source} in the place of the first {found}, as one
-    /// undo step, or gives `false` when the text has no {found}.
+    /// undo step, or gives `false` when the text has no {found}. An image that
+    /// is attached already keeps its number.
     pub fn replace_with_image(&mut self, found: &str, source: ImageSource) -> bool {
         let text = self.value();
         let Some(start) = text.find(found) else {
             return false;
         };
         let cursor = self.cursor_byte_offset();
-        let new_marker = self.next_marker();
+        let attached = self.images.iter().position(|image| *image == source);
+        let new_marker = marker(attached.unwrap_or(self.images.len()) + 1);
         let cursor = match cursor {
             at if at <= start => at,
             at if at < start + found.len() => start + new_marker.len(),
@@ -217,7 +220,9 @@ impl TextBuffer {
         let mut replaced = text;
         replaced.replace_range(start..start + found.len(), &new_marker);
         self.edit(EditKind::Single, |buf| {
-            buf.images.push(source);
+            if attached.is_none() {
+                buf.images.push(source);
+            }
             buf.replace_text(&replaced, cursor);
         });
         true
@@ -229,10 +234,11 @@ impl TextBuffer {
         if self.images.is_empty() {
             return;
         }
-        let text = self.value();
         let mut has = vec![false; self.images.len()];
-        for (_, number) in markers(&text, has.len()) {
-            has[number - 1] = true;
+        for line in &self.lines {
+            for (_, number) in markers(line, has.len()) {
+                has[number - 1] = true;
+            }
         }
         if has.iter().all(|&kept| kept) {
             return;
@@ -257,9 +263,25 @@ impl TextBuffer {
         }
     }
 
+    /// {cut} of the cursor's line, widened over each marker that it would cut
+    /// in two, so a marker goes as a whole.
+    fn over_markers(&self, cut: Range<usize>) -> Range<usize> {
+        let line = self.current_line();
+        markers(line, self.images.len()).fold(cut, |cut, (marker, _)| {
+            let overlaps = marker.start < cut.end && cut.start < marker.end;
+            match overlaps {
+                true => cut.start.min(marker.start)..cut.end.max(marker.end),
+                false => cut,
+            }
+        })
+    }
+
     /// The bytes of the marker on the cursor's line that ends at char {x}, or
     /// with {ends} false, starts there.
     fn marker_at(&self, x: usize, ends: bool) -> Option<Range<usize>> {
+        if self.images.is_empty() {
+            return None;
+        }
         let line = self.current_line();
         let at = Self::char_to_byte(line, x);
         markers(line, self.images.len())
@@ -335,7 +357,7 @@ impl TextBuffer {
         apply(self);
         self.settle_images();
         if let Some(step) = before {
-            if step.lines == self.lines {
+            if step.lines == self.lines && step.images == self.images {
                 return;
             }
             self.push_undo(step);
@@ -710,7 +732,9 @@ impl TextBuffer {
         let new_x = self.find_next_word_boundary(x);
         let byte_start = Self::char_to_byte(self.current_line(), x);
         let byte_end = Self::char_to_byte(self.current_line(), new_x);
-        self.lines[self.cursor_y].replace_range(byte_start..byte_end, "");
+        let cut = self.over_markers(byte_start..byte_end);
+        self.raw_x = Self::byte_to_char(self.current_line(), cut.start);
+        self.lines[self.cursor_y].replace_range(cut, "");
         self.touch_line(self.cursor_y);
     }
 
@@ -736,8 +760,9 @@ impl TextBuffer {
         let line = self.current_line();
         let byte_start = Self::char_to_byte(line, new_x);
         let byte_end = Self::char_to_byte(line, x);
-        self.lines[self.cursor_y].replace_range(byte_start..byte_end, "");
-        self.raw_x = new_x;
+        let cut = self.over_markers(byte_start..byte_end);
+        self.raw_x = Self::byte_to_char(self.current_line(), cut.start);
+        self.lines[self.cursor_y].replace_range(cut, "");
         self.touch_line(self.cursor_y);
     }
 
@@ -1629,5 +1654,28 @@ mod tests {
     fn text_from_elsewhere_gets_the_markers_it_lacks() {
         let buf = TextBuffer::with_images("caption".into(), vec![image("only")]);
         assert_eq!(buf.value(), "caption [Image 1]");
+    }
+
+    #[test_case(ctrl(KeyCode::Char('w')), 14, "a b" ; "word_before")]
+    #[test_case(ctrl(KeyCode::Delete), 4, "a b" ; "word_after")]
+    #[test_case(alt(KeyCode::Backspace), 10, "a b" ; "word_before_from_inside")]
+    fn a_word_delete_takes_a_marker_as_a_whole(key: KeyEvent, x: usize, left: &str) {
+        let mut buf = TextBuffer::with_images("a b [Image 1]".into(), vec![image("only")]);
+        buf.set_cursor(0, x.min(13));
+        buf.handle_key(key);
+        assert_eq!(buf.value().trim_end(), left);
+        assert!(buf.images().is_empty());
+    }
+
+    #[test]
+    fn an_image_that_takes_the_place_of_another_is_an_undo_step() {
+        let mut buf = TextBuffer::with_images("[Image 1]".into(), vec![image("old")]);
+        buf.set_cursor_extending(0, 9);
+        let marker = buf.next_marker();
+        buf.attach_image(image("new"), &marker);
+        assert_eq!(buf.value(), "[Image 1]");
+        assert_eq!(buf.images(), [image("new")]);
+        buf.undo();
+        assert_eq!(buf.images(), [image("old")]);
     }
 }

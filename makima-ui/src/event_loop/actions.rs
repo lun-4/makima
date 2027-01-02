@@ -12,6 +12,7 @@ use crate::app::{App, CLOSED_AGENT_ERR, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
+use crate::text_buffer::markers::without_markers;
 
 use crate::stop::StopRequest;
 use crate::terminal;
@@ -301,6 +302,7 @@ impl EventLoop<'_> {
                     return app.notify_not_sent(agent, CLOSED_AGENT_ERR);
                 };
                 let Submission { text, images } = submission.clone();
+                let text = without_markers(&text, images.len());
                 self.run_command(idx, Some(target), text, images);
                 let app = &mut self.sessions[idx].app;
                 app.accept_submission_in(app.chat_key(agent), &submission);

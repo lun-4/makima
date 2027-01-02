@@ -1,8 +1,22 @@
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::net::TcpListener;
+use std::thread::{self, JoinHandle};
+
+use ::image::{DynamicImage, ImageFormat};
+
+use super::super::image_paste::IMAGE_NOT_SUPPORTED_MSG;
 use super::*;
+use crate::components::input::ImagePaste;
 use crate::image::{ATTACHED_LIMIT_ERROR, MAX_IMAGE_BYTES};
 use makima_lua::orchestration::ListedModel;
 use makima_lua::{LoginNews, LoginPrompt};
 use test_case::test_case;
+
+const SHOT: &str = "shot.png";
+const LINK_PREFIX: &str = "look ";
+const LOOPBACK: &str = "127.0.0.1:0";
+const PNG_SIZE: (u32, u32) = (3, 2);
+const READ_WAIT: Duration = Duration::from_secs(30);
 
 #[test_case(Status::Idle      ; "idle")]
 #[test_case(Status::Streaming ; "streaming")]
@@ -270,9 +284,6 @@ fn a_message_stays_until_its_image_is_read() {
     );
 }
 
-const SHOT: &str = "shot.png";
-const LINK_PREFIX: &str = "look ";
-
 /// What a text field sends for {text}, one key at a time.
 fn type_text(app: &mut App, text: &str) {
     for c in text.chars() {
@@ -280,31 +291,36 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 
-/// Until every image that is read is attached or failed.
+/// Waits for every image that is read, and attaches it.
 fn finish_reading(app: &mut App) {
-    while !app.image_paste_rx.is_empty() {
-        let _ = app.poll_image_paste();
-        std::thread::yield_now();
+    for paste in mem::take(&mut app.image_paste_rx) {
+        let result = paste
+            .reading
+            .recv_timeout(READ_WAIT)
+            .expect("the image is read");
+        let (read, reading) = flume::bounded(1);
+        read.send(result).unwrap();
+        app.image_paste_rx.push(ImagePaste {
+            reading,
+            url: paste.url,
+        });
     }
+    assert_eq!(app.poll_image_paste(), Dirty::YES);
 }
 
 fn png_bytes() -> Vec<u8> {
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    ::image::DynamicImage::new_rgba8(3, 2)
-        .write_to(&mut bytes, ::image::ImageFormat::Png)
+    let mut bytes = Cursor::new(Vec::new());
+    let (width, height) = PNG_SIZE;
+    DynamicImage::new_rgba8(width, height)
+        .write_to(&mut bytes, ImageFormat::Png)
         .unwrap();
     bytes.into_inner()
 }
 
 /// Answers one request with {body}, once {go} lets it, and gives the address
 /// of {SHOT} on it. The guard lets it through when {allowed}.
-fn serve_once(
-    body: Vec<u8>,
-    go: flume::Receiver<()>,
-    allowed: bool,
-) -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{BufRead, BufReader, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+fn serve_once(body: Vec<u8>, go: flume::Receiver<()>, allowed: bool) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind(LOOPBACK).unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let allowlist = if allowed {
         vec![authority.clone()]
@@ -312,7 +328,7 @@ fn serve_once(
         Vec::new()
     };
     makima_lua::set_allowed_private_hosts(&allowlist);
-    let server = std::thread::spawn(move || {
+    let server = thread::spawn(move || {
         let Ok((stream, _)) = listener.accept() else {
             return;
         };
@@ -340,10 +356,7 @@ fn a_path_pasted_for_a_model_without_vision_stays_text() {
     app.update(Msg::Paste(IMAGE_PATH_PASTE.into()));
     assert!(app.image_paste_rx.is_empty());
     assert_eq!(app.input_box.buffer.value(), IMAGE_PATH_PASTE);
-    assert_eq!(
-        app.last_notice(),
-        Some(super::super::image_paste::IMAGE_NOT_SUPPORTED_MSG)
-    );
+    assert_eq!(app.last_notice(), Some(IMAGE_NOT_SUPPORTED_MSG));
 }
 
 #[test]
@@ -442,4 +455,18 @@ fn a_click_opens_an_image_and_its_cross_removes_it() {
     app.dispatch_click(ClickTarget::PromptImageRemove(0), at);
     assert!(app.input_box.pending_images().is_empty());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+#[test]
+fn the_same_link_twice_is_read_once_and_marked_twice() {
+    let (go, wait) = flume::bounded(1);
+    let (url, server) = serve_once(png_bytes(), wait, true);
+    let mut app = test_app();
+    app.update(Msg::Paste(format!("![]({url}) and ![]({url})")));
+    assert_eq!(app.image_paste_rx.len(), 1);
+    go.send(()).unwrap();
+    finish_reading(&mut app);
+    server.join().unwrap();
+    assert_eq!(app.input_box.buffer.value(), "[Image 1] and [Image 1]");
+    assert_eq!(app.input_box.pending_images().len(), 1);
 }

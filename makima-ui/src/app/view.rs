@@ -30,6 +30,10 @@ impl App {
         keybindings::follow(self.keymap_reader.load_full());
         self.screen.begin_frame();
         self.sync_focused_queue();
+        // The strip of the images takes its rows in the layout.
+        let loading = self.image_paste_rx.iter();
+        let loading = loading.filter_map(|paste| paste.url.as_deref().map(image::url_name));
+        self.input_box.set_loading(loading.collect());
         let layout = self.layout(frame.area());
         let render_chat = self.resolve_render_chat();
 
@@ -86,7 +90,8 @@ impl App {
                 true => Rect::default(),
                 false => below_images(
                     layout.input,
-                    self.input_box.strip_height(layout.input.width),
+                    self.input_box
+                        .strip_rows(layout.input.width, layout.input.height),
                 ),
             },
             is_form: self.plan_form_active(),
@@ -234,9 +239,6 @@ impl App {
                 && buffer.cursor_byte_offset() == buffer.line(0).len())
             .then(|| self.command_palette.argument_ghost(buffer.line(0)))
             .flatten();
-            let loading = self.image_paste_rx.iter();
-            let loading = loading.filter_map(|paste| paste.url.as_deref().map(image::url_name));
-            self.input_box.set_loading(loading.collect());
             self.input_box.view(
                 frame,
                 layout.input,
@@ -411,7 +413,6 @@ impl App {
 /// {field} without the rows of the images above its text, which are no text
 /// to select or to place the cursor in.
 fn below_images(field: Rect, rows: u16) -> Rect {
-    let rows = rows.min(field.height.saturating_sub(2));
     Rect {
         y: field.y + rows,
         height: field.height - rows,

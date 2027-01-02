@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::components::input::{InputBox, ParkedInput, Submission};
 use crate::repaint::Dirty;
+use crate::text_buffer::markers::without_markers;
 
 use super::late::Sent;
 use super::phase::Phase;
@@ -256,6 +257,7 @@ impl App {
     /// without images. The ones that are pasted here stay.
     /// Another chat than {chat} may have come to the front meanwhile.
     pub(super) fn show_rewound(&mut self, chat: Chat, prompt: String) {
+        let prompt = without_markers(&prompt, usize::MAX);
         self.drafts
             .went_back(chat, prompt.clone(), MakimaId::generate());
         if chat != self.loaded_chat {

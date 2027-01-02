@@ -7,7 +7,7 @@ use crate::highlight;
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
-use crate::text_buffer::markers::{marker, replace_markers, with_all_markers};
+use crate::text_buffer::markers::{marker, replace_markers, with_all_markers, without_markers};
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
 use crate::theme;
 
@@ -43,6 +43,8 @@ const LINE_BREAK: &str = "\n";
 const NEWLINE_PAD: &str = "  ";
 const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
+/// The border above the text and the one below it.
+const BORDER_ROWS: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
     "fix a bug",
@@ -159,7 +161,7 @@ fn holds_only_images(buffer: &TextBuffer) -> bool {
 
 /// {typed} with {stopped} behind it, whose markers count on from those of
 /// {typed}.
-fn joined(typed: Submission, stopped: Submission, between: &str) -> Submission {
+pub(crate) fn joined(typed: Submission, stopped: Submission, between: &str) -> Submission {
     let count = typed.images.len();
     let (below, _) = replace_markers(&stopped.text, stopped.images.len(), 0, |n| {
         marker(n + count)
@@ -367,6 +369,7 @@ impl InputBox {
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         self.follow_cursor = true;
         self.preferred_column = None;
+        self.strip.unfocus();
         self.buffer
             .edit(EditKind::Single, |buf| buf.insert_text(text));
         InputAction::PaletteSync(self.buffer.value())
@@ -476,13 +479,19 @@ impl InputBox {
     pub fn height(&self, width: u16) -> u16 {
         let visual_lines = self.layout(width).total_rows() as usize;
         let capped = visual_lines.min(self.max_input_lines as usize) as u16;
-        capped + self.strip_height(width) + 2
+        let strip = self
+            .strip
+            .height(self.buffer.images(), &self.loading, width);
+        capped + strip + BORDER_ROWS
     }
 
-    /// Rows of the images above the text.
-    pub fn strip_height(&self, width: u16) -> u16 {
-        self.strip
-            .height(self.buffer.images(), &self.loading, width)
+    /// Rows of the images above the text in a box {height} rows tall, which
+    /// always leaves a row for the text.
+    pub fn strip_rows(&self, width: u16, height: u16) -> u16 {
+        let strip = self
+            .strip
+            .height(self.buffer.images(), &self.loading, width);
+        strip.min(height.saturating_sub(BORDER_ROWS + 1))
     }
 
     pub fn is_at_first_line(&self) -> bool {
@@ -541,8 +550,9 @@ impl InputBox {
         self.discard();
     }
 
+    /// The history keeps no images, so it keeps none of their markers either.
     fn record(&mut self, entry: String) {
-        if let Some(prompt) = self.history.push(entry)
+        if let Some(prompt) = self.history.push(without_markers(&entry, usize::MAX))
             && let Some(worker) = &self.worker
         {
             worker.save_prompt(prompt, self.history.max_entries(), HISTORY_NOT_SAVED);
@@ -564,6 +574,7 @@ impl InputBox {
 
     /// Trades places with the input of another chat.
     pub(crate) fn swap(&mut self, parked: &mut ParkedInput) {
+        self.strip.unfocus();
         mem::swap(&mut self.buffer, &mut parked.buffer);
         mem::swap(&mut self.recalled, &mut parked.recalled);
         mem::swap(&mut self.stopped, &mut parked.stopped);
@@ -684,7 +695,6 @@ impl InputBox {
     pub fn discard(&mut self) {
         self.recalled = None;
         self.buffer.clear();
-        self.strip.sync(&[], true);
         self.scroll_y = 0;
     }
 
@@ -697,6 +707,7 @@ impl InputBox {
     pub fn attach_image(&mut self, source: ImageSource) {
         self.follow_cursor = true;
         self.preferred_column = None;
+        self.strip.unfocus();
         let text = self.spaced(&self.buffer.next_marker());
         self.buffer.attach_image(source, &text);
     }
@@ -722,6 +733,7 @@ impl InputBox {
 
     pub(crate) fn remove_image(&mut self, index: usize) {
         self.follow_cursor = true;
+        self.strip.unfocus();
         self.buffer.remove_images(|it| it == index);
     }
 
@@ -765,7 +777,6 @@ impl InputBox {
         match self.strip.focus() {
             Some(index) if key.code == KeyCode::Delete => {
                 self.remove_image(index);
-                self.strip.unfocus();
                 true
             }
             Some(_) if key.code == KeyCode::Esc => self.strip.unfocus(),
@@ -977,9 +988,9 @@ impl InputBox {
             self.preferred_column = None;
             self.last_width = area.width;
         }
-        self.strip.sync(self.buffer.images(), false);
+        self.strip.sync(self.buffer.images());
         let inner = area.inner(Margin::new(0, 1));
-        let strip_rows = self.strip_height(area.width).min(inner.height);
+        let strip_rows = self.strip_rows(area.width, area.height);
         let (strip_area, text_area) = split_rows(inner, strip_rows);
         let content_height = text_area.height;
 
@@ -1214,6 +1225,7 @@ impl InputBox {
     /// Move the text cursor to the position corresponding to a mouse click at
     /// the terminal coordinates (row, col) within the input content area.
     pub fn handle_click(&mut self, area: Rect, row: u16, col: u16, focused: bool) {
+        self.strip.unfocus();
         let Some((y, x)) = self.click_position(area, row, col, focused) else {
             return;
         };
@@ -1945,7 +1957,7 @@ abcdef"
         }
         assert_eq!(input.take_pending_images().len(), kept_images);
         input.history_up();
-        assert_eq!(input.buffer.value(), sent);
+        assert_eq!(input.buffer.value(), PROMPT, "the history keeps no markers");
     }
 
     /// A rewind can return the very prompt that was just recalled.
@@ -3655,5 +3667,55 @@ abcdef"
             images: vec![image("stopped")],
         });
         assert_eq!(input.buffer.value(), "a [Image 1]");
+    }
+
+    #[test]
+    fn the_focus_on_an_image_goes_with_a_click_or_another_chat() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("ab".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        input.handle_key(alt(KeyCode::Left));
+        assert_eq!(input.focused_image(), Some(0));
+        let mut other = ParkedInput::new(Submission::empty());
+        input.swap(&mut other);
+        assert_eq!(input.focused_image(), None);
+        input.swap(&mut other);
+        input.handle_key(alt(KeyCode::Left));
+        input.handle_click(Rect::new(0, 1, 40, 1), 1, 2, true);
+        assert_eq!(input.focused_image(), None);
+        input.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(
+            input.pending_images().len(),
+            1,
+            "Delete is for the text again"
+        );
+    }
+
+    #[test]
+    fn the_images_leave_a_row_for_the_text() {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("typed".into());
+        input.attach_image(image("first"));
+        let terminal = render_input(&mut input, 40, 3);
+        assert!(rendered_row(&terminal, 1).contains("typed"));
+        assert_eq!(input.strip_rows(40, 3), 0);
+        assert_eq!(input.strip_rows(40, 4), 1);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_so_the_cross_stays_on_screen() {
+        const WIDTH: u16 = 30;
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        let name = "a".repeat(80) + ".png";
+        assert!(input.attach_pasted(pasted(image("long"), &name)));
+        let terminal = render_input(&mut input, WIDTH, 4);
+        let row = rendered_row(&terminal, 1);
+        assert!(row.contains('…') && row.ends_with("×]"), "{row:?}");
+        let hits = input.image_hits();
+        let cross = hits
+            .iter()
+            .find(|hit| hit.target == ClickTarget::PromptImageRemove(0));
+        assert!(cross.is_some_and(|hit| hit.rect.right() <= WIDTH));
     }
 }
