@@ -2895,6 +2895,49 @@ mod tests {
         json!({ "live": true, "record": { "t": "title", "title": title } })
     }
 
+    /// The title has the text that a plugin draws for a token, once the worker said what that is.
+    #[test]
+    fn a_title_shows_tokens_as_their_plugins_draw_them() {
+        const SAID: &str = "<skill:rev> do it";
+        const PLAIN: &str = "@skill:rev";
+        let mut holder = Holder::new(Word::Session);
+        holder.connect();
+        holder.is_ready();
+        let user = json!({ "t": "msg", "id": "u", "agent": "root",
+            "d": { "role": "user", "content": [{ "type": "text", "text": SAID }] } });
+        holder.hears(JOURNAL, &json!({ "live": true, "record": user }));
+        holder.hears(JOURNAL, &titled(SAID));
+        let titles = |holder: &mut Holder| {
+            let mut composer = Composer::new(iter::empty());
+            let mut parts = Vec::new();
+            holder.does(|session, turn| {
+                session.show(Around::default(), &mut composer, &mut parts);
+                session.look_up(turn, &mut composer);
+            });
+            let titles = parts.into_iter().filter_map(|part| match part {
+                SessionPart::Title(title) => Some(title),
+                _ => None,
+            });
+            titles.collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&mut holder), [SAID]);
+        let mut asked = holder.lines();
+        asked.retain(|line| line["method"] == REFERENCES_RENDER);
+        let [asked] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(
+            asked["params"]["tokens"],
+            json!([{ "prefix": "skill", "value": "rev" }])
+        );
+        let answer = json!({ "jsonrpc": "2.0", "id": asked["id"],
+            "result": { "renderings": [{ "text": PLAIN, "spans": [] }] } });
+        let mut composer = Composer::new(iter::empty());
+        let answer = answer.to_string();
+        holder.does(|session, turn| session.hear(turn, &mut composer, answer.as_bytes()));
+        assert_eq!(titles(&mut holder), ["@skill:rev do it"]);
+    }
+
     /// What is known goes on until the next worker told all that it knows.
     #[test]
     fn a_state_that_is_not_told_again_is_over_once_the_link_is_back() {
