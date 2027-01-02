@@ -25,8 +25,8 @@ use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, dirs, find};
 use ukai_core_host::view::{Notice, SessionPart};
 use ukai_core_host::{
-    Action, Effect, Ended, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
-    Via, fresh_seed,
+    Action, Effect, Ended, Failed, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId,
+    Time, Via, fresh_seed,
 };
 
 use super::world::World;
@@ -77,8 +77,8 @@ const NOT_RUNNING: &str = "the core of ukai does not run";
 /// What happens once, in this order. All else is in the [`World`].
 #[derive(Debug)]
 pub(super) enum Happened {
-    /// The core ended by a mistake, and the next one shows threads from the beginning.
-    Anew,
+    /// The core ended by a mistake, as this says, and the next one shows threads from the beginning.
+    Anew(String),
     Notice(Notice),
     /// This thread is to be on screen.
     Go(String),
@@ -91,7 +91,7 @@ pub(super) enum Happened {
     },
     Answer {
         question: QuestionId,
-        answer: Result<Raw, String>,
+        answer: Result<Raw, Failed>,
     },
 }
 
@@ -342,7 +342,7 @@ impl Shell {
         match &mut self.core {
             Core::Starting(_) | Core::Down => self.happened.push(Happened::Answer {
                 question,
-                answer: Err(NOT_RUNNING.to_owned()),
+                answer: Err(Failed::undone(NOT_RUNNING)),
             }),
             Core::Running(session) => {
                 session.questions.insert(question);
@@ -381,13 +381,17 @@ impl Shell {
     fn ended(&mut self, fault: &Ended) {
         tracing::error!(%fault, "a core ended");
         if let Core::Running(session) = std::mem::replace(&mut self.core, Core::Down) {
+            // The core may have asked the daemon already.
             let answers = session.questions.iter().map(|question| Happened::Answer {
                 question: *question,
-                answer: Err(fault.to_string()),
+                answer: Err(Failed {
+                    text: fault.to_string(),
+                    may_be_done: true,
+                }),
             });
             self.happened.extend(answers);
         }
-        self.happened.push(Happened::Anew);
+        self.happened.push(Happened::Anew(fault.to_string()));
         self.world = Arc::default();
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
@@ -562,7 +566,7 @@ impl Shell {
     }
 
     #[cfg(test)]
-    pub(super) fn answer(&mut self, question: QuestionId, answer: Result<Raw, String>) {
+    pub(super) fn answer(&mut self, question: QuestionId, answer: Result<Raw, Failed>) {
         self.happened.push(Happened::Answer { question, answer });
     }
 
@@ -952,7 +956,9 @@ mod tests {
         let reason = hear_until(&mut shell, |shell| {
             let happened = shell.take_happened().into_iter();
             let mut answers = happened.filter_map(|happened| match happened {
-                Happened::Answer { question, answer } if question == asked => answer.err(),
+                Happened::Answer { question, answer } if question == asked => {
+                    answer.err().map(|failed| failed.text)
+                }
                 _ => None,
             });
             answers.next()

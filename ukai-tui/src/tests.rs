@@ -15,6 +15,7 @@ use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use test_case::test_case;
+use ukai_client::work_not_known;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
     Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, PlanChoice,
@@ -22,7 +23,7 @@ use ukai_core_host::view::{
     StartQuestion, Status, ThinkingChoice, Thread, ThreadState, Waiting,
 };
 use ukai_core_host::{
-    Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
+    Action, ComposeAction, DialogAction, Failed, NewThreadAction, PermissionChoice, QuestionId,
     RevokeAction, SessionAction, SourceAnswer, Time, View, Written,
 };
 use ukai_protocol::{
@@ -35,8 +36,10 @@ use makima_ui::components::keybindings::key;
 use makima_ui::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
-use super::home::{ALSO_IN, ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
-use super::late::ReturnedCopy;
+use super::home::{
+    ALSO_IN, ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOADED_AGAIN, LOOKING, NO_DAEMON,
+};
+use super::late::{MOST, NOT_WATCHED, ReturnedCopy};
 use super::parts::percent;
 use super::qr::qr_lines;
 use super::shell::Shell;
@@ -57,6 +60,10 @@ const MESSAGE: &str = "hello there";
 const WRITTEN: &str = "after";
 const PROMPT_THREAD: &str = "_ukai/threads/prompt";
 const PLAN_COPY: &str = "_ukai/transfer/plan";
+const LOOK_AT_COPY: &str = "_ukai/projects/look_at_copy";
+const REMOVE_COPY: &str = "_ukai/projects/remove_copy";
+const ONLY_THERE: &str = "It has 1 file with uncommitted changes, and 1 commit on no remote.";
+const NO_SUCH_METHOD: &str = "unknown method _ukai/projects/look_at_copy";
 const DIALOG: u32 = 4;
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
@@ -193,9 +200,12 @@ impl Screen {
     }
 
     fn answer_at_once(&mut self, question: QuestionId, answer: Result<Value, &str>) {
+        self.reply(question, answer.map_err(Failed::undone));
+    }
+
+    fn reply(&mut self, question: QuestionId, answer: Result<Value, Failed>) {
         let answer = answer.map(|answer| serde_json::from_str(&answer.to_string()).unwrap());
-        let shell = self.home.shell();
-        shell.answer(question, answer.map_err(str::to_owned));
+        self.home.shell().answer(question, answer);
         self.home.catch_up();
     }
 
@@ -502,6 +512,33 @@ fn assert_kept(notices: &[String], place: &Path) {
     fs::remove_file(place).unwrap();
 }
 
+/// The oldest copy without changes goes, and its editor may still be open.
+#[test]
+fn a_copy_that_is_not_watched_any_more_is_named() {
+    let mut screen = opened();
+    let thread = "one".to_owned();
+    let part = file(false, "before", None);
+    screen.home.shell().show(View::Thread { thread, part });
+    let Some(Go::Edit { what, name, .. }) = screen.home.catch_up() else {
+        panic!("nothing is edited");
+    };
+    for _ in 0..=MOST {
+        let copy = ReturnedCopy {
+            name: name.clone(),
+            path: NamedTempFile::new().unwrap().into_temp_path(),
+            known: "before".to_owned(),
+            is_changed: false,
+            at_once: false,
+        };
+        screen.home.watch_copy(&what, copy);
+    }
+    let shown = screen.draw(BIG).join("\n");
+    assert!(
+        shown.contains(NOT_WATCHED.trim_start_matches(':').trim()),
+        "{shown}"
+    );
+}
+
 #[test]
 fn a_file_that_was_refused_stays_where_the_box_says() {
     let mut screen = opened();
@@ -774,6 +811,7 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
         !shown.contains(LIVE) && !shown.contains(SCOPE) && shown.contains("opening"),
         "{shown}"
     );
+    assert!(shown.contains(LOADED_AGAIN), "{shown}");
 }
 
 fn permission() -> Ask {
@@ -1714,9 +1752,8 @@ fn what_waits_can_be_deleted_and_edited() {
         goes_in: Some("goes in later".to_owned()),
     });
     screen.part(SessionPart::Waiting(Waiting {
-        sending: Vec::new(),
-        is_moving: false,
         queued: queued.into(),
+        ..Waiting::default()
     }));
     assert!(screen.row("first").contains("goes in later"));
     screen.keys("/queue");
@@ -1738,9 +1775,8 @@ fn waiting(texts: &[&str]) -> SessionPart {
         goes_in: None,
     });
     SessionPart::Waiting(Waiting {
-        sending: Vec::new(),
-        is_moving: false,
         queued: queued.collect(),
+        ..Waiting::default()
     })
 }
 
@@ -1808,6 +1844,19 @@ fn an_escape_that_closes_something_else_does_not_stop_the_agent() {
     screen.home.set_escaped(Some(long_ago));
     screen.key(KeyCode::Esc);
     assert_eq!(screen.told(), [SessionAction::Escape]);
+}
+
+/// A plugin's `/new` may never end, and the user can go on here.
+#[test]
+fn escape_stays_behind_a_new_that_runs() {
+    let mut screen = opened();
+    screen.part(SessionPart::Waiting(Waiting {
+        leaving: Some("/new".to_owned()),
+        ..Waiting::default()
+    }));
+    assert!(screen.text().contains("waiting for /new"));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [SessionAction::Stay]);
 }
 
 /// The first key would otherwise leave a thread that works.
@@ -2054,16 +2103,29 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
     assert!(shown.contains("copy the command"), "{shown}");
 }
 
-#[test]
-fn removing_a_copy_names_the_folder_that_goes() {
+/// The machine with the copy says what would be lost with it. A daemon too old to look says nothing of
+/// it, and the copy can be removed all the same.
+#[test_case(Ok(ONLY_THERE), ONLY_THERE ; "as it is")]
+#[test_case(Err(NO_SUCH_METHOD), &work_not_known(NO_SUCH_METHOD) ; "or that it is not known")]
+fn removing_a_copy_names_the_folder_that_goes_and_what_is_only_there(
+    looked: Result<&str, &str>,
+    says: &str,
+) {
     let mut screen = Screen::of(world());
     screen.key(KeyCode::Char('2'));
     screen.key(KeyCode::Down);
     screen.key(KeyCode::Down);
     screen.keys("x");
-    let asked = screen.text();
-    assert!(asked.contains("laptop:/copies/shop"), "{asked}");
-    assert!(asked.contains("is deleted"), "{asked}");
+    let (question, asked) = screen.asked(LOOK_AT_COPY);
+    assert_eq!(asked["machine"], LAPTOP);
+    screen.answer(question, looked.map(|said| json!(said)));
+    let shown = screen.draw(BIG).join("\n");
+    assert!(shown.contains("laptop:/copies/shop"), "{shown}");
+    assert!(shown.contains("is deleted"), "{shown}");
+    assert!(shown.contains(says), "{shown}");
+    screen.keys("y");
+    let (_, removed) = screen.asked(REMOVE_COPY);
+    assert_eq!(removed["path"], "/copies/shop");
 }
 
 #[test_case("/work/other", true ; "of nobody")]
@@ -2634,8 +2696,10 @@ fn a_copy_from_an_offline_primary_asks_for_another_source() {
     assert_eq!(asked["from"], "tablet-id");
 }
 
-#[test]
-fn a_message_that_was_not_sent_is_shown_again() {
+/// What the core says of the message decides whether it may have arrived.
+#[test_case(false, "Not sent: " ; "refused")]
+#[test_case(true, "may not have arrived" ; "on a connection that broke after it went out")]
+fn a_message_that_was_not_sent_is_shown_again(may_be_done: bool, told: &str) {
     let mut screen = Screen::of(world());
     screen.keys("m");
     screen.keys(MESSAGE);
@@ -2643,10 +2707,12 @@ fn a_message_that_was_not_sent_is_shown_again() {
     assert!(!screen.text().contains(MESSAGE));
     let (question, asked) = screen.asked(PROMPT_THREAD);
     assert_eq!(asked["text"], MESSAGE);
-    screen.answer(question, Err(REASON));
+    let text = REASON.to_owned();
+    screen.reply(question, Err(Failed { text, may_be_done }));
+    screen.home.pass_a_moment();
     let shown = screen.text();
     assert!(shown.contains(MESSAGE), "{shown}");
-    assert!(shown.contains("may not have arrived"), "{shown}");
+    assert!(shown.contains(told), "{shown}");
     assert!(shown.contains("copy the command"), "{shown}");
 }
 

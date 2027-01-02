@@ -356,7 +356,7 @@ export type HelloResult = { protocol_version: number; client: ClientId };
 
 export type ClientsParams = { clients: Array<ClientId> };
 
-export type InputState = { session_id: string; agent: AgentId; lifecycle: AgentLifecycle; incarnation?: Incarnation; status: TurnStatus; held?: boolean; compaction_pending?: boolean; presentation: number; queue?: Array<QueueEntry>; background_calls: number };
+export type InputState = { session_id: string; agent: AgentId; lifecycle: AgentLifecycle; incarnation?: Incarnation; status: TurnStatus; held?: boolean; compaction_pending?: boolean; presentation: number; queue?: Array<QueueEntry>; background_calls: number; missed_text?: boolean };
 
 export type TurnStatus =
   | "idle"

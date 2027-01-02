@@ -92,6 +92,7 @@ pub(in crate::wire) fn wire_input(
             })
             .collect(),
         background_calls,
+        missed_text: false,
     }
 }
 

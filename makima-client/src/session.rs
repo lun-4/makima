@@ -128,6 +128,12 @@ const OF_WHOEVER_LEFT: [&str; 4] = [
 ];
 const LEFT: &str = "The user left the {it}";
 const ONLY_CD: &str = "Only /cd can change the working directory";
+/// Behind the command, which the user typed. How to write here instead is up to each screen, as not
+/// all have an Esc.
+const WAITS_TO_LEAVE: &str = "may open another {it}, and the message is for that one";
+/// Behind the command too.
+const PICTURE_STAYS: &str =
+    "may open another {it}, and only the text goes there. The picture stays in this one";
 
 /// What an answer of the worker is about.
 enum About {
@@ -195,6 +201,14 @@ enum Step {
     /// Whoever holds the session reads the journal out, since no worker can run.
     Reading,
     Read,
+}
+
+/// A command that may put another session on screen, once it went out of the field.
+struct Leaving {
+    /// As the user typed it.
+    command: String,
+    /// What was in the field then.
+    field: String,
 }
 
 /// What the screen has.
@@ -313,8 +327,8 @@ pub struct Session {
     is_covered: bool,
     queue: Queue,
     commands: Commands,
-    /// What was in the field once the last command that may leave had gone out of it.
-    leaving: Option<String>,
+    /// The last command that may leave, until the user wants to stay.
+    leaving: Option<Leaving>,
     workplaces: BTreeMap<String, Workplace>,
     #[cfg(any(test, feature = "saved"))]
     states: Option<States>,
@@ -1038,6 +1052,9 @@ impl Session {
             SESSION_INPUT => {
                 if let Some(standing) = read::<Standing>(out, method, params) {
                     let is_idle = standing.status == IDLE;
+                    if standing.missed_text {
+                        self.lives.began_before(&standing.agent);
+                    }
                     self.lives.stands(&standing.agent, is_idle);
                     if is_idle {
                         let change = self.journal.rests(&standing.agent);
@@ -1249,7 +1266,8 @@ impl Session {
                     turn.out.push(Effect::Sessions { request, asked });
                 }
                 Todo::NewSession => {
-                    let before = self.leaving.as_deref().filter(|_| self.is_leaving());
+                    let leaving = self.leaving.as_ref().filter(|_| self.is_leaving());
+                    let before = leaving.map(|leaving| leaving.field.as_str());
                     let typed = before.and_then(|before| composer.take_behind(before));
                     let typed = typed.unwrap_or_default();
                     turn.out.go(Go::New { typed });
@@ -1580,10 +1598,10 @@ impl Session {
                 let back = self.queue.decided(request, None);
                 self.comes_back(turn, composer, &agent, back, Why::Dropped);
             }
-            (About::Run { number, .. }, Ok(outcome)) => {
+            (About::Run { .. }, Ok(outcome)) => {
                 self.queue.answered(request);
                 if self.has_fields {
-                    turn.out.field_news(FieldNews::Ran { number, outcome });
+                    turn.out.field_news(FieldNews::Ran { outcome });
                 } else if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
                     self.ran(turn, outcome);
                 }
@@ -1844,6 +1862,7 @@ impl Session {
                 answer_picture(turn, question, picture);
             }
             SessionAction::Compose(act) => self.compose(turn, composer, act),
+            SessionAction::Stay => self.leaving = None,
             SessionAction::Escape if !self.attention.takes_escape(turn.now) => {}
             SessionAction::Stop | SessionAction::Escape => {
                 if let Some(agent) = self.agent() {
@@ -2032,8 +2051,11 @@ impl Session {
 
     fn compose(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ComposeAction) {
         // It is for the session that comes, and goes there with the field.
-        if matches!(act, ComposeAction::Send) && self.is_leaving() {
-            return;
+        if matches!(act, ComposeAction::Send)
+            && let Some(command) = self.leaving_with()
+        {
+            let text = format!("{command} {}", self.word.within(WAITS_TO_LEAVE));
+            return self.tell(turn, text, false);
         }
         match act {
             ComposeAction::Write(_)
@@ -2077,6 +2099,10 @@ impl Session {
                 if workplace.is_some_and(|it| !it.model.has_vision) {
                     return refuse_pictures(turn.out);
                 }
+                if let Some(command) = self.leaving_with() {
+                    let text = format!("{command} {}", self.word.within(PICTURE_STAYS));
+                    self.tell(turn, text, false);
+                }
                 let picture = Picture {
                     name,
                     media_type,
@@ -2090,8 +2116,7 @@ impl Session {
             ComposeAction::Send => {
                 let message = composer.send(turn.out, self.barred().as_deref());
                 if let Some(message) = message {
-                    let begins_anew = Commands::may_begin_anew(&message.text);
-                    self.leaving = begins_anew.then(|| composer.text().to_owned());
+                    self.may_leave(&message.text, composer.text());
                     let agent = self.agent().unwrap_or_default();
                     self.goes_out(turn, composer, agent, message);
                 }
@@ -2172,8 +2197,19 @@ impl Session {
                 let text = message.text.clone();
                 self.goes_to_agent(turn, agent.to_owned(), message, &text);
             }
-            None => self.goes_out(turn, composer, agent.to_owned(), message),
+            None => {
+                self.may_leave(&message.text, "");
+                self.goes_out(turn, composer, agent.to_owned(), message);
+            }
         }
+    }
+
+    /// Keeps the command that `text` calls if it may put another session on screen, with what is in the `field` then.
+    fn may_leave(&mut self, text: &str, field: &str) {
+        self.leaving = Commands::may_begin_anew(text).map(|command| Leaving {
+            command: command.to_owned(),
+            field: field.to_owned(),
+        });
     }
 
     /// Only over a link that is [ready](Step::Ready).
@@ -2307,7 +2343,7 @@ impl Session {
             agent: agent.clone(),
             number: message.number,
             is_known,
-            may_leave: Commands::may_begin_anew(&message.text),
+            may_leave: Commands::may_begin_anew(&message.text).is_some(),
         };
         let Some(request) = self.ask(turn, &run, about) else {
             return;
@@ -2398,6 +2434,14 @@ impl Session {
         let is_it = |about: &About| matches!(about, About::Delete | About::Edit);
         let connection = self.connection.as_ref();
         connection.is_some_and(|connection| connection.waits_for(is_it))
+    }
+
+    /// The command that the user sent, and that may put another session on screen, while it runs and
+    /// until [`SessionAction::Stay`]. What the user sends meanwhile is for the next session.
+    #[must_use]
+    pub fn leaving_with(&self) -> Option<&str> {
+        let leaving = self.leaving.as_ref().filter(|_| self.is_leaving());
+        leaving.map(|leaving| leaving.command.as_str())
     }
 
     /// Whether a command runs that may put another session on screen.
@@ -2575,7 +2619,8 @@ impl Session {
             self.surfaces.show(&agent, parts);
             self.dialogs.show(parts);
             self.calls.show(&self.journal, parts);
-            self.queue.show(&agent, parts);
+            let leaving = self.leaving_with().map(str::to_owned);
+            self.queue.show(&agent, leaving, parts);
             let known = Known {
                 journal: &self.journal,
                 calls: &self.calls,

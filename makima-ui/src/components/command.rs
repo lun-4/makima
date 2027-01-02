@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_commands::{
     ArgumentKind, CommandArguments, CommandMenu, CompletionInput, CompletionKey, CompletionPolicy,
-    MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, MenuCommand, NEW_COMMAND_NAME,
-    PositionalArgument, QuoteStyle, SlashClass, argument_for_token, classify_input,
-    encode_completion_value, lex_strict, lex_tolerant,
+    MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, MenuCommand, PositionalArgument, QuoteStyle,
+    SlashClass, argument_for_token, classify_input, encode_completion_value, lex_strict,
+    lex_tolerant,
 };
 use makima_domain::id::AgentId;
 use makima_lua::{
@@ -447,17 +447,6 @@ impl CommandPalette {
         let menu = self.menu_reader.load();
         menu.resolve_input(input)
             .is_some_and(|(command, _)| command.wakes_agent)
-    }
-
-    /// Whether {input} is `/new` or another name for it.
-    pub(crate) fn resets_session(&self, input: &str) -> bool {
-        let menu = self.menu_reader.load();
-        let command = menu.resolve_input(input).map(|(command, _)| command);
-        command.is_some_and(|command| {
-            [&command.name, &command.canonical]
-                .map(|name| &**name)
-                .contains(&NEW_COMMAND_NAME)
-        })
     }
 
     fn resolve(&self, spelling: &str) -> Option<MenuCommand> {

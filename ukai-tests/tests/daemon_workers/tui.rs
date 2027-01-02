@@ -2,6 +2,7 @@
 //! one.
 
 use test_case::test_case;
+use ukai_daemon::{NOT_STARTED, in_words};
 
 use super::super::rc::{ENTER, ESCAPE, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
@@ -23,6 +24,10 @@ pub(super) const TOO_EARLY: &str = "one moment...";
 const PERMISSION_TITLE: &str = " Permission Required ";
 /// Only below the list of threads.
 const LIST: &str = " delete";
+/// A thread in the list that has no message yet.
+const NOTHING_SAID: &str = "(nothing said yet)";
+/// Of a box, on each row of it.
+const BORDER: char = '│';
 
 /// The TUI of {machine}, started in its project folder.
 pub(super) fn open(machine: &Machine) -> Tui {
@@ -35,6 +40,98 @@ fn quit(mut tui: Tui) {
     tui.wait_for_text(LIST);
     tui.type_keys(b"q");
     assert!(tui.wait().success());
+}
+
+/// Whether {frame} has {text}, also where a box wrapped it.
+fn says(frame: &[u8], text: &str) -> bool {
+    let rows = rows(frame);
+    let words = rows.iter().flat_map(|row| row.split([' ', BORDER]));
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ").contains(text)
+}
+
+/// Before the copy goes, the machine with it says what is only there.
+#[test]
+fn removing_a_copy_names_what_is_only_there() {
+    let (mut desk, mut laptop) = pair();
+    let copy = copy_with_work(&mut desk, &mut laptop);
+    let mut tui = open(&laptop);
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"2");
+    tui.wait_for_text(&copy.display().to_string());
+    tui.type_keys(DOWN);
+    tui.type_keys(DOWN);
+    tui.type_keys(b"x");
+    let work = in_words(1, 1);
+    tui.wait_until(&work, |frame| says(frame, &work));
+    tui.type_keys(b"y");
+    tui.wait_for_text("Removed the copy");
+    assert!(!copy.exists());
+    drop(tui);
+    desk.stop();
+    laptop.stop();
+}
+
+/// It was revoked by mistake, and the screen says how it comes back without losing what it knew.
+#[test]
+fn a_revoked_machine_that_enrolls_again_is_told_how_it_comes_back() {
+    let (mut desk, laptop) = pair();
+    desk.ask::<Value>(&Request::RevokeNode {
+        node: laptop.node.clone(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    });
+    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
+    let mut tui = open(&laptop);
+    tui.wait_for_text(LIST);
+    tui.type_keys(b"3");
+    tui.type_keys(b"e");
+    tui.wait_for_text("Join your other machines");
+    tui.type_keys(ticket.as_bytes());
+    tui.type_keys(ENTER);
+    tui.wait_for_text("ukai.db.revoked");
+    drop(tui);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The list shows a thread whose project never comes, so the user may want to stop it.
+#[test]
+fn a_thread_that_waits_for_its_project_is_not_stopped_but_deleted() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let root = laptop.home.place.0.join("projects");
+    let _ = fs::remove_dir_all(&root);
+    // Nothing can be unpacked into a file, so the thread waits until it is deleted.
+    fs::write(&root, "").unwrap();
+    let new = New {
+        project: Some(project.id),
+        confirmed: true,
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    let mut tui = open(&laptop);
+    tui.wait_for_text(NOTHING_SAID);
+    tui.type_keys(b"s");
+    tui.wait_for_text("Stop the thread?");
+    tui.type_keys(b"y");
+    tui.wait_for_text(NOT_STARTED);
+    tui.type_keys(b"d");
+    tui.wait_for_text("Delete the thread?");
+    tui.type_keys(b"y");
+    laptop.wait_for("the thread to go", |laptop| {
+        let threads = laptop.threads();
+        threads
+            .iter()
+            .all(|thread| thread.id != started.thread)
+            .then_some(())
+    });
+    drop(tui);
+    desk.stop();
+    laptop.stop();
 }
 
 /// Lists the threads of two machines and uses one on the other: replay, a

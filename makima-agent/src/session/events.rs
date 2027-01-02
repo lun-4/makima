@@ -27,6 +27,9 @@ struct PumpState {
     observer: Option<Observer>,
     subscribers: Option<Vec<Subscriber>>,
     running: Vec<RunningCall>,
+    /// Agents, `None` for the root, that wrote some of an answer that has no record yet. Whoever
+    /// joins now gets only the rest of it.
+    writing: Vec<Option<AgentId>>,
 }
 
 /// A running call, with the last event of each kind that shows something of it.
@@ -78,6 +81,21 @@ impl RunningCall {
 }
 
 impl PumpState {
+    fn follow_writing(&mut self, envelope: &Envelope) {
+        let agent = agent_of(envelope);
+        match &envelope.event {
+            AgentEvent::TextDelta { text } | AgentEvent::ThinkingDelta { text }
+                if !text.is_empty() && !self.writing.contains(&agent) =>
+            {
+                self.writing.push(agent);
+            }
+            AgentEvent::TurnComplete(_) | AgentEvent::TurnOutcome(_) | AgentEvent::Retry { .. } => {
+                self.writing.retain(|writer| *writer != agent)
+            }
+            _ => {}
+        }
+    }
+
     fn follow_calls(&mut self, envelope: &Envelope) {
         let agent = agent_of(envelope);
         if matches!(envelope.event, AgentEvent::TurnOutcome(_)) {
@@ -142,6 +160,7 @@ impl PumpState {
             observe(&envelope);
         }
         self.follow_calls(&envelope);
+        self.follow_writing(&envelope);
         let Some(subscribers) = self.subscribers.as_mut() else {
             return;
         };
@@ -181,6 +200,7 @@ impl SessionEventPump {
                 observer: None,
                 subscribers: Some(Vec::new()),
                 running: Vec::new(),
+                writing: Vec::new(),
             }),
         })
     }
@@ -190,23 +210,30 @@ impl SessionEventPump {
     }
 
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
-        self.add_subscriber(false, false)
+        self.add_subscriber(&mut self.state.lock_unpoisoned(), false, false)
     }
 
     /// Begins with what there is to see of the calls that run already, for a
-    /// client that draws them.
-    pub fn join(self: &Arc<Self>) -> SessionSubscription {
-        self.add_subscriber(false, true)
+    /// client that draws them. Hands out with it the agents, `None` for the
+    /// root, whose answer it gets only the rest of.
+    pub fn join(self: &Arc<Self>) -> (SessionSubscription, Vec<Option<AgentId>>) {
+        let mut state = self.state.lock_unpoisoned();
+        let writing = state.writing.clone();
+        (self.add_subscriber(&mut state, false, true), writing)
     }
 
     /// A subscriber for nothing but the asks.
     pub fn asks(self: &Arc<Self>) -> SessionSubscription {
-        self.add_subscriber(true, false)
+        self.add_subscriber(&mut self.state.lock_unpoisoned(), true, false)
     }
 
-    fn add_subscriber(self: &Arc<Self>, asks_only: bool, joins: bool) -> SessionSubscription {
+    fn add_subscriber(
+        self: &Arc<Self>,
+        state: &mut PumpState,
+        asks_only: bool,
+        joins: bool,
+    ) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
-        let state = &mut *self.state.lock_unpoisoned();
         if let Some(subscribers) = &mut state.subscribers {
             let running = state.running.iter().filter(|_| joins);
             for shown in running.flat_map(|running| &running.shown) {
@@ -279,6 +306,7 @@ impl SessionSubscription {
 mod tests {
     use futures_lite::future::poll_once;
     use makima_providers::TokenUsage;
+    use test_case::test_case;
 
     use super::{SessionEvent, SessionEventPump, SessionSubscription};
     use crate::calls::CallRef;
@@ -381,7 +409,7 @@ mod tests {
         let script_shown = shown(SCRIPT, &["pending", "execution", "moved"]);
         let bash_shown = shown(BASH, &["pending", "execution"]);
         assert_eq!(
-            shown_ids(&pump.join()),
+            shown_ids(&pump.join().0),
             [
                 script_shown.clone(),
                 shown(PLAIN, &["pending", "execution"]),
@@ -391,7 +419,16 @@ mod tests {
         );
 
         assert!(pump.subscribe().try_next().is_none());
-        send(AgentEvent::TurnOutcome(TurnOutcome::Cancelled {
+        send(cancelled());
+        while first.try_next().is_some() {}
+        assert_eq!(
+            shown_ids(&pump.join().0),
+            [script_shown, bash_shown].concat()
+        );
+    }
+
+    fn cancelled() -> AgentEvent {
+        AgentEvent::TurnOutcome(TurnOutcome::Cancelled {
             agent_id: AgentId::generate(),
             turn_id: TurnId::generate(),
             usage: TokenUsage::default(),
@@ -402,9 +439,42 @@ mod tests {
             context_size: 0,
             context_window: 0,
             request_end: None,
-        }));
+        })
+    }
+
+    fn text() -> AgentEvent {
+        AgentEvent::TextDelta {
+            text: TEXT[0].into(),
+        }
+    }
+
+    fn retry() -> AgentEvent {
+        AgentEvent::Retry {
+            attempt: 1,
+            message: TEXT[1].into(),
+            delay_ms: 0,
+        }
+    }
+
+    #[test_case(vec![], false ; "before_the_answer")]
+    #[test_case(vec![text()], true ; "in_the_middle_of_it")]
+    #[test_case(vec![AgentEvent::ThinkingDelta { text: TEXT[0].into() }], true ; "while_it_thinks")]
+    #[test_case(vec![text(), retry()], false ; "after_a_retry")]
+    #[test_case(vec![text(), cancelled()], false ; "after_its_turn")]
+    fn whoever_joins_hears_whose_answer_began_before(before: Vec<AgentEvent>, is_missed: bool) {
+        let (guard, raw) = event_stream();
+        let pump = SessionEventPump::new(raw.into_receiver());
+        let first = pump.subscribe();
+        for event in before {
+            guard.sender().send(event).unwrap();
+        }
         while first.try_next().is_some() {}
-        assert_eq!(shown_ids(&pump.join()), [script_shown, bash_shown].concat());
+        let (joined, writing) = pump.join();
+        assert_eq!(writing, if is_missed { vec![None] } else { vec![] });
+        guard.sender().send(text()).unwrap();
+        while first.try_next().is_some() {}
+        assert!(joined.try_next().is_some(), "what comes after it is heard");
+        assert_eq!(pump.join().1, [None]);
     }
 
     #[test]

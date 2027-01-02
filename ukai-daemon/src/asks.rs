@@ -19,6 +19,9 @@ use crate::mesh::{Mesh, MeshError};
 const MAX_LINE_BYTES: u64 = 64 << 20;
 const BUFFER_BYTES: usize = 64 << 10;
 const LINE_END: u8 = b'\n';
+/// How a failure begins after which the other machine may have done what was asked: the link broke
+/// after the request went out.
+const WENT_AWAY: &str = "the other machine went away";
 
 /// The first line of a stream between nodes. Its JSON is a promise to nodes of other versions.
 #[derive(Debug, Deserialize, Serialize)]
@@ -66,6 +69,11 @@ pub(crate) enum Errand {
         project: String,
         path: String,
     },
+    /// The same, before it is removed.
+    Look {
+        project: String,
+        path: String,
+    },
     /// To the source: what would you send?
     Measure {
         project: String,
@@ -110,6 +118,7 @@ impl Ask {
             | Self::Once(
                 Errand::Plan { .. }
                 | Errand::Remove { .. }
+                | Errand::Look { .. }
                 | Errand::Measure { .. }
                 | Errand::Relocate { .. },
             ) => contracts::Transfer::NAME,
@@ -149,7 +158,7 @@ pub(crate) enum Told {
 pub(crate) enum PeerError {
     #[error(transparent)]
     Mesh(#[from] MeshError),
-    #[error("the other machine went away: {0}")]
+    #[error("{WENT_AWAY}: {0}")]
     Stream(#[from] io::Error),
     #[error("{0}")]
     Refused(RpcError),

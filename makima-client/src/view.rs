@@ -325,6 +325,9 @@ pub struct Waiting {
     /// The rows moved just now, so a click may be meant for the one that was there before. What is
     /// done with a pointer counts again once this is over.
     pub is_moving: bool,
+    /// A command of the user runs that may put another session on screen, so a message waits in the field
+    /// to go there, until [`SessionAction::Stay`](crate::SessionAction::Stay).
+    pub leaving: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -18,6 +18,7 @@ mod starting;
 mod state;
 mod threads;
 mod web;
+mod work;
 mod worker;
 
 pub use self::{
@@ -27,8 +28,8 @@ pub use self::{
         Access, LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError,
     },
     mesh::{
-        BAD_SECRET, MACHINE_TICKET, MeshError, NO_KIND, NO_MACHINE, NOT_ENROLLED, PHONE_TICKET,
-        REVOKED, TICKET_LIFETIME, TOO_OLD,
+        BAD_SECRET, MACHINE_TICKET, MeshError, NEW_KEY, NO_KIND, NO_MACHINE, NOT_ENROLLED,
+        PHONE_TICKET, REVOKED, TICKET_LIFETIME, TOO_OLD,
     },
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     projects::{NoAnswer, ProjectError},
@@ -41,6 +42,7 @@ pub use self::{
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::{PATIENCE, STUCK, WorkerError},
 };
-pub use starting::{BROKEN_OFF, INTERRUPTED, STILL_COPYING, TOO_MANY_PROMPTS};
+pub use starting::{BROKEN_OFF, INTERRUPTED, NOT_STARTED, STILL_COPYING, TOO_MANY_PROMPTS};
 pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};
 pub use ukai_net::{Address, Relay};
+pub use work::in_words;

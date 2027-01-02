@@ -34,6 +34,10 @@ pub struct InputState {
     /// How many tool calls run in the background.
     #[serde(default)]
     pub background_calls: usize,
+    /// Only in the first state after a subscription: the agent had begun an
+    /// answer that has no record yet, and the client gets only the rest of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

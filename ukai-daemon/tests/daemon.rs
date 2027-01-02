@@ -28,9 +28,10 @@ use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use ukai_client::Failure;
 use ukai_daemon::{
     Address, BAD_SECRET, BUSY, CUT_OFF, Client, ClientError, Daemon, DaemonFile, LaunchRequest,
-    LaunchSpec, MACHINE_TICKET, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE,
+    LaunchSpec, MACHINE_TICKET, NEW_KEY, NO_KIND, NO_MACHINE, NOT_ENROLLED, NOT_FROM_ELSEWHERE,
     NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options, PATIENCE, PHONE_TICKET, PluginLimits,
     PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME, TOO_OLD, Web,
     WorkerOptions, find, is_there,
@@ -38,8 +39,8 @@ use ukai_daemon::{
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
-    PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo,
+    Event, FAILED_CODE, FirstRun, GivenThread, HELLO, Hello, Invitation, NOT_TAKEN_CODE, NodeInfo,
+    PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact, ThreadInfo, WORK_NOT_KNOWN,
 };
 use ukai_store::{OwnedSession, UkaiStore};
 
@@ -739,6 +740,115 @@ fn revocations_pass_between_versions() {
     for running in [desk_up, laptop_up, tablet_up] {
         running.stop();
     }
+}
+
+/// A message for a thread that is not there certainly did not reach it.
+#[test]
+fn a_message_for_no_thread_is_not_sent() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let prompt = Request::PromptThread {
+        machine: at_desk.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    let refused = at_desk.request::<Value>(&prompt).unwrap_err();
+    let ClientError::Daemon(error) = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(Failure::of(&error), Some(Failure::NotSent), "{error:?}");
+    drop(at_desk);
+    desk_up.stop();
+}
+
+/// A message for a machine that is away never left this one. One that went out may have arrived,
+/// though no answer came, or the machine said no as an older one does.
+#[test_case("away", Some(Failure::NotSent) ; "to_a_machine_that_is_away_is_not_sent")]
+#[test_case("silent", None ; "that_got_no_answer_may_have_arrived")]
+#[test_case("refuses", None ; "that_a_machine_refuses_may_have_arrived")]
+fn a_message_for_another_machine_is_not_sent_only_before_it_leaves(
+    machine: &str,
+    failure: Option<Failure>,
+) {
+    const REFUSED: &str = "the ukai on that machine does not know this yet; update makima there";
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let actor = Actor::new(9);
+    let id = actor.node();
+    let link = admit(&desk_up, &mut at_desk, &actor, false);
+    let refuses = machine == "refuses";
+    // It is also asked to tell of its threads.
+    let streams = link.streams.accept();
+    let other = thread::spawn(move || {
+        while let Ok(stream) = streams.recv() {
+            let (mut reader, mut asked) = (BufReader::new(stream.reader), String::new());
+            reader.read_line(&mut asked).unwrap();
+            if refuses && asked.contains(r#""type":"prompt""#) {
+                let mut writer = stream.writer;
+                let refused = json!({ "Err": { "code": FAILED_CODE, "message": REFUSED } });
+                writeln!(writer, "{refused}").unwrap();
+                writer.finish().unwrap();
+            }
+        }
+    });
+    let link = match machine {
+        "away" => {
+            drop((link, actor));
+            wait_until(&mut at_desk, |client| sees_online(client, &id, false));
+            None
+        }
+        _ => Some((link, actor)),
+    };
+    let prompt = Request::PromptThread {
+        machine: id,
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    let refused = at_desk.request::<Value>(&prompt).unwrap_err();
+    let ClientError::Daemon(error) = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(Failure::of(&error), failure, "{error:?}");
+    assert!(!refuses || error.message == REFUSED, "{error:?}");
+    drop((link, at_desk));
+    desk_up.stop();
+    other.join().unwrap();
+}
+
+/// A machine of an older ukai cannot read the look before a copy is removed, and answers as it does to
+/// whatever it does not know. The question before removing still comes.
+#[test]
+fn a_machine_that_cannot_look_at_its_copy_says_that_it_is_not_known() {
+    const OLDER_SAYS: &str = "the ukai on that machine does not know this yet; update makima there";
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let actor = Actor::new(9);
+    let id = actor.node();
+    let link = admit(&desk_up, &mut at_desk, &actor, false);
+    let look = Request::LookAtCopy {
+        project: "app".to_owned(),
+        machine: id.clone(),
+        path: "/copies/app".to_owned(),
+    };
+    // It is also asked to tell of its threads.
+    let streams = link.streams.accept();
+    let older = thread::spawn(move || {
+        while let Ok(stream) = streams.recv() {
+            let (mut reader, mut asked) = (BufReader::new(stream.reader), String::new());
+            reader.read_line(&mut asked).unwrap();
+            if asked.contains(r#""type":"look""#) {
+                let mut writer = stream.writer;
+                let refused = json!({ "Err": { "code": FAILED_CODE, "message": OLDER_SAYS } });
+                writeln!(writer, "{refused}").unwrap();
+                writer.finish().unwrap();
+            }
+        }
+    });
+    let said = at_desk.request::<String>(&look);
+    assert_eq!(said.unwrap(), format!("{WORK_NOT_KNOWN}: {OLDER_SAYS}."));
+    drop((link, actor, at_desk));
+    desk_up.stop();
+    older.join().unwrap();
 }
 
 /// It could check no entry, and would keep whoever is revoked.
@@ -1634,6 +1744,7 @@ fn revoke_reaches_a_daemon_that_was_away() {
     });
     let refused = enroll(&mut at_phone, &ticket(&mut at_laptop)).unwrap_err();
     assert!(refused.to_string().contains(REVOKED), "{refused}");
+    assert!(refused.to_string().contains(NEW_KEY), "{refused}");
     drop((at_desk, at_laptop, at_phone));
     for running in [desk_up, laptop_up, phone_up] {
         running.stop();

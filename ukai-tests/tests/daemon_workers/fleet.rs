@@ -2173,6 +2173,20 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
     machine.stop();
 }
 
+/// It has begun, so it is stopped like any other, and not only deleted.
+#[test]
+fn a_thread_that_began_stops_while_a_message_waits_for_it() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
+    wait_not_taken(&mut machine, &thread);
+    let stopped = machine.try_ask::<Value>(&Request::StopThread {
+        machine: machine.node.clone(),
+        thread,
+    });
+    stopped.unwrap();
+    assert_eq!(store.waiting_threads().unwrap().len(), 1);
+    machine.stop();
+}
+
 /// The model hears the message, but the worker crashes before the store took it.
 #[test]
 fn a_message_that_was_not_saved_outlives_its_worker() {
@@ -2460,4 +2474,34 @@ fn plan_path(request: &str) -> &str {
     let end = end.last().unwrap() + ".md".len();
     let begin = request[..end].rfind(|letter: char| " `\"\\'(".contains(letter));
     &request[begin.unwrap() + 1..end]
+}
+
+/// A copy of a project of {desk} on {laptop}, in which an agent worked: one commit and one changed file
+/// are nowhere else yet.
+fn copy_with_work(desk: &mut Machine, laptop: &mut Machine) -> PathBuf {
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let copy = Request::StartCopy {
+        project: project.id,
+        to: laptop.node.clone(),
+        from: None,
+    };
+    laptop.ask::<Value>(&copy);
+    let copy = laptop.wait_for("the copy", |laptop| {
+        let copies = laptop.projects().remove(0).copies;
+        copies.first().map(|copy| PathBuf::from(&copy.place.path))
+    });
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
+        let mut git = Command::new("git");
+        git.arg("-C").arg(&copy).args(who).args(args);
+        assert!(git.output().unwrap().status.success(), "git {args:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "--all"]);
+    git(&["commit", "--quiet", "--message", "work"]);
+    fs::write(copy.join("file"), "changed in the copy").unwrap();
+    copy
 }

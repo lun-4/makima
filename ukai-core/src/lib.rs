@@ -47,7 +47,7 @@ pub use self::{
         SessionAction, SourceAnswer, Written,
     },
     core::Core,
-    effect::{Effect, Via},
+    effect::{Effect, Failed, Via},
     input::{Input, SEED_BYTES, Screen, Start},
     ticket::{Ticket, TicketError},
     values::{Key, LinkId, SaveId, StreamId},

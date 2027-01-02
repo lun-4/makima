@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Project, ProjectCopy, Thread } from "../generated/core.ts";
-import type { CommandInfo, Invitation } from "../generated/ukai.ts";
+import { type CommandInfo, type Invitation, WORK_NOT_KNOWN } from "../generated/ukai.ts";
+import { textOf } from "../shell.ts";
 import { Decide, Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
 import { relocation } from "./thread.tsx";
 import { useNames, useShell, useView } from "./use.ts";
@@ -94,6 +95,8 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
   const nameOf = useNames();
   const projects = useView(({ projects }) => projects);
   const answering = useView(({ machines }) => machines.find((machine) => machine.answers)?.name);
+  /** The copy whose machine looks at what it has, as `machine:path`. */
+  const [looking, setLooking] = useState<string>();
   const add = () =>
     ask({
       title: "Add a project",
@@ -114,11 +117,19 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
       then: () => void shell.do("_ukai/projects/make_primary", { project: project.id, machine }),
     });
   };
-  const remove = (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) =>
+  const remove = async (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) => {
+    // The machine with the copy says what it has that may be nowhere else.
+    const looked = shell.ask("_ukai/projects/look_at_copy", { project: project.id, machine, path });
+    setLooking(`${machine}:${path}`);
+    // Without an answer, as from a daemon too old to look, removing goes on.
+    const work = await looked
+      .catch((error: unknown) => `${WORK_NOT_KNOWN}: ${textOf(error)}.`)
+      .finally(() => setLooking(undefined));
     ask({
       title: "Remove the copy?",
       text: [
         `${nameOf(machine)}:${path}`,
+        work,
         is_made_by_ukai
           ? "This folder and everything in it is deleted."
           : "ukai did not make this folder, so it stays.",
@@ -127,6 +138,7 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
       bad: true,
       then: () => void shell.do("_ukai/projects/remove_copy", { project: project.id, machine, path }),
     });
+  };
   const forget = (project: Project) =>
     ask({
       title: "Forget the project?",
@@ -189,8 +201,13 @@ export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; 
                     <button type="button" className="quiet" onClick={() => promote(project, copy)}>
                       Make primary
                     </button>
-                    <button type="button" className="quiet" onClick={() => remove(project, copy)}>
-                      Remove
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={looking !== undefined}
+                      onClick={() => void remove(project, copy)}
+                    >
+                      {looking === `${machine}:${path}` ? "Looking at what the copy has…" : "Remove"}
                     </button>
                   </span>
                 </div>

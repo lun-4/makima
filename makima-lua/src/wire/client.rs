@@ -182,7 +182,11 @@ struct ShownWindow {
 
 enum TaskDone {
     Edited(Edit),
-    Answered(Result<String, CodecError>),
+    /// The answer to a request that came over this connection.
+    Answered {
+        link: u64,
+        line: Result<String, CodecError>,
+    },
     WindowClosed(WindowId, u64),
 }
 
@@ -291,7 +295,14 @@ impl Client {
                 Wake::Line(line) => self.on_line(&line).await,
                 Wake::Port(message) => self.on_port_message(message),
                 Wake::Detached => return self.leave().await,
-                Wake::Task(TaskDone::Answered(line)) => line.map(|line| self.send(line)),
+                Wake::Task(TaskDone::Answered { link, line }) => line.map(|line| {
+                    // Another worker may be there now, with a request of the same number.
+                    if link == self.link {
+                        self.send(line);
+                    } else {
+                        tracing::debug!(link, "an answer for a connection that is gone");
+                    }
+                }),
                 Wake::Task(TaskDone::Edited(edit)) => self.save_edit(edit),
                 Wake::Task(TaskDone::WindowClosed(win, opened)) => {
                     self.windows
@@ -1157,12 +1168,13 @@ impl Client {
         reply: flume::Receiver<T>,
         convert: impl FnOnce(T) -> Result<R, RpcError> + 'static,
     ) {
+        let link = self.link;
         self.tasks.push(Box::pin(async move {
             let result = match reply.recv_async().await {
                 Ok(reply) => convert(reply),
                 Err(_) => Err(RpcError::no_client_attached()),
             };
-            answered(id, result)
+            answered(id, link, result)
         }));
     }
 
@@ -1194,7 +1206,7 @@ impl Client {
         let opened = Instant::now();
         self.tasks.push(Box::pin(async move {
             let Ok(exit_code) = reply.recv_async().await else {
-                return answered(id, Err::<(), _>(RpcError::no_client_attached()));
+                return answered(id, link, Err::<(), _>(RpcError::no_client_attached()));
             };
             let read = Arc::clone(&copy);
             let changed = smol::unblock(move || read.changed()).await;
@@ -1392,11 +1404,12 @@ fn encode_sync(id: RequestId, session_id: String) -> Result<String, CodecError> 
     .encode()
 }
 
-fn answered(id: RequestId, result: Result<impl Serialize, RpcError>) -> TaskDone {
-    TaskDone::Answered(match result {
+fn answered(id: RequestId, link: u64, result: Result<impl Serialize, RpcError>) -> TaskDone {
+    let line = match result {
         Ok(result) => encode_result(id, &result),
         Err(error) => encode_error(id, error),
-    })
+    };
+    TaskDone::Answered { link, line }
 }
 
 /// Ends with a close event in any case, so the worker lets go of the window

@@ -56,6 +56,9 @@ pub enum SessionAction {
     /// The same with Escape in the field, which may have been meant for something that came up or
     /// went right before. Then it does nothing.
     Escape,
+    /// What is sent is for this session again, although the command in
+    /// [`Waiting::leaving`](crate::view::Waiting::leaving) may still put another one on screen.
+    Stay,
     /// End the turn of the agent that asks this, whichever is on screen.
     StopAsker {
         ask: String,

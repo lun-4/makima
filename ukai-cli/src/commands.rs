@@ -13,7 +13,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use makima_cli::{is_yes, print_lines};
 use makima_storage::StateDir;
 use makima_ui::format_size;
-use ukai_client::{Client, ClientError, Failure, dirs};
+use ukai_client::{Client, ClientError, Failure, dirs, work_in_copy};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
     CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, KEPT_ENROLL_AGAIN, Message,
@@ -656,6 +656,12 @@ fn project(
                 bail!("project {project} has no copy on {}", name_of(&on, &nodes));
             };
             writeln!(out, "{}", place_line(&copy.place, &nodes))?;
+            let look = ask::LookAtCopy {
+                project: project.clone(),
+                machine: on.clone(),
+                path: copy.place.path.clone(),
+            };
+            writeln!(out, "{}", work_in_copy(client.request(look)))?;
             let prompt = if copy.created_by_ukai {
                 DELETE_PROMPT
             } else {
@@ -804,6 +810,7 @@ fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::process::Command as Process;
     use std::thread;
     use std::time::Instant;
 
@@ -812,7 +819,7 @@ mod tests {
     use smol::channel;
     use test_case::test_case;
     use ukai_client::find;
-    use ukai_daemon::{Network, Web};
+    use ukai_daemon::{Network, Web, in_words};
 
     use super::*;
     use crate::daemon::{Folders, PROJECTS_DIR, RELAY_OFF, Reach, network, run_daemon};
@@ -1082,6 +1089,17 @@ mod tests {
                     assert_eq!(list(), made);
                 }
 
+                // The agent worked in the copy, and its work is nowhere else.
+                let git = |args: &[&str]| {
+                    let who = ["-c", "user.name=ukai", "-c", "user.email=ukai@example.com"];
+                    let mut git = Process::new("git");
+                    git.arg("-C").arg(&path).args(who).args(args);
+                    assert!(git.output().unwrap().status.success(), "git {args:?}");
+                };
+                git(&["init", "--quiet"]);
+                git(&["add", "a"]);
+                git(&["commit", "--quiet", "--message", "work"]);
+                fs::write(path.join("a"), "changed").unwrap();
                 let remove = |answer: &str| {
                     let (project, on) = (project.clone(), on.clone());
                     let action = on_project(ProjectAction::RemoveCopy { project, on });
@@ -1092,6 +1110,7 @@ mod tests {
                 let (kept, asked) = remove("n\n");
                 assert_eq!(kept.unwrap_err().to_string(), COPY_KEPT_ERR);
                 assert!(asked.contains(path.to_str().unwrap()) && asked.contains(DELETE_PROMPT));
+                assert!(asked.contains(&in_words(1, 1)), "{asked}");
                 assert!(path.is_dir());
                 remove("y\n").0.unwrap();
                 assert!(!path.exists() && folder.is_dir());

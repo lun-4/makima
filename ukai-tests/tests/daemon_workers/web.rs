@@ -5,7 +5,7 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
-use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
+use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN, in_words};
 use ukai_protocol::REVOKED_THREADS_GO_ON;
 
 use super::super::browser::{Browser, Page, Screen};
@@ -144,6 +144,23 @@ fn web_client() {
     laptop.stop();
 }
 
+/// The machine with the copy says what is only there.
+#[test]
+fn removing_a_copy_names_what_is_only_there() {
+    let (mut desk, mut laptop) = pair();
+    copy_with_work(&mut desk, &mut laptop);
+    let browser = Browser::start();
+    let page = laptop.browse(&browser, Screen::Desktop);
+    page.click("Projects");
+    page.click("Remove");
+    page.wait_for_text("Remove the copy?");
+    page.wait_for_text(&in_words(1, 1));
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+    laptop.stop();
+}
+
 /// Enter comes right after the picture, and then the user may be off to another thread.
 #[test_case(false ; "and the user stays")]
 #[test_case(true ; "and the user goes")]
@@ -183,6 +200,45 @@ fn a_message_waits_for_its_picture(leaves: bool) {
         page.wait_until("document.querySelector('.composer .pictures') === null");
     }
     turn.finish("seen");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// Not a phone, so both ways to write here again work.
+#[test_case(false ; "with the button")]
+#[test_case(true ; "with escape")]
+fn the_page_writes_here_again_behind_a_new_that_never_ends(escapes: bool) {
+    const NEVER_NEW: &str = r#"makima.api.register_command({
+  name = "new", tui_only = false, description = "Never ends",
+  handler = function()
+    makima.notify("this one never ends")
+    while true do makima.async.sleep(60000) end
+  end,
+})"#;
+    const WRITE_HERE: &str = "Write here";
+    let mut desk = Machine::new();
+    desk.home.set_init(NEVER_NEW);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    send(&page, "/new");
+    page.wait_for_text("this one never ends");
+    page.wait_for_text(WRITE_HERE);
+    match escapes {
+        true => {
+            page.click("Message");
+            page.press("Escape");
+        }
+        false => page.click(WRITE_HERE),
+    }
+    page.wait_until_gone(WRITE_HERE);
+    send(&page, "later");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("later"), "{}", turn.request);
+    turn.finish(ANSWER);
     assert_quiet(&page);
     drop(browser);
     desk.stop();

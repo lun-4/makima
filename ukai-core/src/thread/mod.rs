@@ -26,6 +26,7 @@ use ukai_protocol::REFUSED_CODE;
 use self::errands::{Errand, Reading, Step as ErrandStep};
 use crate::{
     connection::{Connection, Heard, Pushes},
+    effect::Failed,
     input::{Screen, Start},
     known::Known,
     part::{Part, Turn, read},
@@ -151,7 +152,9 @@ impl Thread {
                         self.rests_a_while(turn.now);
                     }
                 }
-                Effect::Answer { question, answer } => turn.out.answer(question, answer),
+                Effect::Answer { question, answer } => {
+                    turn.out.answer(question, answer.map_err(Failed::undone));
+                }
                 Effect::Sessions { request, asked } => self.run(turn, composer, request, asked),
                 Effect::Log(text) => turn.out.log(text),
             }
@@ -606,9 +609,10 @@ impl Threads {
                 _,
                 SessionAction::Picture { question, .. }
                 | SessionAction::Attachment { question, .. },
-            ) => turn.out.answer(question, Err(NO_PICTURE.to_owned())),
+            ) => turn.out.answer(question, Err(Failed::undone(NO_PICTURE))),
             (_, SessionAction::SaveLate { question, .. }) => {
-                turn.out.answer(question, Err(NOT_CONNECTED.to_owned()));
+                turn.out
+                    .answer(question, Err(Failed::undone(NOT_CONNECTED)));
             }
             (Some(composer), SessionAction::Compose(act)) => {
                 let mut out = client::Out::default();
@@ -703,7 +707,7 @@ impl Threads {
                 thread.session.ends(&mut out);
                 for effect in out.take() {
                     if let Effect::Answer { question, answer } = effect {
-                        turn.out.answer(question, answer);
+                        turn.out.answer(question, answer.map_err(Failed::undone));
                     }
                 }
                 tell(turn, thread.id(), &mut out);
@@ -1378,7 +1382,7 @@ mod tests {
         };
         let expected = match is_saved {
             true => Ok(Raw::default()),
-            false => Err(NOT_CONNECTED.to_owned()),
+            false => Err(Failed::undone(NOT_CONNECTED)),
         };
         assert!(effects.contains(&Effect::Answer {
             question: QUESTION,
@@ -1518,7 +1522,7 @@ mod tests {
             item: 0,
             picture: 0,
         }));
-        let answer = Err(NO_PICTURE.to_owned());
+        let answer = Err(Failed::undone(NO_PICTURE));
         assert_eq!(
             effects,
             [Effect::Answer {
@@ -1562,7 +1566,7 @@ mod tests {
         // It is not there any more, and is answered for.
         compose(&mut replay, ComposeAction::Detach { id });
         let effects = replay.give(act(SessionAction::Attachment { question, id }));
-        let answer = Err(NO_PICTURE.to_owned());
+        let answer = Err(Failed::undone(NO_PICTURE));
         assert!(effects.contains(&Effect::Answer { question, answer }));
     }
 
@@ -1675,6 +1679,61 @@ mod tests {
             });
         assert_eq!(shown.as_deref(), Some(expected));
         replay.assert_same_again();
+    }
+
+    /// A plugin's `/new` may never end. The screen names it, and the user can stay with what they typed.
+    #[test]
+    fn the_user_can_stay_behind_a_new_that_never_ends() {
+        let mut replay = ready();
+        write(&mut replay, "/new");
+        compose(&mut replay, ComposeAction::Send);
+        write_later(&mut replay, LATER);
+        let effects = compose(&mut replay, ComposeAction::Send);
+        let effects = drawn(&mut replay, effects);
+        let views = Replay::views(&effects);
+        let notice = views.iter().find_map(|view| match view {
+            View::Notice(notice) => Some(notice.text.clone()),
+            _ => None,
+        });
+        assert!(notice.is_some_and(|text| text.starts_with("/new ")));
+        let leaving = views.iter().find_map(|view| match view {
+            View::Thread {
+                part: SessionPart::Waiting(waiting),
+                ..
+            } => Some(waiting.leaving.clone()),
+            _ => None,
+        });
+        assert_eq!(leaving, Some(Some("/new".to_owned())));
+
+        let effects = replay.give(act(SessionAction::Stay));
+        let effects = drawn(&mut replay, effects);
+        let left = Replay::views(&effects)
+            .into_iter()
+            .find_map(|view| match view {
+                View::Thread {
+                    part: SessionPart::Waiting(waiting),
+                    ..
+                } => Some(waiting.leaving),
+                _ => None,
+            });
+        assert_eq!(left, Some(None));
+        let sent = compose(&mut replay, ComposeAction::Send);
+        assert_eq!(methods(&sent, WORKER)[0], SESSION_PROMPT);
+        replay.assert_same_again();
+    }
+
+    /// The form for a new thread takes no picture.
+    #[test]
+    fn a_picture_behind_new_is_told_to_stay() {
+        let mut replay = ready();
+        write(&mut replay, "/new");
+        compose(&mut replay, ComposeAction::Send);
+        attach(&mut replay);
+        let effects = replay.give(Input::Drawn);
+        let told = Replay::views(&effects).into_iter().any(|view| {
+            matches!(view, View::Notice(notice) if notice.text.contains("The picture stays in this one"))
+        });
+        assert!(told);
     }
 
     /// A plugin may have a command of this name that stays here.

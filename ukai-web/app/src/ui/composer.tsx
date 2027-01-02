@@ -48,6 +48,10 @@ export function Composer({ here }: { here: Here }) {
         compose("send");
         return true;
       }
+      if (event.key === "Escape" && thread.waiting.leaving) {
+        if (isEscapeOfItsOwn()) tell("stay");
+        return true;
+      }
       if (event.key === "Escape" && is_working) {
         if (isEscapeOfItsOwn()) tell("escape");
         return true;

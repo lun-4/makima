@@ -23,11 +23,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
+use ukai_client::work_in_copy;
 use ukai_core_host::view::{
     Contact, MOMENT, PAUSE, Project, ProjectCopy, StartQuestion, ThreadState,
 };
 use ukai_core_host::{
-    Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
+    Action, ComposeAction, Failed, NewThreadAction, QuestionId, Raw, RevokeAction, SessionAction,
     SourceAnswer,
 };
 use ukai_protocol::{
@@ -84,6 +85,7 @@ const WHEEL_ROWS: isize = 3;
 /// Of the height of the screen, for what there is to say.
 const SAID_SHARE: u16 = 3;
 pub(super) const LOOKING: &str = "Looking for this machine's daemon...";
+const LOOKING_AT_COPY: &str = "Looking at what the copy has...";
 pub(super) const NO_DAEMON: &str = "No daemon to talk to";
 pub(super) const DAEMON_LOST: &str = "The daemon of this machine is gone";
 const SECOND_MS: u64 = 1_000;
@@ -97,6 +99,8 @@ const NOWHERE_TO_COPY: &str = "every machine that is online has this project alr
 const COPY_IS_THERE: &str = "a copy is not kept in sync: ask a thread on it to pull";
 const ALREADY_COMING: &str = "The copy is on its way";
 const MAYBE_LOST: &str = "The message may not have arrived";
+const NOT_SENT: &str = "Not sent";
+pub(super) const LOADED_AGAIN: &str = "The thread was loaded again after an error";
 const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
@@ -117,6 +121,8 @@ pub(super) enum Answer {
         text: Vec<String>,
     },
     Invitation(Invitation),
+    /// A question that waited for something to know.
+    Ask(Above),
     /// One of the pictures of an item of {thread}, if it is there.
     Picture {
         thread: String,
@@ -144,11 +150,11 @@ pub(super) enum Answer {
     /// {text} is nowhere but here, unless only the answer got lost.
     NotSent {
         text: String,
-        error: String,
+        error: Failed,
     },
 }
 
-type Reply = Box<dyn FnOnce(Result<Raw, String>) -> Answer>;
+type Reply = Box<dyn FnOnce(Result<Raw, Failed>) -> Answer>;
 
 /// Wakes the screen for what a thread found out.
 #[derive(Clone)]
@@ -291,9 +297,12 @@ impl Home {
         if let (Edited::File { id, .. }, Some(thread)) = (what, &self.thread) {
             let is_open = copy.at_once && !copy.is_changed;
             let said = is_open.then(|| copy.may_change());
-            self.late.watch(thread.id.clone(), *id, copy);
+            let dropped = self.late.watch(thread.id.clone(), *id, copy);
             if let Some(said) = said {
                 self.say(said);
+            }
+            if let Some(dropped) = dropped {
+                self.complain(dropped);
             }
         }
     }
@@ -314,7 +323,7 @@ impl Home {
                     };
                     self.question(act, move |answer| Answer::SavedLate {
                         save,
-                        problem: answer.err(),
+                        problem: answer.err().map(|failed| failed.text),
                     });
                 }
                 LateNews::Unsaved(text) => self.complain(text),
@@ -378,11 +387,12 @@ impl Home {
         }
         for happened in happened {
             match happened {
-                Happened::Anew => {
+                Happened::Anew(fault) => {
                     if let Some(mut open) = self.thread.take() {
                         open.end();
                         self.late.opened(&open.id);
                         self.thread = Some(self.blank(open.id));
+                        self.complain(format!("{LOADED_AGAIN}: {fault}"));
                     }
                 }
                 Happened::Notice(notice) => {
@@ -850,7 +860,7 @@ impl Home {
             thread,
             text: text.clone(),
         };
-        self.ask(request, move |answer| match answer {
+        self.ask_for_deed(request, move |answer| match answer {
             Ok(()) => Answer::Done("Sent".to_owned()),
             Err(error) => Answer::NotSent { text, error },
         });
@@ -871,6 +881,15 @@ impl Home {
         request: impl Asks<T>,
         then: impl FnOnce(Result<T, String>) -> Answer + 'static,
     ) {
+        self.ask_for_deed(request, |answer| then(answer.map_err(|failed| failed.text)));
+    }
+
+    /// As [`Self::ask`], for a deed that may have been done although it failed.
+    fn ask_for_deed<T: DeserializeOwned>(
+        &mut self,
+        request: impl Asks<T>,
+        then: impl FnOnce(Result<T, Failed>) -> Answer + 'static,
+    ) {
         let (method, params) = match wire(&request.into_request()) {
             Ok(wire) => wire,
             Err(error) => return self.complain(error.to_string()),
@@ -882,14 +901,19 @@ impl Home {
         };
         self.question(act, move |answer| {
             let read = |answer: Raw| serde_json::from_str(answer.text());
-            then(answer.and_then(|answer| read(answer).map_err(|error| error.to_string())))
+            // The daemon did it, and only its answer cannot be read.
+            let unread = |error: serde_json::Error| Failed {
+                text: error.to_string(),
+                may_be_done: true,
+            };
+            then(answer.and_then(|answer| read(answer).map_err(unread)))
         });
     }
 
     fn question(
         &mut self,
         act: impl FnOnce(QuestionId) -> Action,
-        reply: impl FnOnce(Result<Raw, String>) -> Answer + 'static,
+        reply: impl FnOnce(Result<Raw, Failed>) -> Answer + 'static,
     ) {
         if let Some(shell) = &mut self.shell {
             let question = shell.question(act);
@@ -903,6 +927,7 @@ impl Home {
             Answer::Done(text) => self.say(text),
             Answer::Failed(text) => self.complain(text),
             Answer::Note { title, text } => self.show(Above::note(title, text, None)),
+            Answer::Ask(above) => self.show(above),
             Answer::Invitation(invitation) => {
                 self.said.clear();
                 self.show(Above::Invite(invitation));
@@ -955,7 +980,12 @@ impl Home {
                 self.show(picked);
             }
             Answer::NotSent { text, error } => {
-                let why = format!("{MAYBE_LOST}: {error}");
+                let what = if error.may_be_done {
+                    MAYBE_LOST
+                } else {
+                    NOT_SENT
+                };
+                let why = format!("{what}: {}", error.text);
                 let mut lines = vec![why.clone(), String::new()];
                 lines.extend(text.lines().map(str::to_owned));
                 self.complain(why);
@@ -1142,17 +1172,29 @@ impl Home {
                 } else {
                     "ukai did not make this folder, so it stays."
                 };
-                self.above = Some(Above::Confirm {
-                    title: " Remove the copy? ",
-                    text: vec![format!("{machine}:{}", copy.path), fate.to_owned()],
-                    deed: Deed::Send {
-                        request: Request::RemoveCopy {
-                            project: id,
-                            machine: copy.machine.clone(),
-                            path: copy.path.clone(),
-                        },
-                        done: format!("Removed the copy on {machine}"),
+                let place = format!("{machine}:{}", copy.path);
+                let deed = Deed::Send {
+                    request: Request::RemoveCopy {
+                        project: id.clone(),
+                        machine: copy.machine.clone(),
+                        path: copy.path.clone(),
                     },
+                    done: format!("Removed the copy on {machine}"),
+                };
+                let look = ask::LookAtCopy {
+                    project: id,
+                    machine: copy.machine.clone(),
+                    path: copy.path.clone(),
+                };
+                self.say(LOOKING_AT_COPY);
+                // The machine with the copy says what it has that may be nowhere else.
+                self.ask(look, move |looked| {
+                    let work = work_in_copy(looked);
+                    Answer::Ask(Above::Confirm {
+                        title: " Remove the copy? ",
+                        text: vec![place, work, fate.to_owned()],
+                        deed,
+                    })
                 });
             }
             ('x', Spot::Primary(_)) => self.say(REMOVE_PRIMARY),

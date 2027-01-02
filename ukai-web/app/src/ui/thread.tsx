@@ -321,10 +321,18 @@ function Waiting(props: { queued: Queued; isMoving: boolean; tell: Tell }) {
 
 /** Right above the field, where the conversation does not move it away. */
 function Queue({ here: { thread, tell } }: { here: Here }) {
-  const { sending, queued, is_moving } = thread.waiting;
-  if (!sending.length && !queued.length) return null;
+  const { sending, queued, is_moving, leaving } = thread.waiting;
+  if (!sending.length && !queued.length && !leaving) return null;
   return (
     <ul className="queue" aria-label="Waiting">
+      {leaving && (
+        <li role="status">
+          <div className="dim">Waiting for {leaving}, which may open another thread with what you write.</div>
+          <button type="button" onClick={() => tell("stay")}>
+            Write here
+          </button>
+        </li>
+      )}
       {queued.map((entry) => (
         <Waiting key={entry.id} queued={entry} isMoving={is_moving} tell={tell} />
       ))}

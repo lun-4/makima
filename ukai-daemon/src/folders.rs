@@ -15,10 +15,16 @@ use makima_storage::paths::canonicalize_clean;
 use smol::{Timer, lock::Semaphore};
 use thiserror::Error;
 
+use ukai_client::work_not_known;
+
+use crate::work;
+
 /// How long a list waits for the folders in it.
 const LIST_LIMIT: Duration = Duration::from_secs(1);
 /// How long a thread that starts waits for its folder. Some drives are mounted only then.
 const START_LIMIT: Duration = Duration::from_secs(10);
+/// How long git may look at a copy before it is removed.
+const WORK_LIMIT: Duration = Duration::from_secs(10);
 /// Fewer than the threads that [`smol::unblock`] has, which others need too.
 const MOST_LOOKS: usize = 256;
 const NO_ANSWER: &str = "it does not answer";
@@ -161,6 +167,7 @@ impl<T: Clone + Send + 'static> Looks<T> {
 pub(crate) struct Folders {
     there: Arc<Looks<Result<bool, String>>>,
     links: Arc<Looks<PathBuf>>,
+    work: Arc<Looks<String>>,
 }
 
 impl Folders {
@@ -168,6 +175,7 @@ impl Folders {
         Self {
             there: Looks::new(move |folder| is_there(folder).map_err(|error| error.to_string())),
             links: Looks::new(canonicalize_clean),
+            work: Looks::new(|folder| work::unsaved_work(folder, WORK_LIMIT)),
         }
     }
 
@@ -190,6 +198,14 @@ impl Folders {
         said.remove(&folder)
             .unwrap_or_else(|| Err(NO_ANSWER.to_owned()))
             .map_err(|why| NotKnown { folder, why })
+    }
+
+    /// What the copy in {folder} has that may be nowhere else, in words.
+    pub(crate) async fn work(&self, folder: &Path) -> String {
+        let folder = folder.to_owned();
+        let mut said = self.work.at([folder.clone()].into(), WORK_LIMIT).await;
+        said.remove(&folder)
+            .unwrap_or_else(|| work_not_known(NO_ANSWER))
     }
 
     /// Where each folder really is.

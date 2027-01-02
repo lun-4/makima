@@ -1172,7 +1172,7 @@ fn typed_lua_command_with_args_executes() {
 #[test_case("/new", true ; "new")]
 #[test_case("/clear", true ; "clear")]
 #[test_case("/help", false ; "a_command_that_changes_nothing")]
-fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &str, waits: bool) {
+fn a_message_behind_a_command_that_runs_waits_for_the_next_session(command: &str, waits: bool) {
     const MESSAGE: &str = "hello";
     for (has_palette, is_pasted) in [(true, false), (true, true), (false, false)] {
         let mut app = test_app();
@@ -1187,6 +1187,12 @@ fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &st
         let actions = app.update(Msg::Key(key(KeyCode::Enter)));
         assert!(matches!(actions[..], [Action::RunCommand { .. }]));
         assert!(app.input_box.is_empty());
+        let worker = app.far_end();
+        for action in actions {
+            if let Action::RunCommand { text, images } = action {
+                app.run_command(None, text, images);
+            }
+        }
         if is_pasted {
             app.update(Msg::Paste(MESSAGE.into()));
         } else {
@@ -1196,16 +1202,8 @@ fn a_message_in_one_burst_with_a_command_waits_for_the_next_session(command: &st
         }
         app.update(Msg::Key(key(KeyCode::Enter)));
         assert_eq!(app.input_box.buffer.value() == MESSAGE, waits);
-        assert_eq!(
-            app.last_notice() == Some(crate::app::REPLACEMENT_IN_PROGRESS),
-            waits
-        );
-        let worker = app.far_end();
-        for action in actions {
-            if let Action::RunCommand { text, images } = action {
-                app.run_command(None, text, images);
-            }
-        }
+        let named = crate::app::waits_for(command);
+        assert_eq!(app.last_notice() == Some(named.as_str()), waits);
         assert_eq!(app.refusal().is_some(), waits);
         worker.refuses(worker.asked(COMMANDS_RUN).unwrap(), "no");
         app.hear_lines();
@@ -1587,6 +1585,39 @@ fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(reason));
     assert_eq!(app.input_box.buffer.value(), COMMAND);
+}
+
+/// A plugin's `/new` may never end. The user goes on in this session, with what they typed.
+#[test_case("/new" ; "new")]
+#[test_case("/clear" ; "clear")]
+fn esc_twice_ends_the_wait_for_the_next_session(command: &str) {
+    const MESSAGE: &str = "hello";
+    let mut app = test_app();
+    let worker = app.far_end();
+    settle_command_palette(&mut app);
+    let new = Submission {
+        text: command.to_owned(),
+        ..Submission::default()
+    };
+    for action in app.run_typed_command(new) {
+        if let Action::RunCommand { text, images } = action {
+            app.run_command(None, text, images);
+        }
+    }
+    worker.asked(COMMANDS_RUN).unwrap();
+    app.input_box.set_input(MESSAGE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let waits = crate::app::waits_for(command);
+    assert_eq!(app.last_notice(), Some(waits.as_str()));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let hint = format!("{}{command}", crate::app::FLASH_STAY);
+    assert_eq!(app.last_notice(), Some(hint.as_str()));
+    assert!(app.refusal().is_some());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(app.refusal().is_none());
+    assert_eq!(app.input_box.buffer.value(), MESSAGE);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(worker.asked(SESSION_PROMPT).is_some());
 }
 
 /// The user stops the turn that runs, and the worker has `/new` still.

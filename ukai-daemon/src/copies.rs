@@ -548,6 +548,18 @@ impl Copies {
         })
     }
 
+    /// The folder of the copy here, if it is still at {expected}.
+    pub(crate) fn folder_of(&self, project: &str, expected: &str) -> Result<PathBuf, CopyError> {
+        let entry = projects::find(&self.state, project)?;
+        let here = self.state.node;
+        let copy = projects::copy_on(&self.state, project, here)
+            .ok_or_else(|| self.no_copy(&entry.name, here))?;
+        if copy.path != expected {
+            return Err(CopyError::Moved(copy.path));
+        }
+        Ok(PathBuf::from(copy.path))
+    }
+
     /// Deletes a copy's folder, but only one that ukai made itself, then its record.
     fn delete(&self, project: &str, expected: &str) -> Result<(), CopyError> {
         let here = self.state.node;

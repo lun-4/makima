@@ -272,6 +272,7 @@ fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
         prompts: Vec::new(),
         attempt: 0,
         connect: None,
+        ending: Vec::new(),
     }
 }
 
@@ -904,6 +905,7 @@ fn disable_purges_entry_and_published_view() {
 
         let (tx, _rx) = flume::unbounded();
         handle_toggle(&mut inner, &handle.published, &tx, "srv", false).await;
+        wait_for_endings(&mut inner).await;
 
         let entry = &inner.entries[0];
         assert_eq!(t.shutdowns(), 1);
@@ -945,6 +947,52 @@ fn slow_tool_call_does_not_block_publish() {
 
         drop(held);
         call_handle.await;
+    });
+}
+
+/// A server may take its time to end, and another one may run only once, as after `/rc` in the
+/// daemon. Resting them waits for both, and for neither longer than it takes.
+#[test]
+fn a_server_that_is_turned_off_holds_up_no_command() {
+    const HELD_UP: &str = "the rest waited for the server that was turned off";
+    smol::block_on(async {
+        let [slow_ends, once_ends] = [(); 2].map(|()| Arc::new(Barrier::new(2)));
+        let slow = FakeTransport::ending_with(Some(Arc::clone(&slow_ends)));
+        let once = FakeTransport::ending_with(Some(Arc::clone(&once_ends)));
+        let inner = McpManagerInner {
+            entries: vec![fake_entry("slow", slow as _), fake_entry("once", once as _)],
+            generation: 0,
+            command_context: None,
+            command_producer: None,
+            changed: Arc::default(),
+        };
+        let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        let loop_task = smol::spawn(run(inner, published, cmd_rx, flume::bounded(0).0));
+
+        let server = "slow".to_owned();
+        let toggle = McpCommand::Toggle {
+            server,
+            enabled: false,
+        };
+        cmd_tx.send(toggle).unwrap();
+        let (ack, acked) = flume::bounded(1);
+        let ready = flume::bounded(0).0;
+        cmd_tx.send(McpCommand::Rest { ack, ready }).unwrap();
+        let ended = async {
+            once_ends.wait().await;
+            true
+        };
+        let hangs = async {
+            smol::Timer::after(HANG_GUARD).await;
+            false
+        };
+        assert!(futures_lite::future::or(ended, hangs).await, "{HELD_UP}");
+        assert!(acked.try_recv().is_err(), "the slow one still runs");
+        slow_ends.wait().await;
+        acked.recv_async().await.unwrap();
+        drop(cmd_tx);
+        loop_task.await;
     });
 }
 

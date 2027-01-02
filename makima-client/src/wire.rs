@@ -951,6 +951,7 @@ record! {
         pub(crate) is_held = "held": bool = default,
         pub(crate) presentation: u64,
         pub(crate) queue: Vec<Queueing> = default,
+        pub(crate) missed_text: bool = default,
     }
 }
 
@@ -2406,6 +2407,7 @@ mod tests {
                 entry(QueueEntryKind::Compact { instructions }, None),
             ],
             background_calls: 0,
+            missed_text: true,
         };
         let expected = Standing {
             agent: AGENT.to_owned(),
@@ -2428,6 +2430,7 @@ mod tests {
                     goes_in: None,
                 },
             ],
+            missed_text: true,
         };
         assert_read(&written, expected);
         let removed = entry(QueueEntryKind::Compact { instructions: None }, None);

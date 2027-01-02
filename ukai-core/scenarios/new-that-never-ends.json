@@ -1,0 +1,17 @@
+{
+  "about": "a /new of a plugin that never ends: the screen names it, and the user stays with what they typed",
+  "behaviour": ["slash-9", "slash-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "/new"},
+    {"on": "thread", "expect": {"method": "_makima/commands/run", "params": {"input": [{"type": "text", "text": "/new"}]}}},
+    {"user": "send", "text": "later"},
+    {"see": {"thread": {"leaving": "/new", "draft": {"text": "later"}}}},
+    {"see": {"notices": [{"text": "/new may open another thread, and the message is for that one", "is_error": false}]}},
+    {"user": "stay"},
+    {"see_no": "thread.leaving"},
+    {"user": "send"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "later"}]}}}
+  ]
+}

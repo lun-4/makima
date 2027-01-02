@@ -621,6 +621,33 @@ fn a_phone_works_with_a_thread() {
     laptop.stop();
 }
 
+/// A phone that opens a thread in the middle of an answer marks the beginning that it missed, as
+/// after a lost link, until the whole answer is there.
+#[test]
+fn a_phone_that_opens_a_thread_in_the_middle_of_an_answer_marks_what_it_missed() {
+    const BEFORE: &str = "written before the thread opened, ";
+    const AFTER: &str = "and written after it";
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    let store = Arc::default();
+    let mut app = App::enrolled(&store, &mut desk);
+    let id = app.start(PROMPT);
+    let turn = desk.home.provider.next_turn();
+    let mut near = desk.follow(&desk.node, &id, "desk");
+    while !matches!(near.next("the follower"), News::Ready) {}
+    turn.say(BEFORE);
+    near.wait_text(BEFORE);
+    app.open(&id);
+    app.wait_link(&ThreadLink::Ready);
+    turn.say(AFTER);
+    app.wait_live(AFTER);
+    assert_eq!(app.open.live.text, format!("…\n{AFTER}"));
+    turn.finish(ANSWER);
+    app.wait_said(&format!("{BEFORE}{AFTER}{ANSWER}"));
+    drop(near);
+    desk.stop();
+}
+
 /// The thread goes on without the phone, which catches up without showing anything twice.
 #[test]
 fn a_phone_catches_up_after_a_lost_link() {

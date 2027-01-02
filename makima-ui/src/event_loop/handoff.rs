@@ -38,6 +38,8 @@ const STOP_HINT: &str = "/rc stop ends what runs in the background";
 const CALL_OFF_HINT: &str = "/rc again calls it off";
 const WAITS_FOR: &str = "The session goes to the ukai daemon after";
 const STAYS_CLOSED: &str = "The session is saved, but it did not open again";
+pub(super) const NOT_REACHED: &str =
+    "The ukai daemon runs this session now, but this tab could not reach it";
 const DAEMON_GONE: &str = "the ukai daemon is gone";
 const WHAT_WAS_SENT: &str = "what you sent";
 /// How often a session is looked at again that something still runs in.
@@ -88,6 +90,8 @@ enum Step {
     Closed(Result<Given, Refusal>),
     /// Where it is open now, and why not at the daemon.
     Opened(Result<Box<SessionRuntime>, Refusal>, Option<String>),
+    /// The daemon has it, and the tab could not reach it.
+    NotReached(Refusal),
 }
 
 async fn look(port: LuaPort, params: GiveParams) -> Step {
@@ -233,6 +237,12 @@ impl EventLoop<'_> {
                 let why = reasons.collect::<Vec<_>>().join("; ");
                 runtime.app.stay_closed(&format!("{STAYS_CLOSED}: {why}."));
             }
+            Step::NotReached(refusal) => {
+                let runtime = &mut self.sessions[idx];
+                runtime.end_handoff();
+                let text = format!("{NOT_REACHED}: {}.", refusal.message);
+                runtime.app.not_reached(&text);
+            }
         }
     }
 
@@ -326,7 +336,7 @@ impl EventLoop<'_> {
             match attach(elsewhere, id, ui_config).await {
                 Ok(Some(runtime)) => Step::Opened(Ok(runtime), None),
                 Ok(None) => Step::Opened(here.await, Some(DAEMON_GONE.to_owned())),
-                Err(refusal) => Step::Opened(Err(refusal), None),
+                Err(refusal) => Step::NotReached(refusal),
             }
         });
     }

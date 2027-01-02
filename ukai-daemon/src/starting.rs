@@ -39,6 +39,8 @@ const DELIVERY_LIMIT: Duration = Duration::from_secs(10);
 const MAX_PROMPTS: usize = 64;
 pub const TOO_MANY_PROMPTS: &str = "too many messages wait for the copy of the project already";
 pub const STILL_COPYING: &str = "the project of this thread is still being copied";
+pub const NOT_STARTED: &str =
+    "this thread has not started yet, as its project is not here yet; it can be deleted instead";
 pub const INTERRUPTED: &str =
     "the daemon stopped before the copy was done; it goes on once the other machine is there";
 pub const BROKEN_OFF: &str =
@@ -91,6 +93,9 @@ impl From<StartError> for RpcError {
                 Failure::PrimaryOffline(Some(copies)).into_error(message)
             }
             StartError::Copy(error) => error.into(),
+            StartError::TooManyPrompts | StartError::Thread(ThreadError::NotSent(_)) => {
+                Failure::NotSent.into_error(message)
+            }
             _ => Self::new(FAILED_CODE, message),
         }
     }
@@ -450,9 +455,10 @@ impl Starter {
         Err(error.into())
     }
 
-    /// Whether nothing was said in this thread yet, and only its first messages are known.
-    pub(crate) fn is_waiting(&self, id: &str) -> bool {
-        self.pending.lock_unpoisoned().contains_key(id)
+    /// Whether nothing was said in this thread yet, and only its first messages are known. One that
+    /// has begun may still have messages that wait for it.
+    pub(crate) fn waits_to_begin(&self, id: &str) -> bool {
+        self.pending.lock_unpoisoned().contains_key(id) && !self.has_begun(id)
     }
 
     async fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {

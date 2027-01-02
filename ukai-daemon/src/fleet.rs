@@ -18,6 +18,7 @@ use makima_storage::store::{LeaseToken, ListFilter, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, to_value};
 use smol::{LocalExecutor, Timer};
+use ukai_client::{Failure, work_in_copy};
 use ukai_directory::NodeId;
 use ukai_net::{ByteStream, ByteWriter};
 use ukai_plugins::contracts::Happening;
@@ -27,14 +28,14 @@ use ukai_protocol::{
 };
 
 use crate::{
-    asks::{Ask, Errand, LineReader, Opening, Peers, Told, send_line},
+    asks::{Ask, Errand, LineReader, Opening, PeerError, Peers, Told, send_line},
     channel::{self, Incoming, Outgoing, Pipe},
     copies::Copies,
     mesh::Mesh,
     plugins::{News, Plugins, thread_of},
     projects,
     server::Clients,
-    starting::Starter,
+    starting::{NOT_STARTED, Starter},
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
 };
@@ -95,6 +96,10 @@ pub(crate) struct Parts {
 
 fn failed(error: impl ToString) -> RpcError {
     RpcError::new(FAILED_CODE, error.to_string())
+}
+
+fn not_sent(error: impl ToString) -> RpcError {
+    Failure::NotSent.into_error(error.to_string())
 }
 
 /// What the other machines told before this daemon started.
@@ -468,6 +473,28 @@ impl Fleet {
         self.ask_node(node, errand).await
     }
 
+    /// Has {machine} take {text} for {thread}. What fails before the prompt leaves this machine was
+    /// not sent. Once it is written, or when another machine refuses, it may have arrived.
+    pub(crate) async fn prompt(&self, machine: &str, thread: String, text: String) -> Answer<()> {
+        let node = self.mesh.node(machine).map_err(not_sent)?;
+        let errand = Errand::Prompt { thread, text };
+        if node == self.state.node {
+            return from_value(self.perform(errand).await?).map_err(failed);
+        }
+        let peers = self.peers.clone();
+        let asked = smol::unblock(move || peers.ask(node, errand)).await;
+        asked.map_err(|error| match error {
+            PeerError::Mesh(error) => not_sent(error),
+            error => error.into(),
+        })
+    }
+
+    /// What the copy at {path} on {machine} has that may be nowhere else, in words, also when that
+    /// machine cannot say, as one with an older ukai.
+    pub(crate) async fn look(&self, machine: &str, project: String, path: String) -> String {
+        work_in_copy(self.ask(machine, Errand::Look { project, path }).await)
+    }
+
     async fn ask_node<T: DeserializeOwned + Send + 'static>(
         &self,
         node: NodeId,
@@ -495,6 +522,10 @@ impl Fleet {
                 }
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)
             }
+            Errand::Look { project, path } => {
+                let folder = smol::unblock(move || copies.folder_of(&project, &path)).await?;
+                written(self.threads.folders().work(&folder).await)
+            }
             Errand::Measure { project } => {
                 written(smol::unblock(move || copies.measure(&project)).await?)
             }
@@ -505,6 +536,9 @@ impl Fleet {
             }
             Errand::Start { thread } => written(self.starter.start(*thread).await?),
             Errand::Prompt { thread, text } => written(self.starter.prompt(&thread, text).await?),
+            Errand::Stop { thread } if self.starter.waits_to_begin(&thread) => {
+                Err(failed(NOT_STARTED))
+            }
             Errand::Stop { thread } => {
                 written(self.threads.end_worker(&thread).await.map_err(failed)?)
             }
@@ -588,7 +622,7 @@ impl Fleet {
 
     async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {
         if let Err(error) = self.threads.check_known(&thread) {
-            return match self.starter.is_waiting(&thread) {
+            return match self.starter.waits_to_begin(&thread) {
                 true => Ok(Records::default()),
                 false => Err(failed(error)),
             };

@@ -132,6 +132,8 @@ pub(super) struct SessionInput {
     watch: InputWatch,
     /// What the client knows.
     sent: HashMap<AgentId, InputState>,
+    /// Wrote some of an answer before the client subscribed. Its first state says so.
+    missed_text: HashSet<AgentId>,
     configs: HashMap<AgentId, ConfigCommit>,
     mailbox: Option<SessionMailbox>,
     wakes: Option<flume::Receiver<()>>,
@@ -224,6 +226,7 @@ impl SessionInput {
             watch: root.manager().watch_inputs(),
             root,
             sent: HashMap::new(),
+            missed_text: HashSet::new(),
             configs: HashMap::new(),
             wakes: mailbox.as_ref().map(SessionMailbox::watch),
             mailbox,
@@ -249,6 +252,10 @@ impl SessionInput {
             ended,
             shown_models: None,
         }
+    }
+
+    pub(super) fn missed_text(&mut self, agents: impl IntoIterator<Item = AgentId>) {
+        self.missed_text.extend(agents);
     }
 
     pub(super) fn hold(&mut self, held: bool) {
@@ -627,7 +634,10 @@ impl SessionInput {
         }
         for agent in agents {
             self.push_config(agent, ready)?;
-            let state = wire_input(&self.session_id, agent, manager.input_state(agent));
+            let state = InputState {
+                missed_text: self.missed_text.remove(&agent),
+                ..wire_input(&self.session_id, agent, manager.input_state(agent))
+            };
             if self.sent.get(&agent) == Some(&state) {
                 continue;
             }

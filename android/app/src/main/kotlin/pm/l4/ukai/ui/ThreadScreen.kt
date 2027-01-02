@@ -513,6 +513,16 @@ private fun Composer(client: Client, thread: OpenThread, pick: () -> Unit) {
     val colors = Look.colors
     val canSend = !thread.isHeld && (thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty())
     val isWorking = thread.status.isWorking
+    thread.waiting.leaving?.let { command ->
+        Row(
+            Modifier.fillMaxWidth().padding(start = SIDE, end = SIDE, top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Waiting for $command, which may open another thread with what you write", Modifier.weight(1f), style = Look.small, color = colors.dim)
+            Chip("Write here", Icons.edit, onClick = thread::stay)
+        }
+    }
     if (thread.choices.isNotEmpty()) Choices(thread.choices, take = thread::choose)
     if (thread.pictures.isNotEmpty()) {
         Row(

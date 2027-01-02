@@ -202,8 +202,10 @@ impl SessionStream {
             services,
         } = source;
         let (journal, result) = replay(&session_id, &root, cursor, pace, &mut send).await?;
+        let (events, writing) = events.join();
         let mut input = SessionInput::new(session_id.clone(), root.clone(), services, shared);
         input.hold(held);
+        input.missed_text(writing.into_iter().map(|agent| agent.unwrap_or(root.id())));
         let mut states = VecDeque::new();
         if let Err(error) = input.push_changes(&mut states) {
             tracing::error!(%error, "an input state did not encode");
@@ -215,7 +217,7 @@ impl SessionStream {
             input,
             subagents: HashMap::new(),
             journal,
-            events: Some(events.join()),
+            events: Some(events),
             held: None,
             actor,
             undelivered: VecDeque::new(),

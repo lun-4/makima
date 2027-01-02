@@ -295,7 +295,7 @@ What to know once the daemon has the session:
 - MCP servers of this makima stop once it has no other session open, and the daemon starts its own. While another tab is open they go on, so a server that can run only once, such as a browser, is missing or fails in the session that you handed over. Close the other tabs first if you need it there.
 - What plugins kept in memory is gone, apart from what they keep in `makima.state`.
 
-If the daemon refuses, or goes away before it has the session, your makima opens the session again, and a notice says why. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
+While the session is on its way to the daemon, `exit` or `/exit` leaves makima. If the daemon refuses, or goes away before it has the session, your makima opens the session again, and a notice says why. The same happens when the daemon keeps its sessions in another database, because makima was started with `--storage-server`.
 
 #### Machines and projects
 
@@ -313,7 +313,7 @@ Give `copy` the root of a repository. A folder inside one, a git worktree, or a 
 
 `make-primary` turns a copy into the primary, for example when you moved to another machine for good. The old primary becomes a copy, and both folders stay as they are: what differs between them is up to you.
 
-`remove-copy` shows the path and asks before it deletes the folder. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
+`remove-copy` shows the path and asks before it deletes the folder. The machine with the copy looks first, and the question says how many files have uncommitted changes and how many commits of its branches no remote-tracking branch has, as git last fetched them, and how many stashed changes it has, or why it cannot tell. The copy came with its `.git` from another machine, so git looks without its hooks, its fsmonitor and your own git config, and not at all when the config of the repository has a setting that ukai does not know to run no program, such as a filter or an include. Changes and commits inside submodules are not counted, and the question says so. A machine with an older ukai cannot look, and the copy can be removed all the same. The TUI and the web client ask the same. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
 
 #### Threads on any machine
 
