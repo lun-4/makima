@@ -1,7 +1,9 @@
 //! The TUI on a pseudo terminal, for tests that look at its real processes.
 
 use std::cell::Cell;
-use std::fs::{self, File};
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -19,6 +21,8 @@ const CLEAR: &[u8] = b"\x1b[2J";
 const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 const COLUMNS: u16 = 120;
+#[cfg(target_os = "macos")]
+const MOST_CHILDREN: usize = 1 << 10;
 
 pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + HANG_GUARD;
@@ -60,6 +64,8 @@ pub struct Tui {
     pub terminal: Option<File>,
     screen: Arc<Mutex<Vec<u8>>>,
     columns: Cell<u16>,
+    /// The width of the last whole frame that a wait saw.
+    drawn: Cell<u16>,
     has_drawn: Cell<bool>,
 }
 
@@ -80,11 +86,13 @@ impl Tui {
             terminal: Some(terminal),
             screen,
             columns: Cell::new(COLUMNS),
+            drawn: Cell::new(COLUMNS),
             has_drawn: Cell::new(false),
         }
     }
 
     /// The processes that this one started and that still run.
+    #[cfg(target_os = "linux")]
     pub fn children(&self) -> Vec<u32> {
         let tasks = format!("/proc/{}/task", self.child.id());
         let tasks = fs::read_dir(tasks).into_iter().flatten().flatten();
@@ -94,6 +102,20 @@ impl Tui {
                 let pids = children.split_whitespace().map(|pid| pid.parse().unwrap());
                 pids.collect::<Vec<_>>()
             })
+            .collect()
+    }
+
+    /// The processes that this one started and that still run.
+    #[cfg(target_os = "macos")]
+    pub fn children(&self) -> Vec<u32> {
+        let mut pids = vec![0 as libc::pid_t; MOST_CHILDREN];
+        let bytes = i32::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap();
+        let parent = libc::pid_t::try_from(self.child.id()).unwrap();
+        // SAFETY: the buffer has room for as many bytes as it is said to have.
+        let found = unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(usize::try_from(found).unwrap_or(0));
+        pids.into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
             .collect()
     }
 
@@ -156,14 +178,17 @@ impl Tui {
     pub fn wait_until(&self, what: &str, check: impl Fn(&[u8]) -> bool) {
         self.wait_for_first_frame();
         wait_for(what, || {
-            // The same size again would draw nothing.
-            self.resize(match self.columns.get() {
-                COLUMNS => COLUMNS - 1,
-                _ => COLUMNS,
-            });
+            // The TUI has the size that was set last, or that of the last frame if it has not drawn
+            // since, and it draws nothing for the same size again.
+            let other = [self.columns.get(), self.drawn.get()];
+            let columns = (COLUMNS - 2..=COLUMNS)
+                .rev()
+                .find(|columns| !other.contains(columns));
+            self.resize(columns.unwrap());
             let asked = Instant::now();
             while asked.elapsed() < REDRAW {
                 if let Some(frame) = whole_frame(&self.screen.lock().unwrap()) {
+                    self.drawn.set(self.columns.get());
                     return check(frame).then_some(());
                 }
                 thread::sleep(POLL);
@@ -196,7 +221,8 @@ pub fn spawn_in_terminal(mut command: Command) -> (File, Child) {
     // SAFETY: both calls are async-signal-safe.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+            // The type of the request differs between Linux and macOS.
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -216,7 +242,7 @@ fn size(columns: u16) -> libc::winsize {
 
 fn open_terminal() -> (File, File) {
     let (mut outside, mut inside) = (-1, -1);
-    let size = size(COLUMNS);
+    let mut size = size(COLUMNS);
     // SAFETY: the pointers are valid for the call, and both descriptors are
     // new and owned by nobody else.
     unsafe {
@@ -224,8 +250,8 @@ fn open_terminal() -> (File, File) {
             &mut outside,
             &mut inside,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
+            std::ptr::null_mut(),
+            &raw mut size,
         );
         assert_eq!(opened, 0, "{}", io::Error::last_os_error());
         for end in [outside, inside] {

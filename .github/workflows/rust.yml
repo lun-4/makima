@@ -51,6 +51,7 @@ jobs:
               - ".stylua.toml"
               - "justfile"
               - "scripts/plain-tree.sh"
+              - "scripts/without-ukai.sh"
               - ".github/workflows/rust.yml"
               - ".github/workflows/web.yml"
             android:
@@ -65,6 +66,7 @@ jobs:
               - "makima-protocol/**"
               - "ukai-core/**"
               - "ukai-core-host/**"
+              - "ukai-directory/**"
               - "ukai-net/**"
               - "ukai-phone/**"
               - "ukai-protocol/**"
@@ -129,6 +131,13 @@ jobs:
       - run: just plain
         env:
           NEXTEST_TEST_THREADS: 16
+      # The same with the folders of ukai deleted, so that a path into one of them fails too. In a target
+      # folder of its own, so that nothing built while they were there is used again.
+      - run: scripts/without-ukai.sh
+      - run: just plain
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/without-ukai
+          NEXTEST_TEST_THREADS: 16
 
   web:
     name: Web client
@@ -141,6 +150,9 @@ jobs:
     needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Tests that look into workers fail instead of leaving themselves out.
+    env:
+      MAKIMA_TEST_REQUIRE_WORKER_INSPECTION: 1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -271,12 +283,14 @@ jobs:
   # Runs on the self-hosted ci-luna Mac, so only for pushes to this
   # repository's own branches; a PR from one of our branches is already
   # covered by its push run. This if: only keeps other runs from queueing:
-  # a PR can edit its own workflow file, so the runner enforces the same
-  # rule itself (macos-ci-supervisor's job-started hook fails anything that
-  # is not a push to lun-4/makima).
+  # a PR can edit its own workflow file, so the runner enforces the rule
+  # itself (macos-ci-supervisor's job-started hook fails any event of
+  # lun-4/makima that its allowed_events do not list). They have to list
+  # push, and workflow_dispatch for the rehearsals of release.yml, which
+  # only users with write access to the repository can start.
   macos:
     name: Lint + Test (macOS)
-    needs: changes
+    needs: [changes, web]
     if: >-
       github.repository == 'lun-4/makima' &&
       github.event_name == 'push' &&
@@ -284,6 +298,8 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, sandboxed]
     permissions:
       contents: read
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     timeout-minutes: 60
     # One runner: a newer push to the same branch replaces the queued or
     # running job instead of waiting behind it.
@@ -292,6 +308,10 @@ jobs:
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -303,6 +323,15 @@ jobs:
       - run: just lint
       # The release workflow runs the full suite on macOS.
       - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-store-remote -p makima-match -p makima-lua -p makima-ui --lib --test integration
+      # ukai's daemons, workers and terminals. Those of the web client need a Chrome, and are left out.
+      # macOS allows 256 open files, which some tests need more than. 64 at once starve each other
+      # until their hang guards fire, as on Linux.
+      - run: |
+          ulimit -n 65536
+          cargo build -p makima
+          cargo nextest run -p ukai-tests -E 'not test(/::web::/)'
+        env:
+          NEXTEST_TEST_THREADS: 16
 
   ci-pass:
     name: CI

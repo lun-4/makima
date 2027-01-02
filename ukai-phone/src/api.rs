@@ -338,12 +338,14 @@ pub enum ThreadAction {
     Answer {
         ask: String,
         answers: Option<Vec<Vec<String>>>,
+        feedback: Option<String>,
     },
     Done {
         ask: String,
     },
     Configure(Raw),
     Rewind,
+    History,
     Plan,
     EditPlan,
     Dialog {
@@ -371,6 +373,7 @@ pub enum ThreadAction {
 pub enum DialogAction {
     Choose { option: u32 },
     Write { text: String },
+    Remove { option: u32 },
     Close,
 }
 
@@ -386,6 +389,7 @@ pub enum ComposeAction {
     Recall {
         is_older: bool,
     },
+    Unrecall,
     Attach {
         id: u32,
         name: String,
@@ -486,6 +490,7 @@ pub struct Revocation {
     pub name: String,
     pub fates: Vec<Fate>,
     pub goes_on: String,
+    pub after_keeping: Option<String>,
     pub is_asking: bool,
 }
 
@@ -860,6 +865,7 @@ pub struct Draft {
     pub choices: Vec<Choice>,
     pub pictures: Vec<Attached>,
     pub is_held: bool,
+    pub is_earlier: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -898,6 +904,8 @@ pub struct Dialog {
     pub is_waiting: bool,
     #[uniffi(default = None)]
     pub plan: Option<PlanOffer>,
+    #[uniffi(default = false)]
+    pub removes: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -926,6 +934,7 @@ pub enum DialogKind {
     Model,
     Login,
     Servers,
+    History,
 }
 
 #[uniffi::remote(Record)]

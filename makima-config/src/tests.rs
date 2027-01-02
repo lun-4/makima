@@ -87,9 +87,17 @@ fn notifications_deserialize(value: &str, expected: NotificationMethod) {
 #[test_case("auto", Shell::Auto ; "auto")]
 #[test_case("cmd", Shell::Cmd ; "cmd")]
 #[test_case("powershell", Shell::Powershell ; "powershell")]
+#[test_case(r"C:\msys64\usr\bin\bash.exe", Shell::Path(r"C:\msys64\usr\bin\bash.exe".into()) ; "path")]
 fn shell_deserialize(value: &str, expected: Shell) {
-    let raw: RawConfig = toml::from_str(&format!("[agent]\nshell = \"{value}\"\n")).unwrap();
+    let raw: RawConfig = toml::from_str(&format!("[agent]\nshell = '{value}'\n")).unwrap();
     assert_eq!(raw.into_config().unwrap().agent.shell, expected);
+}
+
+#[test_case("pwsh" ; "pwsh")]
+#[test_case("bash.exe" ; "wsl_launcher")]
+fn shell_rejects_a_bare_program_name(value: &str) {
+    let error = toml::from_str::<RawConfig>(&format!("[agent]\nshell = '{value}'\n")).unwrap_err();
+    assert!(error.to_string().contains(SHELL_ERR), "{error}");
 }
 
 #[test]
@@ -796,6 +804,28 @@ fn into_config_wires_plugin_names_and_opts() {
     );
 }
 
+#[test_case(None, serde_json::json!({}), false ; "off_by_default")]
+#[test_case(None, serde_json::json!({ "mcp": true }), true ; "turned_on")]
+#[test_case(Some(false), serde_json::json!({ "mcp": true }), false ; "plugin_disabled")]
+fn inherits_mcp_only_when_turned_on(enabled: Option<bool>, opts: JsonValue, expected: bool) {
+    assert_eq!(inherit_plugin(enabled, opts).inherits_mcp(), expected);
+}
+
+#[test_case(None, serde_json::json!({}), true ; "on_by_default")]
+#[test_case(None, serde_json::json!({ "skills": false }), false ; "turned_off")]
+#[test_case(Some(false), serde_json::json!({}), false ; "plugin_disabled")]
+fn inherits_skills_unless_turned_off(enabled: Option<bool>, opts: JsonValue, expected: bool) {
+    assert_eq!(inherit_plugin(enabled, opts).inherits_skills(), expected);
+}
+
+fn inherit_plugin(enabled: Option<bool>, opts: JsonValue) -> PluginsConfig {
+    let inherit = PluginFileConfig {
+        enabled,
+        opts: opts.as_object().unwrap().clone(),
+    };
+    PluginsConfig::from_plugins([(INHERIT_PLUGIN.to_owned(), inherit)].into())
+}
+
 #[cfg(unix)]
 #[test]
 fn from_plugins_enable_disable_and_sort() {
@@ -941,6 +971,17 @@ fn disabled_plugin_keeps_opts_but_not_load_entry() {
         config.plugins.opts["bash"]["timeout_secs"],
         serde_json::json!(180),
         "opts survive for when the plugin is re-enabled"
+    );
+}
+
+#[test_case("", true ; "on_by_default")]
+#[test_case("[plugins.keep_awake]\nenabled = false\n", false ; "turned_off")]
+fn keep_awake_loads_unless_turned_off(toml_src: &str, loads: bool) {
+    let raw: RawConfig = toml::from_str(toml_src).unwrap();
+    let config = raw.into_config().unwrap();
+    assert_eq!(
+        config.plugins.names.contains(&"keep_awake".to_string()),
+        loads
     );
 }
 

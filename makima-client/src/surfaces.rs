@@ -168,8 +168,10 @@ pub(crate) enum Todo {
         id: u64,
         listed: Vec<HistoryEntry>,
     },
-    /// The user deleted an earlier message.
-    HistoryChanged,
+    /// The user deleted the earlier message with this id.
+    HistoryChanged {
+        id: u64,
+    },
     /// Let the user choose a file for the message.
     Mention,
     /// Something that the core shows by itself.
@@ -888,7 +890,7 @@ impl Surfaces {
                 self.todos.push(recall);
             }
             (ScreenAct::Focus { agent }, None) => self.todos.push(Todo::Focus { agent }),
-            (ScreenAct::PromptRemoved, None) => self.todos.push(Todo::HistoryChanged),
+            (ScreenAct::PromptRemoved { id }, None) => self.todos.push(Todo::HistoryChanged { id }),
             (_, Some(request)) if !self.is_rich => {
                 self.refuse(request, NO_CLIENT_ATTACHED_CODE, NOT_HERE.to_owned());
             }

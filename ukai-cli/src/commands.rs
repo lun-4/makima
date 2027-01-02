@@ -16,9 +16,9 @@ use makima_ui::format_size;
 use ukai_client::{Client, ClientError, Failure, dirs};
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
-    Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy, RevocationImpact, StartedThread, ThreadInfo,
-    ThreadState, TransferState, ask,
+    BrowserLogin, CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, KEPT_ENROLL_AGAIN,
+    Message, NewThread, NodeInfo, Place, ProjectInfo, REVOKED_THREADS_GO_ON, Remedy,
+    RevocationImpact, StartedThread, ThreadInfo, ThreadState, TransferState, ask,
 };
 use ukai_tui::{Said, invitation_help, qr_lines, transcript};
 
@@ -30,6 +30,9 @@ pub const ENROLLED_MSG: &str = "enrolled; `makima ukai nodes` lists your machine
 pub const REVOKED_MSG: &str = "revoked; it is shut out of every machine that hears of this";
 pub const REVOKE_PROMPT: &str = "revoke it for good? [y/N] ";
 pub const NOT_REVOKED_ERR: &str = "nothing was revoked";
+/// Before a machine that is known only through the revoked one, whichever of the two let in the
+/// other.
+const ONLY_THROUGH_IT: &str = "only it leads to";
 pub const COPY_PROMPT: &str = "copy it? [y/N] ";
 pub const NOT_COPIED_ERR: &str = "nothing was copied; `--yes` copies without asking";
 const OTHER_PROJECT_ERR: &str = "the message names another project than --project";
@@ -46,6 +49,9 @@ pub const DEFAULTS_MSG: &str = "going on without ukai.luau; workers start withou
 pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
 pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
 pub const LOGGED_OUT_MSG: &str = "every browser of this machine has to log in again";
+pub const LOGIN_ENDED_MSG: &str = "that browser has to log in again";
+pub const NO_LOGINS_MSG: &str = "no browser of this machine is logged in";
+pub const ONLINE: &str = "online";
 pub const EXPORTED_MSG: &str =
     "put these on an https:// server, and tell the daemon where with --phone-page";
 pub const FOLDER_GONE_MSG: &str = "the folder is gone, so the thread can only be read";
@@ -79,9 +85,26 @@ pub fn run(
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         Command::Check | Command::Daemon(_) => {}
-        Command::Web { log_out: true, .. } => {
+        Command::Web {
+            log_out: Some(None),
+            ..
+        } => {
             client.request(ask::LogOutBrowsers {})?;
             writeln!(out, "{LOGGED_OUT_MSG}")?;
+        }
+        Command::Web {
+            log_out: Some(login),
+            ..
+        } => {
+            client.request(ask::EndBrowserLogin { login })?;
+            writeln!(out, "{LOGIN_ENDED_MSG}")?;
+        }
+        Command::Web { logins: true, .. } => {
+            let logins = client.request(ask::ListBrowserLogins {})?;
+            if logins.is_empty() {
+                writeln!(out, "{NO_LOGINS_MSG}")?;
+            }
+            print_lines(&mut out, logins.iter().map(login_line))?;
         }
         Command::Web { .. } => {
             let address = client.request(ask::LogInBrowser {})?;
@@ -90,7 +113,7 @@ pub fn run(
         Command::Invite => {
             let invitation = client.request(ask::Invite {})?;
             print_lines(&mut out, qr_lines(&invitation.qr))?;
-            let text = invitation.url.as_ref().unwrap_or(&invitation.ticket);
+            let text = invitation.url.as_ref().unwrap_or(&invitation.phone_ticket);
             writeln!(out, "{text}")?;
             print_lines(&mut out, invitation_help(&invitation))?;
         }
@@ -541,9 +564,9 @@ fn impact_lines(
         let fate = if keep.contains(id) {
             "stays"
         } else {
-            "is revoked too (--keep to spare it)"
+            "is revoked too, for good (--keep to spare it)"
         };
-        format!("  it let in {}: {fate}", named(id))
+        format!("  {ONLY_THROUGH_IT} {}: {fate}", named(id))
     }));
     lines.extend(impact.revoked.iter().map(|id| {
         let fate = if decline.contains(id) {
@@ -554,6 +577,9 @@ fn impact_lines(
         format!("  revoked by what goes: {}: {fate}", named(id))
     }));
     lines.push(REVOKED_THREADS_GO_ON.to_owned());
+    if impact.introduced.iter().any(|id| keep.contains(id)) {
+        lines.push(KEPT_ENROLL_AGAIN.to_owned());
+    }
     lines
 }
 
@@ -782,12 +808,28 @@ fn place_line(place: &Place, nodes: &[NodeInfo]) -> String {
     format!("{}:{}", name_of(&place.machine, nodes), place.path)
 }
 
-fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
-    let date = i64::try_from(copy.copied_at_ms)
+fn date_of(ms: u64) -> String {
+    let date = i64::try_from(ms)
         .ok()
         .and_then(|at| Timestamp::from_millisecond(at).ok())
         .map(|at| at.to_zoned(TimeZone::system()).strftime(DATE_FORMAT));
-    let date = date.map_or_else(String::new, |date| date.to_string());
+    date.map_or_else(String::new, |date| date.to_string())
+}
+
+fn login_line(login: &BrowserLogin) -> String {
+    let since = login
+        .since_ms
+        .map_or_else(String::new, |ms| format!("  since {}", date_of(ms)));
+    let online = if login.online {
+        format!("  {ONLINE}")
+    } else {
+        String::new()
+    };
+    format!("{}{since}{online}", login.id)
+}
+
+fn copy_line(copy: &CopyInfo, nodes: &[NodeInfo]) -> String {
+    let date = date_of(copy.copied_at_ms);
     format!(
         "{}  copied {date} from {}",
         place_line(&copy.place, nodes),
@@ -804,6 +846,7 @@ mod tests {
     use makima_cli::{ALREADY_SERVING_ERR, prepare_serve};
     use makima_store_remote::{RemoteStore, discovery};
     use smol::channel;
+    use test_case::test_case;
     use ukai_client::find;
     use ukai_daemon::{Network, Web};
 
@@ -856,7 +899,7 @@ mod tests {
     #[test]
     fn a_name_adds_no_line_to_what_is_confirmed() {
         let nodes = [
-            named("a", "one\n  it let in b  two: stays"),
+            named("a", "one\n  only it leads to b  two: stays"),
             named("b", "two"),
         ];
         let impact = RevocationImpact {
@@ -865,9 +908,24 @@ mod tests {
         };
         let lines = impact_lines("a", &impact, &[], &[], &nodes);
         assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with(&format!("  {ONLY_THROUGH_IT} b  two:")));
         assert_eq!(lines[2], REVOKED_THREADS_GO_ON);
         assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
         assert!(!node_line(&nodes[0]).contains('\n'));
+    }
+
+    #[test_case(&[], None ; "nothing_kept")]
+    #[test_case(&["b"], Some(KEPT_ENROLL_AGAIN) ; "one_kept")]
+    fn a_kept_machine_is_said_to_need_another_enrollment(keep: &[&str], last: Option<&str>) {
+        let nodes = [named("a", "laptop"), named("b", "desk")];
+        let impact = RevocationImpact {
+            introduced: vec!["b".to_owned()],
+            revoked: Vec::new(),
+        };
+        let keep: Vec<String> = keep.iter().map(|id| (*id).to_owned()).collect();
+        let lines = impact_lines("a", &impact, &keep, &[], &nodes);
+        let last = last.unwrap_or(REVOKED_THREADS_GO_ON);
+        assert_eq!(lines.last().map(String::as_str), Some(last));
     }
 
     #[test]

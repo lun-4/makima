@@ -5,8 +5,10 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
-use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
-use ukai_protocol::REVOKED_THREADS_GO_ON;
+use ukai_daemon::{
+    CONTENT_POLICY, REVOKED, Relay, SERVER, UNKNOWN_LOGIN, WRONG_HOST, WRONG_ORIGIN,
+};
+use ukai_protocol::{BrowserLogin, REVOKED_THREADS_GO_ON, login_of};
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -15,6 +17,13 @@ use super::waiting::{self, Screen as Client};
 use super::*;
 
 const NOT_CONNECTED: &str = "Not connected for";
+/// What a browser keeps to be let in.
+const TOKEN_OF_PAGE: &str = "JSON.parse(localStorage['ukai.core']).token";
+const LOGGED_IN: &str = "No threads yet";
+const NOT_LOGGED_IN: &str = "not logged in";
+const NO_DAEMON: &str = "No connection to your daemon";
+/// Of the notice of a browser that forgot its token without its daemon.
+const STILL_LET_IN: &str = "still lets this browser in";
 const WORKING: &str = "Working";
 const SWITCHED: &[u8] = b"HTTP/1.1 101";
 const ALLOW: &str =
@@ -626,10 +635,48 @@ fn a_long_command_is_read_on_the_way_to_allow() {
     desk.stop();
 }
 
+/// `/history` of the worker's machine, in the window of the plugin: the buttons of its footer delete one
+/// entry, and the one after it goes out again.
+#[test]
+fn an_earlier_prompt_is_deleted_and_sent_again_from_the_page() {
+    const FIRST: &str = "alpha one";
+    const GONE: &str = "beta two";
+    const WINDOW: &str = "document.querySelector('.window')";
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+    for text in [FIRST, GONE] {
+        send(&page, text);
+        desk.home.provider.next_turn().finish(ANSWER);
+        page.wait_until("document.querySelector('.composer textarea').value === ''");
+    }
+    send(&page, "/history");
+    page.wait_until(&format!("{WINDOW}?.innerText.includes('Prompt history')"));
+    page.click("Ctrl+D delete");
+    page.wait_for_text("Press Ctrl+D again");
+    page.click("Ctrl+D delete");
+    page.click("Enter use");
+    page.wait_until(&format!("{WINDOW} === null"));
+    page.wait_until(&format!(
+        "document.querySelector('.composer textarea').value === '{FIRST}'"
+    ));
+    page.click("Send");
+    let request = desk.home.provider.next_turn().request;
+    assert_eq!(request.matches(FIRST).count(), 2, "{request}");
+    assert_eq!(request.matches(GONE).count(), 1, "{request}");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// With several questions, nothing goes out until all have an answer.
 #[test]
 fn an_own_answer_is_one_answer_and_whole() {
     const OWN: &str = "document.querySelectorAll('.ask fieldset input')";
+    const FEEDBACK: &str = "both were wrong";
     let mut desk = Machine::new();
     start_threads(&mut desk, &[PROMPT]);
     let browser = Browser::start();
@@ -661,9 +708,12 @@ fn an_own_answer_is_one_answer_and_whole() {
     page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))");
     page.eval("document.querySelectorAll('.ask .option')[0].click()");
     page.wait_until(&format!("{OWN}[0]?.value === ''"));
+    page.eval("document.querySelector('.ask textarea').focus()");
+    page.write(FEEDBACK);
     page.click("Answer");
     let request = desk.home.provider.next_turn().request;
     assert!(request.contains("half") && !request.contains("neither"));
+    assert!(request.contains(FEEDBACK), "{request}");
     assert_quiet(&page);
     drop(browser);
     desk.stop();
@@ -988,11 +1038,18 @@ fn the_web_server_answers_nobody_else() {
 /// A login address works once, what a browser gets for it lasts, and logging out ends it at once.
 /// What the daemon answers to a page that shows the code of {address}.
 fn says_hello(page: &Page, address: &str, protocol_version: u32) -> String {
+    let code = address.split("#login=").nth(1).unwrap();
+    shows_token(page, code, protocol_version)
+}
+
+/// What the daemon answers to a page that shows {token}.
+fn shows_token(page: &Page, token: &str, protocol_version: u32) -> String {
     let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
         protocol_version,
-        token: address.split("#login=").nth(1).unwrap().to_owned(),
+        token: token.to_owned(),
         client: "another page".to_owned(),
         ignores_pushes: false,
+        replaces: None,
     } });
     let answer = page.eval(&format!(
         "new Promise((done) => {{
@@ -1003,6 +1060,36 @@ fn says_hello(page: &Page, address: &str, protocol_version: u32) -> String {
         json!(hello.to_string())
     ));
     answer.as_str().unwrap().to_owned()
+}
+
+/// What the daemon says to a page that shows {token} and then ends its own login, until it hangs up.
+fn ends_own_login(page: &Page, token: &str) -> String {
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
+        protocol_version: UKAI_VERSION,
+        token: token.to_owned(),
+        client: "another page".to_owned(),
+        ignores_pushes: false,
+        replaces: None,
+    } });
+    let end = json!({ "jsonrpc": "2.0", "id": 2, "method": "_ukai/web/end_login", "params": { "login": null } });
+    let said = page.eval(&format!(
+        "new Promise((done) => {{
+            const socket = new WebSocket(`ws://${{location.host}}/socket`);
+            const say = (line) => socket.send(new TextEncoder().encode(line + '\\n'));
+            const lines = [];
+            let read = Promise.resolve();
+            socket.onopen = () => say({});
+            socket.onmessage = (event) => {{
+                read = read.then(() => event.data.text()).then((text) => {{
+                    if (lines.push(text) === 1) say({});
+                }});
+            }};
+            socket.onclose = () => read.then(() => done(lines.join('')));
+        }})",
+        json!(hello.to_string()),
+        json!(end.to_string()),
+    ));
+    said.as_str().unwrap().to_owned()
 }
 
 /// Only pages have it, and they come through the door for pages.
@@ -1022,6 +1109,7 @@ fn the_token_of_a_browser_counts_only_for_the_page() {
             .to_owned(),
         client: "no page".to_owned(),
         ignores_pushes: false,
+        replaces: None,
     };
     let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
     let refused = Ukai::connect_with(port, &hello).err().unwrap().to_string();
@@ -1060,12 +1148,12 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     } = desk;
     drop(cli);
     host.stop();
-    page.wait_for_text("No connection to your daemon");
+    page.wait_for_text(NO_DAEMON);
     // An alert that changes is read out again, so it has the seconds beside it.
     page.wait_until("document.querySelector('[role=alert] [aria-hidden=true]')?.textContent.endsWith(' s') ?? false");
     let host = Host::start(&home.place);
     let mut desk = Machine::on(home, host);
-    page.wait_until_gone("No connection to your daemon");
+    page.wait_until_gone(NO_DAEMON);
     page.wait_for_text("No threads yet");
 
     let unused: String = desk.ask(&Request::LogInBrowser {});
@@ -1079,6 +1167,157 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     page.reload();
     page.wait_for_text("makima ukai web");
     drop(first);
+    desk.stop();
+}
+
+/// A copy of the token, as in a backup of the browser, lets nobody in after the browser forgot it.
+#[test]
+fn a_browser_that_forgets_its_login_ends_it_and_leaves_the_others() {
+    let mut desk = Machine::new();
+    let (first, second) = (Browser::start(), Browser::start());
+    let page = desk.browse(&first, Screen::Desktop);
+    let other = desk.browse(&second, Screen::Desktop);
+    let copied = page.eval(TOKEN_OF_PAGE);
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    page.wait_for_text(NOT_LOGGED_IN);
+    // The page forgets at once, and does not wait for the daemon.
+    poll_until("the login to end", || {
+        let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+        logins.len() == 1
+    });
+    let refused = shows_token(&page, copied.as_str().unwrap(), UKAI_VERSION);
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
+    other.reload();
+    other.wait_for_text(LOGGED_IN);
+    assert_quiet(&other);
+    drop((first, second));
+    desk.stop();
+}
+
+/// So a page that forgets can tell whether its login still counts.
+#[test]
+fn a_browser_hears_that_its_login_ended_before_the_daemon_hangs_up() {
+    let mut desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let token = page.eval(TOKEN_OF_PAGE);
+    let said = ends_own_login(&page, token.as_str().unwrap());
+    let mut said_lines = said
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let is_ended = |said: Value| said["id"] == 2 && said.get("result") == Some(&Value::Null);
+    assert!(said_lines.any(is_ended), "{said}");
+    page.wait_for_text(NOT_LOGGED_IN);
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    assert_eq!(logins, []);
+    drop(browser);
+    desk.stop();
+}
+
+/// The notice is beside what a page shows that is not logged in.
+#[test]
+fn a_browser_that_forgets_without_its_daemon_says_that_its_login_still_counts() {
+    let mut desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    page.wait_for_text(NO_DAEMON);
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    page.wait_for_text(NOT_LOGGED_IN);
+    page.wait_for_text(STILL_LET_IN);
+    drop(browser);
+    Machine::with(home).stop();
+}
+
+/// One browser has one login, so that Forget ends all that it had. A tab that was open goes on
+/// with the new one.
+#[test]
+fn a_browser_that_logs_in_again_ends_the_login_that_it_had() {
+    const TITLE: &str = "after the new login";
+    let mut desk = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let before = page.eval(TOKEN_OF_PAGE);
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let again = browser.open(&address, Screen::Desktop);
+    again.wait_until(&format!("{TOKEN_OF_PAGE} !== {before}"));
+    let now = again.eval(TOKEN_OF_PAGE);
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    let ids: Vec<String> = logins.into_iter().map(|login| login.id).collect();
+    assert_eq!(ids, [login_of(now.as_str().unwrap())]);
+    let refused = shows_token(&again, before.as_str().unwrap(), UKAI_VERSION);
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
+    assert_quiet(&again);
+    // The daemon hung up on the first tab, so only a new connection brings the thread there.
+    start_threads(&mut desk, &[TITLE]);
+    page.wait_for_text(TITLE);
+    page.reload();
+    page.wait_for_text(TITLE);
+    assert_eq!(page.eval(TOKEN_OF_PAGE), now);
+    assert_quiet_but_for_the_link(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// The logins that `makima ukai web --logins` lists, one id in each line.
+fn listed_logins(desk: &Machine) -> Vec<String> {
+    let listed = desk
+        .home
+        .command()
+        .args(["ukai", "web", "--logins"])
+        .output();
+    let listed = listed.unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let ids = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().next());
+    ids.map(str::to_owned).collect()
+}
+
+#[test]
+fn the_command_line_lists_the_logins_and_ends_one() {
+    let mut desk = Machine::new();
+    let (first, second) = (Browser::start(), Browser::start());
+    let page = desk.browse(&first, Screen::Desktop);
+    let [login] = <[String; 1]>::try_from(listed_logins(&desk)).unwrap();
+    let other = desk.browse(&second, Screen::Desktop);
+    let listed = listed_logins(&desk);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&login), "{listed:?}");
+    let logins: Vec<BrowserLogin> = desk.ask(&Request::ListBrowserLogins {});
+    assert!(logins.iter().all(|login| login.online), "{logins:?}");
+
+    let log_out = || {
+        let args = ["ukai", "web", "--log-out", &login];
+        desk.home.command().args(args).output().unwrap()
+    };
+    let ended = log_out();
+    assert!(ended.status.success(), "{ended:?}");
+    page.wait_for_text(NOT_LOGGED_IN);
+    other.reload();
+    other.wait_for_text(LOGGED_IN);
+    let left = listed_logins(&desk);
+    assert!(!left.contains(&login), "{left:?}");
+    assert_eq!(left.len(), 1, "{left:?}");
+    let again = String::from_utf8(log_out().stderr).unwrap();
+    assert!(again.contains(UNKNOWN_LOGIN), "{again}");
+    assert_quiet(&other);
+    drop((first, second));
     desk.stop();
 }
 
@@ -1240,10 +1479,12 @@ fn a_device_is_added_from_the_page() {
     page.click("Copy the command");
     let command = page.eval("window.copied");
     let command = command.as_str().unwrap();
-    let ticket = command.split(' ').next_back().unwrap();
-    assert!(ticket.contains(&relay.url()), "{ticket}");
+    let url = page.eval("document.querySelector('.invitation .command').textContent");
+    let url = url.as_str().unwrap();
+    let phone_ticket = url.strip_prefix(&format!("{phone_page}#")).unwrap();
+    assert!(phone_ticket.contains(&relay.url()), "{phone_ticket}");
+    assert!(!command.contains(phone_ticket), "{command}");
 
-    let url = format!("{phone_page}#{ticket}");
     let code = QrCode::with_error_correction_level(url, EcLevel::L).unwrap();
     let modules: Vec<bool> = code
         .to_colors()
@@ -1256,7 +1497,7 @@ fn a_device_is_added_from_the_page() {
     assert!(width.as_f64().unwrap() > LEAST_WIDTH, "{width}");
 
     let ticket = command.to_owned();
-    let _: Enrolled = laptop.ask(&Request::Enroll { ticket });
+    laptop.ask::<()>(&Request::Enroll { ticket });
     page.wait_for_text("is one of your devices now");
     page.wait_until("document.querySelector('.dialog') === null");
 
@@ -1277,9 +1518,12 @@ fn a_device_is_added_from_the_page() {
 #[test]
 fn a_code_without_a_relay_says_why_a_browser_cannot_use_it() {
     let mut desk = Machine::new();
-    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
+    let Invitation { phone_ticket, .. } = desk.ask(&Request::Invite {});
     let browser = Browser::start();
-    let page = browser.open(&format!("{}#{ticket}", page_elsewhere()), Screen::Phone);
+    let page = browser.open(
+        &format!("{}#{phone_ticket}", page_elsewhere()),
+        Screen::Phone,
+    );
     page.wait_for_text("This code names no relay");
     drop(browser);
     desk.stop();

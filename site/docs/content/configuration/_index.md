@@ -166,7 +166,7 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `identity_name` | String | `makima` | - | Name the agent gives itself in the default identity prompt (a plugin's identity slot replaces that text whole). The default assistant label shows it lowercased |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
-| `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it |
+| `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash when Git for Windows is installed, else cmd), cmd, powershell, or the path of an executable; Unix ignores it |
 | `background_wait_timeout_secs` | u64 | `600` | - | Seconds a headless run (`--print`, SDK mode, ACP) waits for background calls while no agent runs a turn, before it interrupts them and exits; 0 waits without a limit |
 
 ### `provider`
@@ -235,6 +235,8 @@ Each plugin checks its own options at startup. A typo, a wrong type, or an unkno
 
 The edit plugin's extra tools are options too: `plugins.edit = { multiedit = false, edit_lines = true }`. The old `tools` table is gone. If your config still uses it, Makima stops at startup and shows you the new form.
 
+The `keep_awake` plugin stops the system from sleeping while agents work, from the thirtieth second of a turn until the last agent rests. A session that waits for you does not count, as long as the makima TUI shows it: a ukai thread that asks with no makima open keeps the machine awake until its agents rest. It is on like the others, and `keep_awake = { enabled = false }` lets the machine sleep as before.
+
 This table is for bundled plugins only. Your own plugins go in `~/.config/makima/lua/`, see [Plugins](/docs/plugins/).
 
 ```lua
@@ -242,6 +244,7 @@ makima.setup({
     plugins = {
         bash = { timeout_secs = 180 },
         websearch = { enabled = false },
+        keep_awake = { enabled = false },
     },
 })
 ```
@@ -305,6 +308,22 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
+
+### `plugins.inherit`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `mcp` | boolean | `false` | - | At startup, connect the MCP servers other coding agents have in your home directory. |
+| `memories` | boolean | `false` | - | At launch, import the memories Claude Code and oh-my-pi keep for this project. |
+| `rules` | boolean | `false` | - | Add the global instruction files of other coding agents to the system prompt. |
+| `sessions` | boolean | `false` | - | At launch, import this project's conversations from other coding agents. |
+| `skills` | boolean | `true` | - | Offer the skills of other coding agents (oh-my-pi, Codex, Copilot, Cursor, opencode, Claude Code) and Claude Code's commands. Makima's own skills are read either way and win on a name. |
+
+### `plugins.keep_awake`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `display` | boolean | `false` | - | Keep the screen on too while agents work. A Linux desktop may blank it all the same. |
 
 ### `plugins.read`
 

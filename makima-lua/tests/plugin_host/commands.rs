@@ -165,6 +165,12 @@ fn bundled_commands_project_complete_metadata() {
             false,
         ),
         (
+            "/context".into(),
+            "Show what fills the context window".into(),
+            None,
+            true,
+        ),
+        (
             "/goal".into(),
             "Show, set, pause, resume, or clear the root session goal".into(),
             Some("[objective]".into()),
@@ -174,6 +180,12 @@ fn bundled_commands_project_complete_metadata() {
             "/history".into(),
             "Browse and reuse earlier prompts".into(),
             None,
+            true,
+        ),
+        (
+            "/inherit".into(),
+            "Import rules, skills, MCP servers, memories and conversations left by other coding harnesses".into(),
+            Some("[subcommand]".into()),
             true,
         ),
         (

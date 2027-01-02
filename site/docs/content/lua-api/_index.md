@@ -116,6 +116,7 @@ The rules:
 | [`makima.keymap`](#makima-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`makima.log`](#makima-log) | Structured logging for plugins. |
 | [`makima.match`](#makima-match) | Fuzzy matching via nucleo, the same matcher makima's built-in pickers use. |
+| [`makima.mcp`](#makima-mcp) | MCP servers from elsewhere. |
 | [`makima.api.mode`](#makima-api-mode) | `makima.api.mode`: define, override and list agent modes. |
 | [`makima.model`](#makima-model) | Model catalog reads that address no agent. |
 | [`makima.net`](#makima-net) | HTTP clients: a guarded `request` for web content and a raw, streaming |
@@ -3702,6 +3703,32 @@ local dir = makima.env.cache_dir()
 
 ---
 
+### `makima.env.project_root()` {#makima-env-project_root}
+
+```lua
+makima.env.project_root({dir})
+```
+
+The root of the project {dir} belongs to, where makima reads its `.makima`
+directory and `AGENTS.local.md`: the top of its git checkout, or {dir}
+itself outside one. A repository in the home directory is no project root.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{dir}` (`string`) Absolute directory path.
+
+**Returns:** (`string?`) The project root, or nil if it is not valid UTF-8.
+
+**Example:**
+
+```lua
+local root = makima.env.project_root(makima.uv.cwd())
+```
+
+---
+
 ### `makima.env.no_project()` {#makima-env-no_project}
 
 ```lua
@@ -3732,7 +3759,11 @@ makima.env.shell()
 ```
 
 Which shell `makima.fn.jobstart` and the `bash` tool run on Windows:
-`"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere.
+`"bash"`, `"cmd"` or `"powershell"`. Always `"bash"` elsewhere. When
+`agent.shell` is a path, it names how the program is called, not which
+language it reads: `cmd.exe` returns `"cmd"`, `powershell.exe` and
+`pwsh.exe` return `"powershell"`, and any other program returns `"bash"`
+and is called with `-c`.
 
 A plugin that builds command text should match this: quoting, syntax
 highlighting and command parsing all follow the shell that will run it.
@@ -4071,7 +4102,9 @@ makima.fs.metadata({path})
 
 Get metadata for the file or directory at {path}.
 Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
-and `mtime` (number, fractional seconds since the Unix epoch; absent when the
+`is_symlink` (boolean, whether {path} itself is a symbolic link; the other
+fields describe its target), `executable` (boolean, a file that may be run;
+always false where files have no such bit), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
 filesystem does not report a modification time).
 If {path} does not exist, returns nil with no error.
 
@@ -4365,7 +4398,7 @@ if err then print("write failed: " .. err) end
 ### `makima.fs.atomic_write()` {#makima-fs-atomic_write}
 
 ```lua
-makima.fs.atomic_write({path}, {content})
+makima.fs.atomic_write({path}, {content}, {opts?})
 ```
 
 Atomically replace {path} with {content}. The parent directory must exist.
@@ -4378,6 +4411,7 @@ Requires the `fs_write` [plugin permission](#plugin-permissions).
 
 - `{path}` (`string`) Destination file path. `~/` is expanded.
 - `{content}` (`string|buffer`) Bytes to write.
+- `{opts?}` (`table?`) `executable` (boolean, default false): afterwards, whoever may read the file may also run it. Ignored where files have no such bit.
 
 **Returns:** (`true?`, `string?`) `true` on success, or nil plus an error message.
 
@@ -5280,6 +5314,94 @@ result as a boolean predicate for `table.sort`:
 **Returns:** (`integer`) -1, 0, or 1.
 
 
+## makima.mcp {#makima-mcp}
+
+MCP servers from elsewhere. makima's own come from `mcp.toml`, and
+`/mcp` shows them.
+
+```lua
+local servers = makima.mcp.inheritable(makima.uv.cwd())
+```
+
+---
+
+### `makima.mcp.inheritable()` {#makima-mcp-inheritable}
+
+```lua
+makima.mcp.inheritable({cwd})
+```
+
+The MCP servers the user's other coding agents would start in {cwd}, read
+the way makima reads them when `plugins.inherit.mcp` is on: from their
+config under the home directory, never from a file a repository ships. A
+server one of them turned off is not among them, and neither is one they
+keep for another project.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{cwd}` (`string`) Project directory.
+
+**Returns:** (`table[]?`, `string?`) Servers, or nil and an error. Each has `name`, `origin` (the file that declares it), `project` (true when only {cwd} has it), and either `command` (array) with an optional `environment`, or `url` with optional `headers`.
+
+**Example:**
+
+```lua
+for _, server in ipairs(makima.mcp.inheritable(makima.uv.cwd()) or {}) do
+  print(server.name, server.origin)
+end
+```
+
+---
+
+### `makima.mcp.merge()` {#makima-mcp-merge}
+
+```lua
+makima.mcp.merge({text}, {servers})
+```
+
+Adds servers to the text of an `mcp.toml`. A server the file already
+declares stays as it is, in whatever way the file writes it. Nothing is
+read or written: the caller saves the text.
+
+**Parameters:**
+
+- `{text}` (`string`) The file as it is, or "" for a new one.
+- `{servers}` (`table[]`) Servers in the shape `inheritable` gives them (`name`, and `command` with an optional `environment`, or `url` with optional `headers`). Values are written as they are, `${VAR}` included.
+
+**Returns:** (`table?`, `string?`) `{ text, added }`, where `added` names the servers that are new, or nil and an error when the text is not valid TOML.
+
+**Example:**
+
+```lua
+local merged = makima.mcp.merge("", { { name = "docs", command = { "docs-mcp" } } })
+print(merged.text)
+```
+
+---
+
+### `makima.mcp.declared()` {#makima-mcp-declared}
+
+```lua
+makima.mcp.declared({text})
+```
+
+The servers the text of an `mcp.toml` declares under `[mcp]`.
+
+**Parameters:**
+
+- `{text}` (`string`) The file.
+
+**Returns:** (`string[]?`, `string?`) Server names, or nil and an error when the text is not valid TOML.
+
+**Example:**
+
+```lua
+local names = makima.mcp.declared('[mcp.docs]\ncommand = ["docs-mcp"]')
+```
+
+
 ## makima.api.mode {#makima-api-mode}
 
 `makima.api.mode`: define, override and list agent modes. Built-in
@@ -6132,6 +6254,44 @@ Renames a session, live or stored.
 
 ```lua
 local _, err = makima.session.set_title({ id = id, title = "refactor" })
+```
+
+---
+
+### `makima.session.import()` {#makima-session-import}
+
+```lua
+makima.session.import({messages}, {opts})
+```
+
+Saves a conversation that another program recorded as a stored session of
+makima. The session is not opened; `list` and the session picker show it.
+
+The session's id comes from `key`, so importing the same `key` again
+changes nothing and returns nil and `"already imported"`. A session the user
+deleted can be imported again, so remember what you imported if it should
+stay deleted.
+
+**Parameters:**
+
+- `{messages}` (`table`) Array of messages in the shape `Agent:history` returns, oldest first.
+- `{opts}` (`table`) Required fields:
+  - `key` (`string`) names the conversation where it came from, such as its path.
+  - `cwd` (`string`) directory it belongs to.
+  - `title` (`string`) name in the session list.
+  - `updated_at` (`integer`) unix seconds of its last activity.
+
+  Optional: `created_at` (integer) unix seconds of its first activity, `updated_at` if left out.
+
+
+**Returns:** (`string|nil`, `string|nil`) Id of the new session, or nil and an error.
+
+**Example:**
+
+```lua
+local id, err = makima.session.import({
+  { role = "user", content = { { type = "text", text = "hi" } } },
+}, { key = path, cwd = cwd, title = "hi", updated_at = makima.time.now().secs })
 ```
 
 ---

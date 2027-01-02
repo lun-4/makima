@@ -10,6 +10,7 @@ makima-client/** text eol=lf
 makima-domain/** text eol=lf
 makima-protocol/** text eol=lf
 ukai-core/** text eol=lf
+ukai-directory/** text eol=lf
 ukai-core-wasm/** text eol=lf
 makima-json/** text eol=lf
 ukai-protocol/** text eol=lf

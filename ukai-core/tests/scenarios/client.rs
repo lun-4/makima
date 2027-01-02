@@ -330,14 +330,17 @@ impl Client {
     }
 
     fn choose(&mut self, label: &str) -> Played {
+        let option = self.option(label)?;
+        self.in_dialog(DialogAction::Choose { option })
+    }
+
+    fn option(&self, label: &str) -> Played<u32> {
         let thread = self.seen.thread.as_ref();
         let dialog = thread.and_then(|thread| thread.dialog.as_ref());
         let mut options = dialog.iter().flat_map(|dialog| &dialog.options);
         let option = options.position(|option| option.label == label);
         let option = option.ok_or_else(|| format!("{label} is not offered"))?;
-        self.in_dialog(DialogAction::Choose {
-            option: u32::try_from(option).map_err(|error| error.to_string())?,
-        })
+        u32::try_from(option).map_err(|error| error.to_string())
     }
 
     fn open_thread(&mut self, thread: &str) {
@@ -387,6 +390,9 @@ impl Client {
                 text: text(&step["text"]).to_owned(),
             }),
             "restart" => {
+                if let Some(address) = step.get("address") {
+                    text(address).clone_into(&mut self.start.text);
+                }
                 self.restart();
                 Ok(())
             }
@@ -444,6 +450,11 @@ impl Client {
             "answer" => self.answer(step),
             "rewind" => self.in_thread(SessionAction::Rewind),
             "choose" => self.choose(text(&step["option"])),
+            "history" => self.in_thread(SessionAction::History),
+            "remove" => {
+                let option = self.option(text(&step["option"]))?;
+                self.in_dialog(DialogAction::Remove { option })
+            }
             "close_dialog" => self.in_dialog(DialogAction::Close),
             "write_new" => {
                 let named = |key: &str| step[key].as_str().map(str::to_owned);
@@ -538,7 +549,15 @@ impl Client {
             SessionAction::Permit { ask, choice }
         } else if let Some(answers) = step.get("answers") {
             let answers = from_value(answers.clone()).map_err(|error| error.to_string())?;
-            SessionAction::Answer { ask, answers }
+            let feedback = step
+                .get("feedback")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            SessionAction::Answer {
+                ask,
+                answers,
+                feedback,
+            }
         } else {
             SessionAction::Done { ask }
         };

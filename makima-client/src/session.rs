@@ -79,7 +79,7 @@ use crate::{
 
 #[cfg(any(test, feature = "saved"))]
 use crate::{
-    saved::{RawEntry, Saved},
+    saved::Saved,
     states::{Latest, States},
 };
 
@@ -383,17 +383,6 @@ impl Session {
     pub fn is_told_again(&mut self) {
         if let Some(states) = &mut self.states {
             states.told_again();
-        }
-    }
-
-    fn keep(&mut self, out: &mut Out, params: &Raw) {
-        let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
-        if journal.saved().is_none() {
-            return;
-        }
-        match read(out, JOURNAL, params) {
-            Some(RawEntry { record }) => journal.save(out, record),
-            None => journal.save_gap(),
         }
     }
 }
@@ -914,7 +903,7 @@ impl Session {
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
         let limit = MOST_RECALLED;
-        let call = Call::new(STATE_GET, &HistoryOf::InputHistory { limit });
+        let call = Call::new(STATE_GET, &HistoryOf::List { limit });
         self.ask(turn, &call, About::History);
     }
 
@@ -995,10 +984,6 @@ impl Session {
         params: &Raw,
     ) {
         let out = &mut *turn.out;
-        #[cfg(any(test, feature = "saved"))]
-        if method == JOURNAL {
-            self.keep(out, params);
-        }
         match method {
             JOURNAL_START => {
                 if let Some(ReplayStart { after_ord }) = read(out, method, params) {
@@ -1013,14 +998,20 @@ impl Session {
                     record,
                 }) = read(out, method, params)
                 else {
+                    #[cfg(any(test, feature = "saved"))]
+                    self.coming.as_mut().unwrap_or(&mut self.journal).save_gap();
                     return;
                 };
                 self.cursor.received(ord, is_live);
+                #[cfg(any(test, feature = "saved"))]
+                let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
+                #[cfg(any(test, feature = "saved"))]
+                journal.save(out, record.raw, &record.it);
                 if let Some(coming) = &mut self.coming {
-                    coming.apply(out, record);
+                    coming.apply(out, record.it);
                     return;
                 }
-                let change = self.journal.apply(out, record);
+                let change = self.journal.apply(out, record.it);
                 if self.has_fields {
                     for agent in &change.went_back {
                         let agent = agent.clone();
@@ -1296,7 +1287,10 @@ impl Session {
                     };
                     self.reply(turn, &request, &reply);
                 }
-                Todo::HistoryChanged => self.ask_history(turn),
+                Todo::HistoryChanged { id } => {
+                    self.dialogs.prompt_removed(id);
+                    self.ask_history(turn);
+                }
                 Todo::Mention => {
                     composer.mention();
                     self.look_for(turn, composer);
@@ -1333,6 +1327,10 @@ impl Session {
                         ..Message::default()
                     };
                     composer.take_back(self.draft_of(&agent), vec![prompt]);
+                }
+                Do::Recall { listed, at } => {
+                    self.attention.wrote(turn.now);
+                    composer.recall_one(listed, at);
                 }
                 Do::Plan { agent, path, text } => self.journal.show_plan(&agent, path, text),
                 Do::Go(place) => turn.out.go(place),
@@ -1903,8 +1901,12 @@ impl Session {
                 let reply = self.asks.permit(&ask, choice);
                 self.answer_all(turn, reply);
             }
-            SessionAction::Answer { ask, answers } => {
-                let reply = self.asks.answer(&ask, answers);
+            SessionAction::Answer {
+                ask,
+                answers,
+                feedback,
+            } => {
+                let reply = self.asks.answer(&ask, answers, feedback.as_deref());
                 self.answer_all(turn, reply);
             }
             SessionAction::Done { ask } => {
@@ -1915,12 +1917,16 @@ impl Session {
                 let agent = self.agent().unwrap_or_default();
                 self.configure(turn, agent, change, None);
             }
-            SessionAction::Rewind | SessionAction::Plan | SessionAction::EditPlan => {
+            SessionAction::Rewind
+            | SessionAction::History
+            | SessionAction::Plan
+            | SessionAction::EditPlan => {
                 if let Some(reason) = self.barred() {
                     return turn.out.notice(reason, true);
                 }
                 match act {
                     SessionAction::Rewind => self.dialogs.rewind(),
+                    SessionAction::History => self.dialogs.show_history(),
                     SessionAction::Plan => self.dialogs.toggle_plan(turn.out),
                     _ => self.dialogs.edit_plan(turn.out),
                 }
@@ -2048,7 +2054,8 @@ impl Session {
             ComposeAction::Write(_)
             | ComposeAction::Take { .. }
             | ComposeAction::Highlight { .. }
-            | ComposeAction::Recall { .. } => self.attention.wrote(turn.now),
+            | ComposeAction::Recall { .. }
+            | ComposeAction::Unrecall => self.attention.wrote(turn.now),
             ComposeAction::Send if composer.has_message() => {
                 self.put_off = None;
                 self.attention.sent(turn.now);
@@ -2075,6 +2082,7 @@ impl Session {
                 }
             }
             ComposeAction::Recall { is_older } => composer.recall(is_older),
+            ComposeAction::Unrecall => composer.unrecall(),
             ComposeAction::Attach {
                 id,
                 name,
@@ -2204,7 +2212,7 @@ impl Session {
             self.goes_to_agent(turn, agent, message, unescaped(&text));
         }
         if !self.has_fields && composer.remember(&text) {
-            let push = HistoryOf::PushInputHistory {
+            let push = HistoryOf::Push {
                 entry: &text,
                 limit: MOST_RECALLED,
             };
