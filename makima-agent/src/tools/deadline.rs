@@ -227,6 +227,8 @@ impl Drop for Pause<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use futures_lite::future::{block_on, poll_once};
     use test_case::test_case;
 
@@ -444,7 +446,7 @@ mod tests {
         let start = Instant::now();
         let deadline = Deadline::at(start - SHORT_BUDGET);
         deadline.pause_at(start - SHORT_BUDGET * 2);
-        let mut lapsed = Box::pin(deadline.lapsed());
+        let mut lapsed = pin!(deadline.lapsed());
 
         assert!(block_on(poll_once(lapsed.as_mut())).is_none());
         deadline.resume_at(start - SHORT_BUDGET * 2 + SHORT_BUDGET / 2);

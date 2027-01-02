@@ -215,7 +215,9 @@ impl Plugins {
             ticket.is_none_or(|ticket| ticket.peek_result().is_some())
                 && event_loop.sessions[0].quiescent()
         });
+        event_loop.settle_calls();
         self.host.drain_tasks_for_test();
+        event_loop.settle_calls();
         pump_until(event_loop, |_| true);
     }
 

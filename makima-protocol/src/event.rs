@@ -289,22 +289,3 @@ pub enum CompactionStatus {
     Failed,
     Cancelled,
 }
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RootNewsParams {
-    pub session_id: String,
-    pub news: RootNews,
-}
-
-/// What the root agent did outside its event stream.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RootNews {
-    /// The result of a child reached it in turn `turn`.
-    Delivered {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        result: Value,
-        turn: TurnId,
-    },
-}

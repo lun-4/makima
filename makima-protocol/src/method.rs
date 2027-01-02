@@ -12,7 +12,7 @@ use crate::command::{
     CompletionEventParams, CompletionUpdate, FrontendAnswer, FrontendParams,
 };
 use crate::config::{ConfigState, ConfigureParams, Configured};
-use crate::event::{RootNewsParams, SessionEventParams};
+use crate::event::SessionEventParams;
 use crate::files::{
     FilesCancel, FilesCompleteParams, FilesCompletion, FilesExist, FilesExistParams, FilesList,
     FilesListParams,
@@ -23,8 +23,8 @@ use crate::frontend::{
 };
 use crate::hello::{ClientsParams, HelloParams, HelloResult};
 use crate::input::{
-    Admitted, BackgroundParams, BackgroundResult, Cancelled, CompactParams, DraftParams,
-    InputState, ShellCancel, ShellNewsParams, ShellParams, TitleParams, WakeParams,
+    Admitted, BackgroundParams, BackgroundResult, Cancelled, DraftParams, InputState, ShellCancel,
+    ShellNewsParams, ShellParams, TitleParams, WakeParams,
 };
 use crate::key::{KeymapPress, KeymapSnapshot};
 use crate::login::{LoginAnswer, LoginNewsParams, LoginParams};
@@ -36,7 +36,7 @@ use crate::model::{
 use crate::plan::{
     ApproveCancel, ApproveParams, Approved, PlanContent, PlanEditParams, PlanParams, PlanReadParams,
 };
-use crate::queue::{QueueList, QueueListParams, QueueRemoveParams, QueueRemoveResult};
+use crate::queue::{QueueRemoveParams, QueueRemoveResult};
 use crate::reference::{ExpandParams, Expansion, ReferenceList, ReferenceListParams};
 use crate::rewind::{RewindCancel, RewindCommit, RewindOffer, RewindParams, RewindResult};
 use crate::rpc::{CodecError, encode_notification};
@@ -201,7 +201,6 @@ methods! {
     "_makima/journal" => JOURNAL: FromSession(JournalEvent);
     "_makima/journal/saved" => JOURNAL_SAVED: FromSession(JournalSaved);
     "_makima/session/event" => SESSION_EVENT: FromSession(SessionEventParams);
-    "_makima/session/root" => SESSION_ROOT: FromSession(RootNewsParams);
     /// Answered once the client got all that happened in the session before it.
     "_makima/session/sync" => SESSION_SYNC: ToSession(SessionParams) -> ();
     /// Answered once all that happened in the session before it is saved. A write that fails is tried
@@ -227,8 +226,6 @@ methods! {
     /// Ends the turn of every agent as a cancel does. What waits is held until the
     /// next prompt.
     "_makima/session/stop" => SESSION_STOP: ToSession(SessionParams);
-    /// Answered once the compaction is queued.
-    "_makima/session/compact" => SESSION_COMPACT: ToSession(CompactParams) -> (), ByUser;
     /// Moves a running tool call to the background.
     "_makima/session/background" => SESSION_BACKGROUND: ToSession(BackgroundParams) -> BackgroundResult;
     /// Answered once the agent takes input.
@@ -249,7 +246,6 @@ methods! {
     "_makima/session/login/cancel" => LOGIN_CANCEL: ToSession(LoginParams);
     "_makima/session/login/news" => LOGIN_NEWS: FromSession(LoginNewsParams);
 
-    "_makima/queue/list" => QUEUE_LIST: ToSession(QueueListParams) -> QueueList;
     "_makima/queue/remove" => QUEUE_REMOVE: ToSession(QueueRemoveParams) -> QueueRemoveResult;
 
     "_makima/tool/buf" => TOOL_BUF: FromSession(ToolBufUpdate);

@@ -12,7 +12,7 @@ use mlua::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::agent_autocmd::AGENT_CLOSED_EVENT;
+use crate::agent_autocmd::{AGENT_CLOSED_EVENT, TOOL_DONE_EVENT, TOOL_START_EVENT};
 use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, lookup_agent};
 use crate::api::registry::PluginRegistry;
@@ -330,12 +330,15 @@ struct AgentEventIds {
     agent_id: String,
     parent_id: Option<String>,
     session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
 }
 
 impl EventData<'_> {
     fn into_lua_for(
         self,
         lua: &Lua,
+        event: &str,
         agent: Option<&AgentRef>,
         target: Option<&TrustedTarget>,
     ) -> LuaResult<Value> {
@@ -363,6 +366,9 @@ impl EventData<'_> {
                     let id = agent.manager().journal().session_id()?;
                     Some(id.to_string())
                 }),
+            cwd: target
+                .filter(|_| matches!(event, TOOL_START_EVENT | TOOL_DONE_EVENT))
+                .map(|target| target.template.cwd.to_string_lossy().into_owned()),
         };
         let mut fields = fields.clone();
         if let JsonValue::Object(ids) = serde_json::to_value(ids).map_err(mlua::Error::external)? {
@@ -429,7 +435,7 @@ fn dispatch_snapshot(
             .transpose()?,
         None => None,
     };
-    let data = data.into_lua_for(lua, agent, target.as_ref())?;
+    let data = data.into_lua_for(lua, event, agent, target.as_ref())?;
     for entry in snapshot {
         let ev = AutocmdEvent {
             fields: AutocmdEventFields {
@@ -546,8 +552,9 @@ impl FromLua for ExecOpts {
 /// a compaction) settled, not after a config change alone, and adds `settled`;
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);
-/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
-/// `parent_tool_id` for a call that another call made, such as one in a `batch`
+/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id`, `tool`, `cwd` (the
+/// agent's working directory, against which its tools resolve relative paths),
+/// and `parent_tool_id` for a call that another call made, such as one in a `batch`
 /// (so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
 /// of the model);
 /// `"ToolStart"` adds `summary`, the tool's header summary, which may span

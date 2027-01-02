@@ -1,13 +1,10 @@
-//! Sessions read through a client, over the loopback and over the direct link
-//! that fixtures use.
+//! Sessions read through a client, over the loopback.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_lite::future::or;
-use makima_agent::actor::{
-    ActorEvent, ChildDelivery, CompactionStatus, DeliveryEvent, DeliveryStatus, TurnResult,
-};
+use makima_agent::actor::CompactionStatus;
 use makima_agent::journal::{JournalCommit, JournalMessage};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
@@ -66,19 +63,13 @@ fn a_rewind_crosses_as_it_always_did(live: bool) {
 
 struct Fixture {
     port: LuaPort,
-    _loopback: Option<(Loopback, flume::Sender<UiAction>)>,
+    _loopback: (Loopback, flume::Sender<UiAction>),
 }
 
 impl Fixture {
-    fn new(wire: bool) -> Self {
+    fn new() -> Self {
         let (tx, _) = flume::unbounded();
         let events = hostless_handle(tx.clone(), tx);
-        if !wire {
-            return Self {
-                port: LuaPort::direct(events),
-                _loopback: None,
-            };
-        }
         let (host, actions) = flume::unbounded();
         let loopback = Loopback::spawn(HostEnd {
             events,
@@ -87,16 +78,24 @@ impl Fixture {
         .unwrap();
         Self {
             port: loopback.port(),
-            _loopback: Some((loopback, host)),
+            _loopback: (loopback, host),
         }
     }
 
     fn open(&self, id: &str) -> Open {
+        self.open_after(id, [])
+    }
+
+    /// Opens {id} with {queued} waiting for the worker, which takes them in one go.
+    fn open_after(&self, id: &str, queued: impl IntoIterator<Item = AgentEvent>) -> Open {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let root =
             smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
                 .unwrap();
         let (stream, raw) = flume::unbounded();
+        for event in queued {
+            stream.send(envelope(event)).unwrap();
+        }
         let source = SessionSource::new(root.clone(), &SessionEventPump::new(raw));
         let client =
             TypedClient::from(smol::block_on(self.port.open_for_test(id.into(), source)).unwrap());
@@ -207,62 +206,6 @@ fn model() -> ModelId {
 
 fn snapshot() -> BufferSnapshot {
     BufferSnapshot::plain_text(TEXT.into())
-}
-
-fn delivery() -> ActorEvent {
-    let outcome = TurnOutcome::completed(
-        AgentId::generate(),
-        TurnId::generate(),
-        TokenUsage::default(),
-        1,
-        DoneReason::EndTurn,
-    );
-    ActorEvent::Delivery(DeliveryEvent {
-        delivery: Arc::new(ChildDelivery {
-            label: None,
-            result: TurnResult {
-                outcome,
-                text: TEXT.to_owned(),
-                output: Vec::new(),
-                provenance: Default::default(),
-                duration_ms: 0,
-                background_calls: Vec::new(),
-            },
-        }),
-        status: DeliveryStatus::Executed {
-            parent_turn_id: TurnId::generate(),
-        },
-    })
-}
-
-/// The two come from the agent on channels of their own, and all is there before anybody reads.
-#[test]
-fn a_result_of_a_child_comes_between_the_answers() {
-    let session = Fixture::new(false).open(SESSION);
-    let (actor, news) = flume::unbounded();
-    session.client.replace_actor_events_for_test(news);
-    let text = || AgentEvent::TextDelta {
-        text: TEXT.to_owned(),
-    };
-    let complete = events()
-        .into_iter()
-        .find(|event| matches!(event, AgentEvent::TurnComplete(_)));
-    for event in [text(), text(), complete.unwrap(), text(), text()] {
-        session.send(event);
-    }
-    actor.send(delivery()).unwrap();
-    let told = std::iter::from_fn(|| session.client.try_next()).map(|news| match news {
-        SessionNews::Agent(envelope) => match envelope.event {
-            AgentEvent::TextDelta { .. } => "text",
-            AgentEvent::TurnComplete(_) => "complete",
-            event => panic!("{event:?}"),
-        },
-        SessionNews::Root => "result",
-        _ => panic!("nothing else happened"),
-    });
-    let mut told: Vec<&str> = told.collect();
-    told.dedup();
-    assert_eq!(told, ["text", "complete", "result", "text"]);
 }
 
 fn events() -> Vec<AgentEvent> {
@@ -392,10 +335,9 @@ fn events() -> Vec<AgentEvent> {
     ]
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn events_arrive_as_they_were_sent(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn events_arrive_as_they_were_sent() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let agent = AgentId::generate();
     for event in events() {
@@ -429,10 +371,9 @@ fn events_arrive_as_they_were_sent(wire: bool) {
 
 /// A resend drops the old answer before anything of the new one is saved, so
 /// the journal still has it. The event says where the history ends for now.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_rewound_history_ends_where_the_event_says(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_rewound_history_ends_where_the_event_says() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let journal = open.root.manager().journal();
     let whole = HistorySnapshot::new(
@@ -465,10 +406,9 @@ fn a_rewound_history_ends_where_the_event_says(wire: bool) {
     }
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_record_is_applied_before_a_later_event(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_record_is_applied_before_a_later_event() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let mut shown = open.client.projection().unwrap();
     let journal = open.root.manager().journal();
@@ -486,10 +426,9 @@ fn a_record_is_applied_before_a_later_event(wire: bool) {
     assert!(!open.client.refresh(&mut shown), "nothing changed");
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn sessions_share_a_port_but_no_events(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn sessions_share_a_port_but_no_events() {
+    let fixture = Fixture::new();
     let (one, other) = (fixture.open(SESSION), fixture.open(OTHER));
     one.root.manager().journal().set_title(TEXT.into());
     one.send(AgentEvent::Nudge);
@@ -502,7 +441,7 @@ fn sessions_share_a_port_but_no_events(wire: bool) {
 /// The runtime that had the session goes away after the next one took over.
 #[test]
 fn a_session_taken_over_keeps_its_new_stream() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let old = fixture.open(SESSION);
     let new = fixture.open(SESSION);
     drop(old);
@@ -516,10 +455,9 @@ fn a_session_taken_over_keeps_its_new_stream() {
     assert!(matches!(new.next().event, AgentEvent::Nudge));
 }
 
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn the_last_lines_arrive_before_the_result_and_clicks_show_after(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn the_last_lines_arrive_before_the_result_and_clicks_show_after() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let (ours, shown) = open.live_buffer(CALL);
     for row in 0..5 {
@@ -532,10 +470,9 @@ fn the_last_lines_arrive_before_the_result_and_clicks_show_after(wire: bool) {
 }
 
 /// What a hook held back does not come later either.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn nothing_follows_a_body_that_was_cleared(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn nothing_follows_a_body_that_was_cleared() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let (ours, shown) = open.live_buffer(CALL);
     let before = shown.read().to_vec();
@@ -554,7 +491,7 @@ fn nothing_follows_a_body_that_was_cleared(wire: bool) {
 
 #[test]
 fn only_warm_buffers_are_followed() {
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let calls: Vec<_> = (0..=WARM_TOOL_CAP)
         .map(|call| {
@@ -576,23 +513,21 @@ fn only_warm_buffers_are_followed() {
 
 #[test]
 fn queued_deltas_of_one_reply_arrive_as_one() {
-    let fixture = Fixture::new(false);
-    let open = fixture.open(SESSION);
-    for text in ["a", "b"] {
-        open.send(AgentEvent::TextDelta { text: text.into() });
-    }
-    open.send(AgentEvent::ThinkingDelta { text: "c".into() });
+    let fixture = Fixture::new();
+    let text = |text: &str| AgentEvent::TextDelta { text: text.into() };
+    let thinking = AgentEvent::ThinkingDelta { text: "c".into() };
+    let open = fixture.open_after(SESSION, [text("a"), text("b"), thinking]);
     assert!(matches!(open.next().event, AgentEvent::TextDelta { text } if text == "ab"));
     assert!(matches!(open.next().event, AgentEvent::ThinkingDelta { text } if text == "c"));
+    open.client.ask(open.client.calls().sync()).unwrap();
     assert!(open.client.is_empty());
 }
 
 /// A record the client cannot apply is missing from its projection, so it
 /// reads the journal from the start, once.
-#[test_case(false; "direct")]
-#[test_case(true; "loopback")]
-fn a_projection_that_missed_a_record_is_mended(wire: bool) {
-    let fixture = Fixture::new(wire);
+#[test]
+fn a_projection_that_missed_a_record_is_mended() {
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let mut shown = open.client.projection().unwrap();
     let journal = open.root.manager().journal();
@@ -612,7 +547,7 @@ fn a_projection_that_missed_a_record_is_mended(wire: bool) {
 
 #[test]
 fn records_without_an_event_wake_the_frontend_once() {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let open = fixture.open(SESSION);
     let journal = open.root.manager().journal();
     let _ = open.client.sync().recv();
@@ -638,7 +573,7 @@ fn nested(levels: usize) -> serde_json::Value {
 #[test_case(122 ; "122_levels")]
 #[test_case(126 ; "126_levels")]
 fn deep_input_costs_only_itself(levels: usize) {
-    let fixture = Fixture::new(true);
+    let fixture = Fixture::new();
     let (one, other) = (fixture.open(SESSION), fixture.open(OTHER));
     let start = events().into_iter().find_map(|event| match event {
         AgentEvent::ToolStart(start) => Some(start),

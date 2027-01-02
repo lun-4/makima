@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use makima_agent::journal::{JournalCommit, JournalMessage, JournalReplica, SessionJournal};
-use makima_agent::message_labels::{JournalMark, MessageConfigs};
 use makima_agent::{AgentId, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::Message;
@@ -46,7 +45,6 @@ fn time_saves(session: usize, chat: usize) -> [Duration; 3] {
     let mut history = HistorySnapshot::new(vec![message(); chat]);
     commit(&journal, agent, &history);
     let mut held = journal.projection();
-    let mut configs = MessageConfigs::project(&held);
     let mut spent = [Duration::ZERO; 3];
     for _ in 0..SAVES {
         let message = message();
@@ -57,13 +55,12 @@ fn time_saves(session: usize, chat: usize) -> [Duration; 3] {
         let appended = Instant::now();
         commit(&journal, agent, &history);
         let committed = Instant::now();
-        let next = journal.projection();
-        configs.update(JournalMark::from(&*held), &next);
-        held = next;
+        held = journal.projection();
         spent[0] += appended - start;
         spent[1] += committed - appended;
         spent[2] += committed.elapsed();
     }
+    drop(held);
     spent.map(|spent| spent / SAVES)
 }
 
@@ -93,7 +90,6 @@ fn time_replica(session: usize) -> [Duration; 2] {
     });
     let mut feed = smol::block_on(subscribed).unwrap();
     let mut shown = replica.projection().unwrap();
-    let mut configs = MessageConfigs::project(&shown);
     let mut spent = [Duration::ZERO; 2];
     for _ in 0..SAVES {
         Arc::make_mut(&mut history.messages).push(message());
@@ -108,9 +104,7 @@ fn time_replica(session: usize) -> [Duration; 2] {
         for message in crossing {
             replica.receive(message).unwrap();
         }
-        let seen = JournalMark::from(&*shown);
         assert!(replica.refresh(&mut shown).unwrap());
-        configs.update(seen, &shown);
         spent[0] += arrived - start;
         spent[1] += arrived.elapsed();
     }

@@ -249,6 +249,7 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
             SessionRequest::Delete { id: id.to_string() },
             reply_tx,
         );
+        event_loop.settle_calls();
         assert!(event_loop.position(id).is_none());
         assert!(matches!(store.put(BODY), Err(OffloadError::Closed)));
         assert!(reply_rx.is_empty());
@@ -436,6 +437,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
             SessionRequest::Delete { id: id.to_string() },
             reply_tx,
         );
+        event_loop.settle_calls();
         assert!(event_loop.position(id).is_none());
         lose.send(()).unwrap();
         assert_eq!(
@@ -1139,6 +1141,7 @@ fn messages_request_reads_the_session_it_names() {
                 ..Default::default()
             })
             .unwrap();
+        catch_up(&event_loop.sessions[background]);
         event_loop.sessions[background].app.hear_saved();
         let (reply_tx, reply_rx) = flume::bounded(2);
         event_loop.handle_session_request(

@@ -99,6 +99,19 @@ impl App {
             self.hear_unshown();
         }
     }
+
+    /// Hears all that happened in the session until now, as a fixture that changed it behind the
+    /// worker's back has to before it looks. One that an event loop follows hears in its turn.
+    pub(crate) fn hear_until_now(&mut self) {
+        if self.follows_worker {
+            return;
+        }
+        let Some(session) = self.queue.session().cloned() else {
+            return;
+        };
+        session.sync().recv_timeout(SETTLE_TIMEOUT).unwrap();
+        while self.hear_lines() {}
+    }
 }
 
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -571,6 +584,7 @@ fn running_root_app() -> (App, flume::Receiver<AgentInput>) {
         .unwrap();
     app.record_run_start(run_id);
     rx.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.hear_until_now();
     (app, rx)
 }
 
@@ -601,11 +615,17 @@ fn permissions(app: &App) -> &PermissionManager {
 
 fn set_yolo(app: &mut App, enabled: bool) {
     permissions(app).set_yolo(enabled);
-    app.take_turn();
+    app.hear_until_now();
 }
 
 fn root_actor(app: &App) -> makima_agent::actor::AgentActorHandle {
     app.root_actor().unwrap()
+}
+
+/// Has the root take {run_id} as a run that the UI shows, and lets the app hear it.
+fn observe_root_presentation(app: &mut App, run_id: u64) {
+    root_actor(app).observe_presentation(run_id);
+    app.hear_until_now();
 }
 
 fn root_submissions(app: &App) -> Vec<String> {
@@ -618,7 +638,7 @@ fn root_submissions(app: &App) -> Vec<String> {
 
 fn commit_root_config(app: &mut App, change: makima_agent::actor::ConfigChange) {
     commit_config(&root_actor(app), change);
-    app.take_turn();
+    app.hear_until_now();
 }
 
 fn commit_config(
@@ -674,12 +694,13 @@ fn set_root_mode(app: &mut App, mode: Mode) {
                 .unwrap();
         }
     }
+    app.hear_until_now();
     app.project_root_mode(&previous, &agent_mode);
 }
 
 fn commit_root_model(app: &mut App, model: Model) {
     commit_model(&root_actor(app), model);
-    app.take_turn();
+    app.hear_until_now();
 }
 
 fn commit_model(actor: &makima_agent::actor::AgentActorHandle, model: Model) {
@@ -714,15 +735,14 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
             permissions: app.fixture.permissions.clone(),
             ..Default::default()
         });
-    let client = smol::block_on(SessionClient::direct_on(
-        root.id().to_string(),
-        source,
-        app.lua_event_handle.clone(),
-    ))
+    let client = smol::block_on(
+        app.lua_event_handle
+            .open_for_test(root.id().to_string(), source),
+    )
     .unwrap();
     let outbox = Outbox::of(&client);
     app.connect_session(client, outbox, root.id());
-    app.hear_lines();
+    app.hear_until_now();
     app.fixture.stand_in.is_on = true;
     app.fixture.root = Some(root.clone());
     app.fixture.asks = Some(AskFixture { router, stream });
@@ -763,8 +783,15 @@ pub(crate) fn actor_presentation_app(target: AgentRef, run_id: u64) -> App {
     app
 }
 
+/// Hands {envelope}, which the test took from the agent's own stream, to the app after all that the
+/// session said until now, as the session's stream would bring it.
+pub(crate) fn hand_event(app: &mut App, envelope: Envelope) -> Vec<Action> {
+    app.hear_until_now();
+    app.update(Msg::Agent(Box::new(envelope)))
+}
+
 pub(crate) fn assert_actor_response(app: &mut App, response: &str) {
-    while app.hear_lines() {}
+    app.hear_until_now();
     assert_eq!(app.main_chat().last_message_text(), response);
 }
 
@@ -788,7 +815,7 @@ fn app_without_splash() -> App {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::TextDelta { text: "hi".into() }));
     app.update(done_event());
-    while app.hear_lines() {}
+    app.hear_until_now();
     app
 }
 
@@ -1193,8 +1220,22 @@ fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
 }
 
 fn cancel_app(app: &mut App) {
+    let agent = app.selected_agent_id().unwrap();
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
+    hear_the_stop(app, agent);
+}
+
+/// Waits until the app heard the worker answer the stop of {agent}. A key waits for that answer only
+/// for one turn, and shows the stop once it comes.
+pub(crate) fn hear_the_stop(app: &mut App, agent: AgentId) {
+    wait_for(
+        || {
+            app.hear_until_now();
+            !app.is_stopping(agent)
+        },
+        "the stop was not answered",
+    );
 }
 
 fn error_app(app: &mut App) {
@@ -2126,6 +2167,43 @@ fn shown_key(pending: &PendingAnswer) -> AnswerKey {
     }
 }
 
+/// The answer that {pending} got, once the worker has all that the app sent it.
+fn answer_of(app: &App, pending: &PendingAnswer) -> Option<String> {
+    let session = app.queue.session().unwrap();
+    session.sync().recv_timeout(SETTLE_TIMEOUT).unwrap();
+    pending.try_recv().ok()
+}
+
+/// Whether the app shows {ask} or has it waiting.
+fn is_asked(app: &App, ask: &AnswerKey) -> bool {
+    let waits = app.asks.waiting.iter().any(|demand| match demand {
+        Demand::Permission { ask: waiting, .. } => waiting == ask,
+        Demand::Question(question) => question.ask == *ask,
+        Demand::Window => false,
+    });
+    waits
+        || app.permission_prompt.answer_key().as_ref() == Some(ask)
+        || app
+            .question
+            .as_ref()
+            .is_some_and(|question| question.ask == *ask)
+        || app.pending_auth.contains(ask)
+}
+
+/// Has the agent stop waiting for {pending}, and waits until the app heard that. That reaches the
+/// session on a way of its own, beside its stream.
+fn give_up(app: &mut App, pending: PendingAnswer) {
+    let ask = shown_key(&pending);
+    drop(pending);
+    wait_for(
+        || {
+            deliver_news(app);
+            !is_asked(app, &ask)
+        },
+        "the app did not hear that the ask is over",
+    );
+}
+
 /// Lets the agent ask, over the session that the app follows.
 fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<Action> {
     let asks = app.fixture.asks.as_ref().unwrap();
@@ -2141,9 +2219,10 @@ fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<
     actions
 }
 
-/// Hands the app what its session has for it.
+/// Hands the app what its session has for it, all that happened there until now.
 fn deliver_news(app: &mut App) -> Vec<Action> {
     let session = app.queue.session().cloned().unwrap();
+    session.sync().recv_timeout(SETTLE_TIMEOUT).unwrap();
     let mut actions = Vec::new();
     loop {
         app.hear_all(&session, &mut actions);
@@ -2226,6 +2305,7 @@ fn ready_root_plan(app: &mut App, path: &str) {
     let root = selected_agent(app);
     commit_target_plan_path(app, &root, path, true);
     makima_agent::plan_state::set_written(&root, Path::new(path), true).unwrap();
+    app.hear_until_now();
     app.state.plan = PlanState::Ready(path.into());
     app.plan_form.on_plan_ready();
     app.read_asks();
@@ -2256,7 +2336,7 @@ fn commit_target_plan_path(app: &mut App, target: &AgentRef, path: &str, root: b
             })
             .unwrap();
     }
-    app.take_turn();
+    app.hear_until_now();
     if root {
         app.project_root_mode(&previous, &mode);
     }
@@ -2267,7 +2347,7 @@ fn commit_target_plan_path(app: &mut App, target: &AgentRef, path: &str, root: b
 fn focus_chat(app: &mut App, index: usize, target: &AgentRef) {
     app.active_chat = index;
     bind_actor_target(app, target.clone());
-    app.take_turn();
+    app.hear_until_now();
     app.sync_focused_queue();
     app.read_asks();
 }
@@ -2301,6 +2381,7 @@ fn stage_root_and_child_forms(app: &mut App) -> StagedForms {
     focus_chat(app, 1, &child);
     makima_agent::plan_state::set_written(&child, Path::new(PLAN_OPTIONS_CHILD_PATH), true)
         .unwrap();
+    app.hear_until_now();
     app.plan_form.on_plan_ready();
     app.read_asks();
     let child_stage = model_selection(None, Some(ThinkingConfig::Adaptive), Some(true));
@@ -2322,6 +2403,7 @@ fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
         set_root_mode(&mut app, Mode::Plan);
         commit_target_plan_path(&mut app, &root, PLAN_OPTIONS_PATH, true);
         makima_agent::plan_state::set_written(&root, Path::new(PLAN_OPTIONS_PATH), true).unwrap();
+        app.hear_until_now();
         app.state.plan = PlanState::Ready(PLAN_OPTIONS_PATH.into());
         app.plan_form.on_plan_ready();
     }
@@ -2351,6 +2433,7 @@ fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
                 true,
             )
             .unwrap();
+            app.hear_until_now();
             app.plan_form.on_plan_ready();
         }
         target
@@ -2362,7 +2445,7 @@ fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
         model_id(PLAN_OPTIONS_MODEL),
         model_id(PLAN_OPTIONS_OTHER),
     ])));
-    app.take_turn();
+    app.hear_until_now();
     (tmp, app, target)
 }
 
@@ -2394,6 +2477,7 @@ fn plan_app() -> App {
     let root = selected_agent(&app);
     commit_target_plan_path(&mut app, &root, "test-plan.md", true);
     makima_agent::plan_state::set_written(&root, Path::new("test-plan.md"), true).unwrap();
+    app.hear_until_now();
     app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
         call: "t1".into(),
@@ -2969,6 +3053,7 @@ fn spawn_input_child_under(
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
+    app.hear_until_now();
     (target, rx)
 }
 
@@ -3013,7 +3098,7 @@ fn close_input_child(app: &mut App, info: &SubagentInfo) {
     assert_eq!(target.id(), info.agent_id);
     follow_agents(app);
     target.close_subtree().unwrap();
-    app.take_turn();
+    app.hear_until_now();
 }
 
 const BELL_TOOL_NAME: &str = "bash";

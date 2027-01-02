@@ -9,6 +9,7 @@ use crate::{
     ActorBackend, AgentInput, BackendResult, TurnContext, WorkKind,
     actor::{ActorHistory, AdmissionPreparation, PreparedReadiness},
     agent::TurnSetup,
+    journal::{JournalMessage, SessionJournal},
     session::writer::{SessionWriter, StoredSession},
 };
 use makima_providers::provider::BoxFuture;
@@ -54,6 +55,25 @@ pub fn stored_records(store: &dyn Store, session: &StoredSession, skip: usize) -
         .skip(skip)
         .map(|record| serde_json::from_str(&record.payload).expect("stored record is JSON"))
         .collect()
+}
+
+/// Every record of {journal} as a client that subscribes now reads it.
+pub fn replayed_records(journal: &Arc<SessionJournal>) -> Vec<String> {
+    let mut records = Vec::new();
+    let mut keep = |message: JournalMessage| match message {
+        JournalMessage::Stored { record, .. } => records.push(record),
+        JournalMessage::Live(record) => {
+            records.push(serde_json::to_string(&*record).expect("a record encodes"));
+        }
+        JournalMessage::Start { .. }
+        | JournalMessage::CaughtUp(_)
+        | JournalMessage::Saved { .. } => {}
+    };
+    let mut live = smol::block_on(journal.subscribe(None, &(), &mut keep)).expect("subscribed");
+    while let Some(message) = live.try_next() {
+        keep(message);
+    }
+    records
 }
 
 /// Create a FIFO at {path}. rustix has no `mkfifoat` on Apple targets.

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crossterm::event::{Event, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind};
+use flume::RecvTimeoutError;
 use futures_lite::future::or;
 use makima_agent::actor::{ConfigChange, ConfigCommit};
 use makima_agent::config_change::ConfigChangeError;
@@ -27,6 +28,7 @@ use makima_agent::test_util::{ForbidStoreCalls, GateCall, GateStore, poll_until}
 use makima_commands::{BuiltinOperation, CommandError, HostRequest, HostResponse};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
+use makima_lua::test_support::worker_on;
 use makima_lua::{
     CommandEvent, CommandNews, CommandOutcome, ConfigureChange, OpenParams, OpenReason,
     OpenSession, RewindResult, SessionClient, SessionRequest, SessionServices, SessionSource,
@@ -224,6 +226,16 @@ impl EventLoop<'_> {
         self.own = same_worker(&self.ctx);
     }
 
+    /// Returns once every worker has what the loop and its tabs called on it so far, and each tab
+    /// has all that happened in its session by then.
+    pub(in crate::event_loop) fn settle_calls(&self) {
+        settle(&self.ctx.lua_event_handle);
+        for runtime in &self.sessions {
+            settle(&runtime.app.lua_event_handle);
+            catch_up(runtime);
+        }
+    }
+
     pub(in crate::event_loop) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
         self.sync_orchestration();
         match self.sessions[idx].submit_text(text)? {
@@ -261,6 +273,7 @@ pub(super) fn sync_preparer(
 /// so a test that mutates config without running a frame still sees what a
 /// running UI would.
 fn follow_config(runtime: &mut SessionRuntime) {
+    catch_up(runtime);
     runtime.app.hear_unshown();
     let _ = runtime.follow_config();
 }
@@ -513,9 +526,40 @@ pub(super) fn live_agent(event_loop: &EventLoop<'_>, idx: usize) -> Option<Agent
     runtime.live_agent(runtime.app.selected_agent_id())
 }
 
+/// Returns once the worker behind {port} has every call made on it so far, or is gone.
+pub(super) fn settle(port: &LuaPort) {
+    if let Some(synced) = port.sync() {
+        let answer = synced.recv_timeout(HANG_GUARD);
+        assert!(
+            answer != Err(RecvTimeoutError::Timeout),
+            "the worker never took the calls"
+        );
+    }
+}
+
+/// Returns once the client of {runtime} has all that happened in its session so far.
+pub(super) fn catch_up(runtime: &SessionRuntime) {
+    let answer = runtime.handles.events.sync().recv_timeout(HANG_GUARD);
+    assert!(
+        answer != Err(RecvTimeoutError::Timeout),
+        "the session never caught up"
+    );
+}
+
+/// The next notice that the worker of the focused tab tells, past whatever else it tells.
+pub(super) fn next_worker_notice(event_loop: &EventLoop<'_>) -> WorkerNotice {
+    let actions = &event_loop.sessions[event_loop.focused].ctx.worker.actions;
+    loop {
+        let told = actions.recv_timeout(PUMP_TIMEOUT);
+        if let UiAction::WorkerNotice(notice) = told.expect("the worker told no notice") {
+            return notice;
+        }
+    }
+}
+
 /// {ctx}'s sessions behind the plugin host of {events}.
 pub(super) fn port_on(ctx: &TabCtx, events: makima_lua::EventHandle) -> LuaPort {
-    LuaPort::direct_on(events, ctx.host().clone())
+    makima_lua::test_support::port_on(events, ctx.host().clone())
 }
 
 /// Limits the agents of session {idx} to {policy}.
@@ -579,9 +623,6 @@ pub(super) fn pump_until(
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
-        while let Some(notice) = event_loop.ctx.host().try_notice_for_test() {
-            event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(notice));
-        }
         follow_store(event_loop);
         let _ = event_loop.tick();
         drop(ui);
@@ -591,6 +632,13 @@ pub(super) fn pump_until(
         assert!(Instant::now() < deadline, "event processing timed out");
         std::thread::yield_now();
     }
+}
+
+/// A key waits for the worker's answer to a stop only for one turn.
+pub(super) fn stop_heard(event_loop: &EventLoop<'_>) -> bool {
+    let app = &event_loop.sessions[0].app;
+    app.selected_agent_id()
+        .is_none_or(|agent| !app.is_stopping(agent))
 }
 
 /// A pid no live process on this machine has.
@@ -795,9 +843,7 @@ pub(super) fn open_on(event_loop: &mut EventLoop<'_>, idx: usize, port: &LuaPort
     };
     let runtime = &mut event_loop.sessions[idx];
     port.serve_for_test(runtime.id().to_string(), session_source(runtime, services));
-    if let Some(taken) = port.sync() {
-        let _ = taken.recv();
-    }
+    settle(port);
     runtime.app.lua_event_handle = port.clone();
 }
 
@@ -1092,6 +1138,9 @@ pub(super) fn set_preparer(ctx: &TabCtx, prepare: ModelPreparer) {
 struct RuntimeHarness {
     _temp_dir: TempDir,
     _host: PluginHost,
+    /// The worker that the host's sessions began with. Once it goes, they end, also when the tabs
+    /// reach another one meanwhile.
+    _first_worker: LuaPort,
     ctx: Option<TabCtx>,
 }
 
@@ -1163,6 +1212,7 @@ impl RuntimeHarness {
                 catalog,
             )
         });
+        let (first_worker, told) = worker_on(host.event_handle(), sessions.clone());
         let ctx = TabCtx {
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
@@ -1173,10 +1223,10 @@ impl RuntimeHarness {
             bar_reader: host.bar_reader(),
             toast_reader: ToastReader::empty(),
             mcp_reader: McpReader::default(),
-            lua_event_handle: LuaPort::direct_on(host.event_handle(), sessions.clone()),
+            lua_event_handle: first_worker.clone(),
             command_runtime,
             trust_question: None,
-            worker: WorkerLink::unattached(flume::unbounded().1),
+            worker: WorkerLink::unattached(told),
             fixture: Some(WorkerFixture {
                 host: sessions,
                 preparer,
@@ -1185,6 +1235,7 @@ impl RuntimeHarness {
         Self {
             _temp_dir: temp_dir,
             _host: host,
+            _first_worker: first_worker,
             ctx: Some(ctx),
         }
     }
@@ -1205,7 +1256,10 @@ impl RuntimeHarness {
         change(&mut host);
         let events = host.events.clone();
         ctx.set_host(SessionHost::for_test(host));
-        ctx.lua_event_handle = LuaPort::direct_on(events, ctx.host().clone());
+        let (port, told) = worker_on(events, ctx.host().clone());
+        ctx.lua_event_handle = port.clone();
+        ctx.worker = WorkerLink::unattached(told);
+        self._first_worker = port;
     }
 
     /// Has the tabs reach the worker over the loopback, for as long as that
@@ -1285,6 +1339,7 @@ impl RuntimeHarness {
 
     fn persist_runtime(&self, runtime: &mut SessionRuntime) {
         runtime.app.persist_input();
+        catch_up(runtime);
         smol::block_on(runtime.manager_and_root().0.journal().flush()).unwrap();
     }
 

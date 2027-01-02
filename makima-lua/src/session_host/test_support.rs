@@ -15,7 +15,6 @@ use makima_commands::CommandRegistry;
 use makima_config::{PermissionsConfig, ProjectConfig, SessionDefaults, ToolOutputLines};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy, Timeouts};
-use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::session::{OpenedSession, StorageState};
 use makima_providers::{PreparedProvider, ProviderRegistry};
 use makima_storage::StateDir;
@@ -318,9 +317,5 @@ impl SessionHost {
 
     pub fn storage_for_test(&self) -> Arc<StorageState> {
         self.0.storage.load_full()
-    }
-
-    pub fn try_notice_for_test(&self) -> Option<WorkerNotice> {
-        self.0.notices.1.try_recv().ok()
     }
 }

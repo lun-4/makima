@@ -103,7 +103,9 @@ pub use session::{Following, Replayed, Replaying, SessionClient, WORKER_GONE};
 pub use session_call::CommandEvent;
 #[cfg(test)]
 use session_call::Prompt;
-use socket::{Dialer, Way, WireLimits, WorkerServer};
+#[cfg(debug_assertions)]
+pub use socket::Dial;
+use socket::{Dialer, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;
 pub use surface::{McpReader, Surfaces};
@@ -162,6 +164,12 @@ impl HostEnd {
 }
 
 impl HostEnd {
+    /// A host without surfaces, whose plugins are {events}.
+    #[cfg(debug_assertions)]
+    pub(crate) fn of_plugins(actions: flume::Receiver<UiAction>, events: EventHandle) -> Self {
+        Self::new(actions, &Surfaces::empty(), events)
+    }
+
     /// Has the worker open its sessions through {sessions}.
     pub fn with_sessions(mut self, sessions: SessionHost) -> Self {
         self.pushed.extend(pushed_by_host(&sessions));
@@ -235,28 +243,9 @@ impl Drop for Frontend {
 }
 
 impl Frontend {
-    /// Connects to the worker at {address}, and gets back to it when the
-    /// connection is lost. {name} is what other clients call this one. Returns
-    /// once the client has every surface as it is now, so the first frame
-    /// already shows them.
-    /// Once {gone} closes, the worker's process is over and nobody waits for it
-    /// to come back.
-    pub fn connect(
-        address: WorkerAddress,
-        name: &str,
-        gone: Option<flume::Receiver<Infallible>>,
-    ) -> io::Result<Self> {
-        Self::reach(Dialer {
-            way: Way::Address {
-                address,
-                name: name.to_owned(),
-            },
-            limits: WireLimits::default(),
-            gone,
-        })
-    }
-
-    /// Like [`Self::connect`], through {passage}. While the passage is closed,
+    /// Connects to a worker through {passage}, and gets back to it when the
+    /// connection is lost. Returns once the client has every surface as it is
+    /// now, so the first frame already shows them. While the passage is closed,
     /// every call that wants an answer fails at once. The worker is given up
     /// once {gone} closes meanwhile.
     pub fn through(
@@ -271,20 +260,28 @@ impl Frontend {
         gone: Option<flume::Receiver<Infallible>>,
         limits: WireLimits,
     ) -> io::Result<Self> {
-        Self::reach(Dialer {
-            way: Way::Passage(passage),
+        let dialer = Dialer {
+            passage,
             limits,
             gone,
-        })
-    }
-
-    fn reach(dialer: Dialer) -> io::Result<Self> {
+        };
         let worker = smol::block_on(dialer.dial()).map_err(io::Error::other)?;
         let (entered, ready) = Entrance::new();
         thread::Builder::new()
             .name(CLIENT_THREAD.into())
             .spawn(move || smol::block_on(entered.serve(worker, Some(dialer))))?;
         ready.frontend()
+    }
+
+    /// Through a [`Dial`] as {name}.
+    #[cfg(test)]
+    pub(crate) fn dial(
+        address: WorkerAddress,
+        name: &str,
+        gone: Option<flume::Receiver<Infallible>>,
+    ) -> io::Result<Self> {
+        let dial = Arc::new(Dial::new(address, name));
+        Self::through_within(dial, gone, WireLimits::default())
     }
 
     /// Serves {host} in this process, to this frontend alone and through memory:
@@ -511,8 +508,9 @@ impl Loopback {
         let (shared, sessions) = (host.events.clone(), host.sessions.clone());
         let (mut frontend, served) = if env::var_os(SOCKET_TESTS).is_some() {
             let worker = ServedWorker::start(host)?;
-            let address = worker.address().clone();
-            let frontend = Frontend::connect(address, LOOPBACK_NAME, None)?;
+            let dial = Dial::new(worker.address().clone(), LOOPBACK_NAME);
+            let gone = Some(worker.finished.clone());
+            let frontend = Frontend::through_within(Arc::new(dial), gone, WireLimits::default())?;
             (frontend, Some(worker))
         } else {
             (Frontend::beside(host, ())?, None)
