@@ -2638,6 +2638,7 @@ const look: {
       "strikethrough": true
     },
     "code_gutter": {
+      "bold": true,
       "fg": [
         232,
         176,
