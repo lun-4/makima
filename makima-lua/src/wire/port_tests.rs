@@ -18,6 +18,7 @@ use makima_protocol::method::{
     FILES_CANCEL, METHODS, Route, SCREEN, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, UNSUBSCRIBE,
     WIN_EVENT, WIN_RESYNC,
 };
+use makima_protocol::reference::InputSurface;
 use makima_protocol::rpc::Notification;
 use makima_providers::ModelReport;
 use serde_json::{Value, json};
@@ -334,6 +335,7 @@ fn completions_and_expansions_answer_the_caller() {
         else {
             panic!("expected a completion request");
         };
+        assert_eq!(ctx.surface, InputSurface::Question);
         let item = ItemSpec {
             label: ctx.models[0].to_string(),
             kind: ctx.mode,
@@ -342,11 +344,15 @@ fn completions_and_expansions_answer_the_caller() {
         };
         reply(vec![item]);
         for answer in [Ok(EXPANDED.to_owned()), Err(REFUSAL.to_owned())] {
-            let Ok(Request::ExpandReferences { text, reply }) = requests.recv_timeout(HANG_GUARD)
+            let Ok(Request::ExpandReferences {
+                text,
+                surface,
+                reply,
+            }) = requests.recv_timeout(HANG_GUARD)
             else {
                 panic!("expected an expansion request");
             };
-            assert_eq!(text, TEXT);
+            assert_eq!((text.as_str(), surface), (TEXT, InputSurface::Question));
             reply(answer);
         }
     });
@@ -354,6 +360,7 @@ fn completions_and_expansions_answer_the_caller() {
     let items = fixture.port.collect_completion_items(&CompletionCtx {
         mode: MODE.into(),
         models: vec![model.clone()],
+        surface: InputSurface::Question,
     });
     let items = items.unwrap();
     assert_eq!(items.len(), 1);
@@ -362,11 +369,14 @@ fn completions_and_expansions_answer_the_caller() {
     assert_eq!(items[0].insertion, TEXT);
     assert_eq!(items[0].description.as_deref(), Some(TITLE));
     assert_eq!(
-        fixture.port.expand_references(TEXT).as_deref(),
+        fixture
+            .port
+            .expand_references(TEXT, InputSurface::Question)
+            .as_deref(),
         Ok(EXPANDED)
     );
     assert_eq!(
-        fixture.port.expand_references(TEXT),
+        fixture.port.expand_references(TEXT, InputSurface::Question),
         Err(REFUSAL.to_owned().into())
     );
     host.join().unwrap();
@@ -434,7 +444,7 @@ fn an_open_request_fails_when_either_side_goes(gone: Gone) {
         .unwrap();
     let blocked = thread::spawn({
         let port = port.clone();
-        move || port.expand_references(TEXT)
+        move || port.expand_references(TEXT, InputSurface::Prompt)
     });
     let taken = [
         requests.recv_timeout(HANG_GUARD).unwrap(),
@@ -463,7 +473,11 @@ fn calls_fail_at_once_after_the_host_went() {
     drop(host);
     poll_until("the port noticed", || port.is_disconnected().then_some(()));
     assert!(!port.run_keybind_callback(KEYMAP, None));
-    assert_eq!(port.expand_references(TEXT).as_deref(), Ok(TEXT));
+    assert_eq!(
+        port.expand_references(TEXT, InputSurface::Prompt)
+            .as_deref(),
+        Ok(TEXT)
+    );
     assert!(
         port.collect_completion_items(&CompletionCtx::default())
             .unwrap()

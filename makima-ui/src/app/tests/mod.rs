@@ -538,12 +538,17 @@ pub(crate) fn test_app() -> App {
 
 /// The root's runner never starts, so queued work stays put for assertions.
 fn parked_root() -> AgentRef {
+    parked_root_with(root_config())
+}
+
+/// As [`parked_root`], with {config}.
+fn parked_root_with(config: EffectiveAgentConfig) -> AgentRef {
     let (start_tx, start_rx) = flume::bounded(1);
     smol::block_on(
         AgentManagerHandle::new(Default::default())
             .unwrap()
             .create_root_deferred_with_config(
-                Some(root_config()),
+                Some(config),
                 Vec::new(),
                 None,
                 |_| Ok::<_, String>(Box::new(ParkedBackend(start_tx)) as Box<dyn ActorBackend>),
@@ -2676,6 +2681,8 @@ fn converge_completion(app: &mut App) {
     wait_for(
         || {
             app.hear_lines();
+            // Items that came after the popup opened are offered here, as the event loop does.
+            app.take_late_answers();
             let _ = app.file_completion.tick();
             let _ = app.command_palette.poll_arguments();
             if reference {
@@ -2756,7 +2763,7 @@ fn seed_models(backend: &makima_lua::test_support::TestCompletionBackend, models
 /// starting a run.
 fn expand_for_test(app: &App, text: &str) -> String {
     app.lua_event_handle
-        .expand_references(text)
+        .expand_references(text, InputSurface::Prompt)
         .expect("expander rejected a recognized token")
 }
 

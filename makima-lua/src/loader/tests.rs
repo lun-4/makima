@@ -2133,7 +2133,12 @@ fn complete_plugin_replacement_is_transactional() {
             handle.collect_completion_items(&CompletionCtx::default())[0].label,
             "old"
         );
-        assert_eq!(handle.expand_references(OLD_REFERENCE).unwrap(), "<old:x>");
+        assert_eq!(
+            handle
+                .expand_references(OLD_REFERENCE, InputSurface::Prompt)
+                .unwrap(),
+            "<old:x>"
+        );
         handle.fire_autocmd("TransactionProbe", serde_json::json!({}));
         wait_for_commands(&host, "old callbacks did not fire", |snapshot| {
             snapshot.commands().iter().any(|c| {
@@ -2195,7 +2200,7 @@ fn complete_plugin_replacement_is_transactional() {
         );
         assert_eq!(
             host.event_handle()
-                .expand_references(OLD_REFERENCE)
+                .expand_references(OLD_REFERENCE, InputSurface::Prompt)
                 .unwrap(),
             OLD_REFERENCE
         );
@@ -2236,7 +2241,11 @@ fn options_and_completion_replacement_is_transactional() {
             .iter()
             .any(|s| s.name == "old")
     );
-    assert!(host.event_handle().expand_references(OLD_REFERENCE).is_ok());
+    assert!(
+        host.event_handle()
+            .expand_references(OLD_REFERENCE, InputSurface::Prompt)
+            .is_ok()
+    );
     host.load_source(
         "transaction",
         r#"
@@ -2253,7 +2262,7 @@ fn options_and_completion_replacement_is_transactional() {
     );
     assert!(
         host.event_handle()
-            .expand_references(OLD_REFERENCE)
+            .expand_references(OLD_REFERENCE, InputSurface::Prompt)
             .unwrap()
             .contains(OLD_REFERENCE)
     );
@@ -2275,7 +2284,12 @@ fn expansion_asks_the_lua_thread_only_for_references(text: &str, asks: bool) {
         }
     });
     let expected = if asks { LUA_ANSWER } else { text };
-    assert_eq!(handle.expand_references(text).unwrap(), expected);
+    assert_eq!(
+        handle
+            .expand_references(text, InputSurface::Prompt)
+            .unwrap(),
+        expected
+    );
 }
 
 /// The message is all that a user has to find the mistake, so it names files that

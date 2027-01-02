@@ -93,6 +93,6 @@ pub(super) use call::{
     appearance, click_rows, click_targets, clicked, clock_format, host_notice, label_request,
     wire_appearance, wire_click, wire_clock_format, wire_label, wire_notice,
 };
-pub(super) use line::{snapshot_line, wire_lines};
+pub(super) use line::{rendering, snapshot_line, wire_lines};
 pub(super) use view::{session_view, wire_agent_view, wire_session_view};
 pub(super) use window::{win_command, wire_event};

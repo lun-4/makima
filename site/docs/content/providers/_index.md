@@ -373,6 +373,39 @@ Requesty routes across many models with one key, including managed routing polic
 
 No curated models. The provider lists them once it is configured.
 
+### Fireworks Nexus
+
+- **Id**: `fireworks-nexus`
+- **Env vars**: `FIREWORKS_NEXUS_API_KEY`, `FIREWORKS_NEXUS_BASE_URL`
+- **API**: `https://api.fireworks.ai/inference/v1`
+- **Login**: `makima auth login fireworks-nexus` (API key)
+
+| Tier | Model | Pricing (in/out per 1M tokens) | Limits |
+|------|-------|-------------------------------|--------|
+| medium | **auto** (default) |  | 1048K ctx / 131K out |
+| medium | deepseek-v4p1-flash-1214 | $0.15 / $0.60 | 1048K ctx / 131K out |
+| medium | glm-5p3 | $1.40 / $4.40 | 1048K ctx / 131K out |
+| medium | minimax-m4 | $0.80 / $3.10 | 1048K ctx / 131K out |
+| strong | **kimi-k3p1-pro** (default) | $2.00 / $10.00 | 1048K ctx / 131K out |
+
+Fireworks Nexus serves open models and Nexus Auto (`auto`) through the Fireworks gateway. Create a key in [Nexus settings](https://nexus.fireworks.ai/settings/api-keys) and set `FIREWORKS_NEXUS_API_KEY`. Use short model ids such as `auto`, `glm-5p3`, `kimi-k3p1-pro`, or `deepseek-v4p1-flash-1214-ultrafast`; the live serverless listing supplies the plan's models and prices. Requires a Nexus plan (Pro, Max, Ultra, or Enterprise).
+
+### Command Code
+
+- **Id**: `commandcode`
+- **Env vars**: `COMMANDCODE_API_KEY`, `COMMAND_CODE_API_KEY`, `CMD_API_KEY`, `COMMANDCODE_BASE_URL`
+- **API**: `https://api.commandcode.ai/provider/v1`
+- **Login**: `makima auth login commandcode` (API key)
+
+| Tier | Model | Pricing (in/out per 1M tokens) | Limits |
+|------|-------|-------------------------------|--------|
+| weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 1000K ctx / 65K out |
+| medium | **deepseek/deepseek-v4.1-flash** (default) | $0.15 / $0.60 | 1000K ctx / 65K out |
+| strong | **claude-sonnet-5-6** (default) | $2.00 / $10.00 | 1000K ctx / 65K out |
+| strong | gpt-6.1-sol | $2.00 / $10.00 | 1050K ctx / 65K out |
+
+Command Code serves Anthropic models over the Messages API and other models over Chat Completions from one key. Create a Provider API key at [commandcode.ai/settings/keys](https://commandcode.ai/settings/keys) and set `COMMANDCODE_API_KEY` (or `COMMAND_CODE_API_KEY` or `CMD_API_KEY`). Models and prices come from the live `/provider/v1/models?view=client` catalog; the table above lists a few defaults. Requests carry a stable `CommandCode-Session-Id` header per conversation, as the API requires.
+
 ### Stencil (omp pass)
 
 - **Id**: `stencil`

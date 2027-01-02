@@ -116,6 +116,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::tool::DOCS,
         &api::completion::DOCS,
         &api::prompt::DOCS,
+        &api::renderer::DOCS,
         &api::perf::DOCS,
         &api::store::DOCS,
         &api::state::DOCS,

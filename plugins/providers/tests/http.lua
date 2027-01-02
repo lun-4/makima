@@ -56,6 +56,15 @@ for _, c in ipairs(API_KEYS_CASES) do
   end)
 end
 
+t.case("api_keys_accepts_env_name_list", function()
+  t.with_env({ SECOND_KEY = "second" }, function()
+    local keys, source, name = http.api_keys(t.provider_ctx({}), {}, { "FIRST_KEY", "SECOND_KEY" })
+    t.same(keys, { "second" })
+    t.eq(source, "env")
+    t.eq(name, "SECOND_KEY")
+  end)
+end)
+
 t.case("key_pool_rotates", function()
   local pool = http.key_pool({ "a", "b" })
   t.eq(pool.count, 2)

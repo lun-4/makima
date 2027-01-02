@@ -27,6 +27,7 @@ use super::{
     calls::Calls,
     items::{Items, tests::Screen},
     journal::{Journal, Piece},
+    looks::Looks,
     transcript::Transcript,
 };
 use crate::{
@@ -433,7 +434,7 @@ fn a_screen_that_is_told_in_steps_has_everything() {
         let (mut items, mut screen) = (Items::default(), Screen::default());
         let mut step = |items: &mut Items, journal: &Journal, calls: &mut Calls| {
             let mut parts = Vec::new();
-            items.show(journal, calls, &mut parts);
+            items.show(journal, calls, &mut Looks::default(), &mut parts);
             let came = screen.draw(parts);
             (came, screen.0.clone())
         };

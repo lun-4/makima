@@ -247,6 +247,7 @@ impl LuaRuntime {
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
         lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
+        lua.set_app_data(crate::api::renderer::Renderers::default());
         lua.set_app_data(BarStore::new(bar_writer));
         lua.set_app_data(ToastStore::new(toast_writer));
         lua.set_app_data(Arc::clone(&registry));

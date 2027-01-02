@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::api::completion::add_completion_fns;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
 use crate::api::registry::PluginRegistrations;
+use crate::api::renderer::add_renderer_fns;
 use crate::api::session_option::add_session_option_fn;
 use crate::api::util::command::PendingCommandMap;
 use crate::api::util::ctx::LuaCtx;
@@ -821,6 +822,12 @@ pub(crate) fn create_api_table(
         lua,
         registrations.templates.clone(),
         Arc::clone(&plugin),
+    )?;
+    add_renderer_fns(
+        &t,
+        lua,
+        Arc::clone(&plugin),
+        registrations.renderers.clone(),
     )?;
     add_session_option_fn(&t, lua, registrations.session_options.clone())?;
     run_command__register(&t, lua)?;

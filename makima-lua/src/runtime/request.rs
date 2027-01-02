@@ -6,6 +6,7 @@ use super::{HookRun, LoadResult, PreToolHookRun};
 use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::renderer::RenderedToken;
 use crate::api::tool::ToolCallReply;
 use crate::api::top::HostNotice;
 use crate::api::ui::Screens;
@@ -32,6 +33,7 @@ use makima_config::RawConfig;
 use makima_domain::Timeouts;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_protocol::hello::ClientId;
+use makima_protocol::reference::{InputSurface, IntentToken};
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 #[cfg(debug_assertions)]
@@ -295,7 +297,13 @@ pub(crate) enum Request {
     CommandArgumentLifecycle(CoalescedWork<CommandArgumentLifecycleRequest>),
     ExpandReferences {
         text: String,
+        surface: InputSurface,
         reply: Reply<Result<String, String>>,
+    },
+    /// One for each token, in its order: `None` draws it as it is.
+    RenderReferences {
+        tokens: Vec<IntentToken>,
+        reply: Reply<Vec<Option<RenderedToken>>>,
     },
     SetSessionOption {
         coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
@@ -328,7 +336,8 @@ impl Request {
             | Self::ProviderUsageChanged { .. }
             | Self::RunKeybindCallback { .. }
             | Self::PickerEvent { .. }
-            | Self::MessageLabel { .. } => Lane::Priority,
+            | Self::MessageLabel { .. }
+            | Self::RenderReferences { .. } => Lane::Priority,
             _ => Lane::Normal,
         }
     }

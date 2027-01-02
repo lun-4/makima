@@ -28,6 +28,7 @@ pub(crate) mod process;
 pub(crate) mod prompt;
 pub(crate) mod provider;
 pub(crate) mod registry;
+pub(crate) mod renderer;
 pub(crate) mod session;
 pub(crate) mod session_option;
 pub(crate) mod slot;

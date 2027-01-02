@@ -110,9 +110,10 @@ use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, Approved, AskAnswer, AskNews, Asked, AskedFor, BarReader,
     BarSnapshot, Bound, BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FrontendAnswer,
-    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
-    NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry, ToastEvent,
-    ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView, activation,
+    FrontendRequest, HintReader, HintSnapshot, InputState, InputSurface, ItemSpec, KeymapReader,
+    LuaPort, NoticeLevel, PlanChange, PlanContent, ShownConfig, StateSetParams, ToastEntry,
+    ToastEvent, ToastReader, ToastScope, ToastSnapshot, TurnStatus, Unanswered, WinView,
+    activation,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -302,6 +303,14 @@ pub(crate) struct OpenQuestion {
     form: QuestionForm,
 }
 
+/// A text field where the `@` popup completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AtField {
+    Input,
+    /// The own answer or the feedback in the question form.
+    Question,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ModelPickerPurpose {
     #[default]
@@ -379,6 +388,8 @@ pub struct App {
     pub(super) last_esc: Option<Instant>,
     /// The `@`-labels asked for after a paste or a recall, in the context they were asked in.
     asked_at_ref_labels: Option<(CompletionCtx, flume::Receiver<Vec<ItemSpec>>)>,
+    /// The field that the `@` popup completes in.
+    completing: AtField,
     asks: Asks,
     /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
@@ -545,6 +556,7 @@ impl App {
             clipboard: ClipboardState::new(),
             last_esc: None,
             asked_at_ref_labels: None,
+            completing: AtField::Input,
             asks: Asks::default(),
             pending_bell: false,
             reset: Reset::None,
@@ -1273,6 +1285,7 @@ impl App {
             ClickTarget::Question => {
                 if self.takes_click_on(Kind::Question) {
                     self.act_on_question(|form| form.click(pos));
+                    self.sync_question_completion();
                 }
                 vec![]
             }
@@ -1781,7 +1794,13 @@ impl App {
                 return Some(vec![]);
             }
             Front::Question if self.question.is_some() => {
+                let completes = self.completing == AtField::Question;
+                if completes && self.file_completion.is_active() && self.handle_completion_key(key)
+                {
+                    return Some(vec![]);
+                }
                 self.act_on_question(|form| form.handle_key(key));
+                self.sync_question_completion();
                 return Some(vec![]);
             }
             Front::Question if self.screen.floats.handle_key(key) => return Some(vec![]),
@@ -2513,12 +2532,59 @@ impl App {
         self.input_box.at_ref_labels = items.iter().map(|i| i.label.clone()).collect();
     }
 
-    /// The context completion sources receive: the current mode id and the
-    /// models listed now.
+    /// The context completion sources receive for the input box: the current
+    /// mode id and the models listed now.
     pub(crate) fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
             models: self.models.ids(),
+            surface: InputSurface::Prompt,
+        }
+    }
+
+    /// Where the user types now: in the question form's field while it has
+    /// the keys, and else in the input box.
+    fn at_field(&self) -> AtField {
+        let types_in_form = self.front() == Front::Question
+            && self
+                .question
+                .as_ref()
+                .is_some_and(|question| question.form.is_editing());
+        if types_in_form {
+            AtField::Question
+        } else {
+            AtField::Input
+        }
+    }
+
+    /// The range of the `@` token at the caret of {field}, and what it asks for.
+    fn at_token(&self, field: AtField) -> Option<((usize, usize), String)> {
+        let buf = match field {
+            AtField::Input => &self.input_box.buffer,
+            AtField::Question => self.question.as_ref()?.form.typing()?,
+        };
+        let line = buf.line(buf.y());
+        let range = at_token_range(line, buf.x())?;
+        Some((range, at_token_query(line, buf.x()).unwrap_or_default()))
+    }
+
+    /// The popup goes with the field that it completes in. Gives whether it closed.
+    pub(super) fn close_stale_completion(&mut self) -> bool {
+        let field = self.at_field();
+        let is_stale = self.completing != field || (field == AtField::Input && self.form_active());
+        let closes = is_stale && self.file_completion.is_active();
+        if closes {
+            self.file_completion.close();
+        }
+        closes
+    }
+
+    /// After the question form changed: the popup follows its field, and goes with it.
+    fn sync_question_completion(&mut self) {
+        if self.at_field() == AtField::Question {
+            self.sync_file_completion();
+        } else if self.completing == AtField::Question {
+            self.file_completion.close();
         }
     }
 
@@ -2594,34 +2660,45 @@ impl App {
 
     fn sync_file_completion(&mut self) {
         let cwd = self.focused_cwd().to_string_lossy().into_owned();
-        if self.typed_path_completion_context().is_some() {
+        let field = self.at_field();
+        let is_input = field == AtField::Input;
+        if is_input && self.typed_path_completion_context().is_some() {
             self.file_completion.close();
             return;
         }
-        let buf = &self.input_box.buffer;
-        let Some(range) = at_token_range(&buf.lines()[buf.y()], buf.x()) else {
+        let Some((range, query)) = self.at_token(field) else {
             self.file_completion.close();
             return;
         };
-        if self.command_palette.is_active() || self.any_overlay_open() {
+        if is_input && (self.command_palette.is_active() || self.any_overlay_open()) {
             self.file_completion.close();
             return;
         }
-        let query = at_token_query(&buf.lines()[buf.y()], buf.x()).unwrap_or_default();
         self.file_completion.set_token_byte_range(range);
-        if self.file_completion.is_active() && !self.file_completion.needs_reopen(&cwd) {
+        if self.file_completion.is_active()
+            && self.completing == field
+            && !self.file_completion.needs_reopen(&cwd)
+        {
             self.file_completion.sync_query(&query);
             return;
         }
-        let items = self
-            .lua_event_handle
-            .collect_completion_items(&self.completion_ctx());
+        self.completing = field;
+        let ctx = CompletionCtx {
+            surface: match field {
+                AtField::Input => InputSurface::Prompt,
+                AtField::Question => InputSurface::Question,
+            },
+            ..self.completion_ctx()
+        };
+        let items = self.lua_event_handle.collect_completion_items(&ctx);
         let items = match items {
             // Files are offered meanwhile, and the rest once it is known.
             Err(late @ Unanswered::Late(_)) => {
-                self.once_answered(Err(late), |app, items| {
-                    app.store_at_ref_labels(items.as_deref().unwrap_or_default());
-                    if app.file_completion.is_active() {
+                self.once_answered(Err(late), move |app, items| {
+                    if is_input {
+                        app.store_at_ref_labels(items.as_deref().unwrap_or_default());
+                    }
+                    if app.file_completion.is_active() && app.completing == field {
                         app.offer_completions(items.unwrap_or_default());
                     }
                 });
@@ -2629,19 +2706,18 @@ impl App {
             }
             items => items.unwrap_or_default(),
         };
-        self.store_at_ref_labels(&items);
+        if is_input {
+            self.store_at_ref_labels(&items);
+        }
         self.file_completion.open(&cwd, items, &query, range);
     }
 
     /// Opens the popup again for what is typed by now, with {items} too.
     fn offer_completions(&mut self, items: Vec<ItemSpec>) {
         let cwd = self.focused_cwd().to_string_lossy().into_owned();
-        let buf = &self.input_box.buffer;
-        let line = &buf.lines()[buf.y()];
-        let Some(range) = at_token_range(line, buf.x()) else {
+        let Some((range, query)) = self.at_token(self.completing) else {
             return;
         };
-        let query = at_token_query(line, buf.x()).unwrap_or_default();
         self.file_completion.open(&cwd, items, &query, range);
     }
 
@@ -2660,10 +2736,24 @@ impl App {
         self.apply_completion_replacement(item.replacement(), close);
     }
 
+    /// Replaces the token that the popup completes, if the caret is still on it.
     fn apply_completion_replacement(&mut self, replacement: String, close: bool) {
-        let (start, end) = self.file_completion.token_byte_range();
-        if close {
+        let range = self.file_completion.token_byte_range();
+        let is_current = self
+            .at_token(self.completing)
+            .is_some_and(|(current, _)| current == range);
+        if close || !is_current {
             self.file_completion.close();
+        }
+        if !is_current {
+            return;
+        }
+        let (start, end) = range;
+        if self.completing == AtField::Question {
+            if let Some(question) = &mut self.question {
+                question.form.replace_typed(start, end, &replacement);
+            }
+            return;
         }
         self.input_box.buffer.edit(EditKind::Single, |buf| {
             buf.replace_range_on_current_line(start, end, &replacement)
@@ -3909,6 +3999,7 @@ impl App {
                         self.screen.floats.handle_paste(text);
                     }
                 }
+                self.sync_question_completion();
                 return;
             }
             Front::Window => {

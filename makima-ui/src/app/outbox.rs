@@ -7,6 +7,7 @@
 //! says to it, then its event. The app goes on with it up to the next that is [for the event
 //! loop](ForLoop), so nothing overtakes anything, whether it was heard in the loop or while a key was handled.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::iter;
@@ -389,6 +390,11 @@ impl Outbox {
 
     pub(crate) fn saved(&self) -> SavedSession<'_> {
         SavedSession::of(&self.session)
+    }
+
+    /// {text} with the text that plugins draw for each intent token in it, as far as it is known.
+    pub(crate) fn plain<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        self.session.plain(text)
     }
 
     /// Those that the model of {agent} made, or of the main one, the newest first.

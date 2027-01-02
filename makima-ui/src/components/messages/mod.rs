@@ -1,4 +1,5 @@
 mod mark;
+mod references;
 mod render;
 mod rows;
 mod segment;
@@ -31,6 +32,7 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
 use crate::update::LatestVersion;
+use makima_client::view::Reference;
 use makima_config::{DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
 use makima_storage::version;
 use ratatui_image::picker::Picker;
@@ -366,6 +368,14 @@ impl MessagesPanel {
     pub fn set_label(&mut self, index: usize, label: Option<Arc<str>>) {
         if let Some(msg) = self.messages.get_mut(index) {
             msg.label = label;
+            self.cache.mark_stale(index);
+        }
+    }
+
+    /// How plugins draw the intent tokens in the message at {index}.
+    pub fn set_references(&mut self, index: usize, references: Vec<Reference>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.references = references;
             self.cache.mark_stale(index);
         }
     }
@@ -2311,7 +2321,7 @@ impl MessagesPanel {
                     let prefix = message_prefix(msg, &thinking_style()).to_owned();
                     self.build_cached_thinking_indicator(&msg.text, &prefix, width)
                 } else {
-                    build_message_lines(msg, width)
+                    build_message_lines(msg, width, mark::chip_end(self.powerline_arrows))
                 };
                 let images: Vec<_> = message_images(msg).collect();
                 if let Some(seg) = self.cache.get_mut(index) {
@@ -2702,7 +2712,8 @@ fn message_prefix<'a>(msg: &'a DisplayMessage, style: &'a RoleStyle) -> &'a str 
 /// its own: its indicator is drawn from the same prefix.
 fn message_search_text(msg: &DisplayMessage) -> String {
     let style = message_style(&msg.role);
-    format!("{}{}", message_prefix(msg, &style), msg.text)
+    let text = makima_client::plain(&msg.text, &msg.references);
+    format!("{}{text}", message_prefix(msg, &style))
 }
 
 fn is_image_only(msg: &DisplayMessage) -> bool {
@@ -2780,10 +2791,18 @@ fn logical_line_count(text: &str) -> usize {
 /// given width. Shared by `rebuild_line_cache` (new messages) and
 /// `reflow_text_segment` (stale-on-resize messages) so both paths produce
 /// identical segments.
-fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
+fn build_message_lines(
+    msg: &DisplayMessage,
+    width: u16,
+    chip_end: &'static str,
+) -> Vec<Line<'static>> {
     let style = message_style(&msg.role);
     let prefix = message_prefix(msg, &style);
     let text = visible_message_text(msg);
+    let marked = (msg.role == DisplayRole::User)
+        .then(|| references::stand_ins(text, &msg.references, chip_end))
+        .flatten();
+    let text = marked.as_ref().map_or(text, |(marked, _)| marked.as_str());
     let is_child_result = msg.result_preview.is_some() && msg.role == DisplayRole::Done;
     let mut lines = if is_child_result {
         child_result_lines(text, msg.result_agent)
@@ -2799,6 +2818,9 @@ fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
     } else {
         plain_lines(text, prefix, style.text_style, style.prefix_style)
     };
+    if let Some((_, drawn)) = &marked {
+        references::put_back(&mut lines, drawn);
+    }
     if msg.agent_link.is_some() {
         for line in &mut lines {
             line.style = line.style.add_modifier(AGENT_LINK);

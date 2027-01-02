@@ -17,11 +17,13 @@ use makima_protocol::key::{KeymapPress, KeymapTarget};
 use makima_protocol::method::{
     APPEARANCE, AUTOCMD, BAR_CLICK, CHAT_CLOSED, CLOCK_FORMAT, KEYMAP_PRESS, MCP_TOGGLE,
     MESSAGE_LABEL, MODELS_REFRESH, NOTIFY, PICKER_EVENT, REFERENCES_EXPAND, REFERENCES_LIST,
-    RequestMethod, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_NOTIFY, SESSION_RESTORED, SYNC,
-    TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS, read,
+    REFERENCES_RENDER, RequestMethod, SESSION_ACTIVATE, SESSION_CLOSED, SESSION_NOTIFY,
+    SESSION_RESTORED, SYNC, TOAST_EVENT, TOOL_BODY, TOOL_CLICK, VERSION, VIEWS, read,
 };
 use makima_protocol::plan::PlanEditParams;
-use makima_protocol::reference::{EXPANSION_REFUSED_CODE, Expansion, ReferenceList};
+use makima_protocol::reference::{
+    EXPANSION_REFUSED_CODE, ExpandParams, Expansion, ReferenceList, Renderings,
+};
 use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, INVALID_PARAMS, Notification, RpcError};
 use makima_protocol::session::SessionNotify;
 use makima_protocol::status::{BarClick, ToastEventParams};
@@ -32,7 +34,9 @@ use makima_providers::ProviderRegistry;
 use serde_json::{Value, from_value, to_value};
 
 use super::branches::Branches;
-use super::convert::{appearance, click_rows, clicked, clock_format, host_notice, label_request};
+use super::convert::{
+    appearance, click_rows, clicked, clock_format, host_notice, label_request, rendering,
+};
 use super::host::value;
 use super::views::{OwnFacts, ViewPublisher, decode_views};
 use crate::EventHandle;
@@ -495,9 +499,20 @@ pub(super) fn answer_request(
                 }),
             });
         }
+        REFERENCES_RENDER => {
+            host.post(Request::RenderReferences {
+                tokens: read::<REFERENCES_RENDER>(params)?.tokens,
+                reply: Box::new(|rendered| {
+                    let renderings = rendered.into_iter().map(|it| it.map(rendering)).collect();
+                    answer(value::<REFERENCES_RENDER>(Renderings { renderings }));
+                }),
+            });
+        }
         REFERENCES_EXPAND => {
+            let ExpandParams { text, surface } = read::<REFERENCES_EXPAND>(params)?;
             host.post(Request::ExpandReferences {
-                text: read::<REFERENCES_EXPAND>(params)?.text,
+                text,
+                surface,
                 reply: Box::new(|expanded| {
                     answer(match expanded {
                         Ok(text) => value::<REFERENCES_EXPAND>(Expansion { text }),

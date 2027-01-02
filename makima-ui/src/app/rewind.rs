@@ -118,7 +118,12 @@ impl App {
         let Some(desk) = self.desk().cloned() else {
             return;
         };
-        let entries = rewind_entries(&offer.targets);
+        let mut entries = rewind_entries(&offer.targets);
+        if let Some(outbox) = &self.queue.outbox {
+            for entry in &mut entries {
+                entry.label = outbox.plain(&entry.label).into_owned();
+            }
+        }
         self.rewind_offer = Some(OpenRewind {
             offer,
             desk,

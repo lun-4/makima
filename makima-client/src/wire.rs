@@ -1679,6 +1679,7 @@ tagged! {
         "notice" => Notice { text: String, level: String },
         "set_window_title" => Title { title: Raw },
         "message_label_changed" => NamesChanged { label: String },
+        "renderers_changed" => LooksChanged,
         "builtin" => Builtin { asker: Option<Asker>, action: String, anchor: Option<u32> },
         "focus_agent" => Focus { agent: String },
         "win_rest_view" => Scroll { scroll_top: Raw },
@@ -1700,6 +1701,38 @@ tagged! {
         "session" => Session { request: SessionsAsk },
         "recall_prompt" => Recall { id: u64, listed: Vec<HistoryEntry> },
         "prompt_removed" => PromptRemoved { id: u64 },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::reference::Renderings`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Renderings {
+        pub(crate) renderings: Vec<Option<Rendering>>,
+    }
+}
+
+/// Of `makima_protocol::reference::Rendering`: its text, and all of it as the worker wrote it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Rendering {
+    pub(crate) text: String,
+    pub(crate) look: Raw,
+}
+
+record! {
+    struct RenderingText {
+        text: String,
+    }
+}
+
+impl<'json> FromJson<'json> for Rendering {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        let RenderingText { text } = from_str(raw.text())?;
+        Ok(Self {
+            text,
+            look: raw.into(),
+        })
     }
 }
 

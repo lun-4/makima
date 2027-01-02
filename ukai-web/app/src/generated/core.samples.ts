@@ -151,7 +151,7 @@ export const effects: Effect[] = [
   {"show":[{"thread":{"thread":"1","part":{"agents":{"agents":[{"id":"1","name":"1"}],"shown":"1"}}}}]},
   {"show":[{"contact":{"connected":{"machine":"1","is_direct":true}}}]},
   {"show":[{"threads":[{"id":"1","machine":"1","project":null,"title":"1","cwd":"1","updated_at":1,"state":"working","is_online":true,"is_read_only":true,"jobs":1}]}]},
-  {"show":[{"thread":{"thread":"1","part":{"items":{"total":1,"at":1,"items":[{"user":{"text":"1","pictures":1}}]}}}}]},
+  {"show":[{"thread":{"thread":"1","part":{"items":{"total":1,"at":1,"items":[{"user":{"text":"1","pictures":1,"references":[{"start":1,"end":1,"text":"1","look":1}]}}]}}}}]},
   {"show":[{"contact":{"lost":{"since":1,"reason":"1"}}}]},
   {"show":[{"threads":[{"id":"1","machine":"1","project":"1","title":"1","cwd":"1","updated_at":1,"state":"waits_for_permission","is_online":true,"is_read_only":true,"jobs":1}]}]},
   {"show":[{"new_thread":{"field":{"revision":1,"text":"1","caret":1},"choices":[{"label":"1","detail":"1"}],"project":"1","machine":"1","is_machine_chosen":true,"machines":[{"machine":"1","name":"1","placement":{"will_copy":{"bytes":1}}}],"model":"1","models":[{"id":"1","provider":"1"}],"warnings":["1"],"problem":"1","is_starting":true,"question":{"choose_source":{"reason":"1","copies":[{"machine":"1","path":"1","from":"1","copied_at":1,"is_made_by_ukai":true}]}}}}]},

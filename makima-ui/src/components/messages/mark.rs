@@ -25,6 +25,37 @@ const PLAIN_ARROW: &str = ">";
 /// further, and its label is hard to read.
 const PULSE_DEPTH: f32 = 0.35;
 
+/// What closes a chip.
+pub(super) fn chip_end(powerline_arrows: bool) -> &'static str {
+    if powerline_arrows {
+        POWERLINE_ARROW
+    } else {
+        PLAIN_ARROW
+    }
+}
+
+/// A chip of {parts}, each its text on its fill. With the powerline arrow the fills meet; with the
+/// plain one a `>` stands between them. {chip_end} closes it.
+pub(super) fn chip_spans(
+    parts: impl IntoIterator<Item = (String, Color)>,
+    chip_end: &'static str,
+) -> Vec<Span<'static>> {
+    let on_fill = |fill: Color| Style::new().fg(theme::current().background).bg(fill);
+    let mut spans = Vec::new();
+    let mut last: Option<Color> = None;
+    for (text, fill) in parts {
+        if let Some(before) = last
+            && chip_end == PLAIN_ARROW
+        {
+            spans.push(Span::styled(chip_end, Style::new().fg(before).bg(fill)));
+        }
+        spans.push(Span::styled(text, on_fill(fill).bold()));
+        last = Some(fill);
+    }
+    spans.extend(last.map(|fill| Span::styled(chip_end, Style::new().fg(fill))));
+    spans
+}
+
 /// The part of `area` that holds text, right of the gutter.
 pub(super) fn content_area(area: Rect) -> Rect {
     Rect {
@@ -47,11 +78,7 @@ impl Marks {
         Self {
             spinner: spinner_frame(elapsed_ms),
             chip_dim: pulse(elapsed_ms) * PULSE_DEPTH,
-            chip_end: if powerline_arrows {
-                POWERLINE_ARROW
-            } else {
-                PLAIN_ARROW
-            },
+            chip_end: chip_end(powerline_arrows),
         }
     }
 
@@ -124,14 +151,9 @@ impl Mark {
         else {
             return;
         };
-        line.spans.splice(
-            ..1,
-            [
-                Span::styled(label, self.chip_style().bold()),
-                Span::styled(chip_end, Style::new().fg(self.color)),
-                Span::raw(" "),
-            ],
-        );
+        let mut chip = chip_spans([(label, self.color)], chip_end);
+        chip.push(Span::raw(" "));
+        line.spans.splice(..1, chip);
     }
 
     /// Swaps the colors itself: selections and search jumps highlight with

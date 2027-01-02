@@ -3,7 +3,8 @@
 -- and auth status. `M.provider(def)` returns a `register_provider` spec.
 --
 -- {def} fields:
---   `id`, `display_name`, `env` (API key variable), `base_url` (default).
+--   `id`, `display_name`, `env` (API key variable, or a list of them where the
+--   first that is set wins), `base_url` (default).
 --   `plans`: optional `{ id, label, base_url?, model?, login_url? }` list,
 --   chosen at login and stored as `plan` in `providers.toml`.
 --   `login_url`, `model`: the key page and default model id after login.
@@ -358,13 +359,13 @@ end
 -- Where the key comes from: `env`, `saved`, `configured` or `missing`.
 function M.auth_status(def)
   return function(ctx, config)
-    local keys, source = http.api_keys(ctx, config, def.env)
+    local keys, source, env_name = http.api_keys(ctx, config, def.env)
     if not keys then
       return { state = "missing" }
     end
     local details = {}
     if source == "env" then
-      details[#details + 1] = "via " .. (config.api_key_env or def.env)
+      details[#details + 1] = "via " .. env_name
     elseif source == "saved" then
       details[#details + 1] = "key: " .. mask(keys[1])
     end
@@ -378,7 +379,16 @@ end
 -- The providers reference page entry: the key and base URL variables, the
 -- default base URL and `def.notes`.
 function M.docs(def)
-  return { env = { def.env, M.base_url_env(def) }, endpoint = def.base_url, notes = def.notes }
+  local env = {}
+  if type(def.env) == "table" then
+    for _, name in ipairs(def.env) do
+      env[#env + 1] = name
+    end
+  else
+    env[1] = def.env
+  end
+  env[#env + 1] = M.base_url_env(def)
+  return { env = env, endpoint = def.base_url, notes = def.notes }
 end
 
 function M.provider(def)

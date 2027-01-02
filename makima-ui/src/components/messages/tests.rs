@@ -29,7 +29,7 @@ use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD};
 use makima_lua::{PluginHost, RestoreItem, SessionSource};
 use makima_providers::{ContentBlock, Message, Role};
 use ratatui::backend::TestBackend;
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -1624,7 +1624,7 @@ fn child_result_uses_distinct_styles_and_separate_action() {
     let agent = AgentId::generate();
     let text = "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS + 1);
     let notice = format_child_result_notice("reviewer", &text, &[], Some(agent));
-    let lines = build_message_lines(&notice, 80);
+    let lines = build_message_lines(&notice, 80, mark::chip_end(false));
     let theme = theme::current();
     assert_eq!(lines[0].spans[0].style, theme.accent);
     assert_eq!(lines[2].spans[0].style, theme.assistant);
@@ -3556,6 +3556,7 @@ fn wrapped_rows_stay_clear_of_the_gutter() {
     panel.add(Item::User {
         text: LONG.into(),
         pictures: 0,
+        references: Vec::new(),
     });
     panel.add(failure(LONG.into()));
     panel.tool_start(ToolStartEvent {
@@ -3686,4 +3687,65 @@ fn what_is_above_a_change_is_not_laid_out_again() {
     panel.rewrite(1, Vec::new());
     anew.rewrite(0, rows(&["one"]));
     assert_eq!(shown(&mut panel), shown(&mut anew));
+}
+
+/// A token that a plugin draws shows as its spans once the session knows them. One without a
+/// rendering stays as it is. Search and copying find the text that stands in for the token.
+#[test]
+fn intent_tokens_show_as_their_plugins_draw_them() {
+    const SAID: &str = "<skill:rev> and <x:y>";
+    const PLAIN: &str = "@skill:rev";
+    const SHOWN_PLAIN: &str = "@skill:rev and <x:y>";
+    let mut panel = Shown::of(MessagesPanel::new(
+        UiConfig {
+            copy_markdown: true,
+            ..UiConfig::default()
+        },
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    ));
+    let said = |references| Item::User {
+        text: SAID.into(),
+        pictures: 0,
+        references,
+    };
+    panel.add(said(Vec::new()));
+    assert!(buffer_text(&render(&mut panel, 80, 4)).contains("<x:y>"));
+    let look = json!({ "text": PLAIN, "chip": true,
+        "spans": [{ "text": "skill", "style": { "named": "keyword" } }, { "text": "rev" }] });
+    let reference = from_value(json!({ "start": 0, "end": 11, "text": PLAIN, "look": look }));
+    panel.items[0] = said(vec![reference.unwrap()]);
+    panel.show(0);
+    let shown = buffer_text(&render(&mut panel, 80, 4));
+    assert!(
+        shown.contains(" skill ") && shown.contains(" rev "),
+        "{shown}"
+    );
+    assert!(!shown.contains("<skill:rev>"), "{shown}");
+    assert!(shown.contains(" and <x:y>"), "{shown}");
+    assert!(line_text(&panel, 0).ends_with(SHOWN_PLAIN));
+    let texts = panel.search_texts();
+    assert!(texts.iter().any(|(_, text)| text.ends_with(SHOWN_PLAIN)));
+}
+
+/// Only what a plugin draws makes a copy take the whole message: a token that nobody draws, as
+/// in code, leaves the copy to what was selected.
+#[test]
+fn a_message_of_the_user_with_a_token_nobody_draws_copies_what_is_selected() {
+    let mut panel = Shown::of(MessagesPanel::new(
+        UiConfig {
+            copy_markdown: true,
+            ..UiConfig::default()
+        },
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    ));
+    panel.add(Item::User {
+        text: "first line\nsecond Vec<std::string::String> line".into(),
+        pictures: 0,
+        references: Vec::new(),
+    });
+    render(&mut panel, 80, 4);
+    let copied = line_text(&panel, 0);
+    assert!(copied.ends_with("first line"), "{copied}");
 }

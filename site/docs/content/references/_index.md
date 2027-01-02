@@ -70,13 +70,19 @@ A `<model:spec>` reference without a subagent has no effect. The `/model` comman
 
 `@skill:` (short `@s:`) lists skills from the `skill` plugin's completion source. Submitting `@skill:pdf @skill:csv summarize this` becomes `<skill:pdf> <skill:csv> summarize this`, telling the agent to load `pdf` and `csv` via the `skill` tool before answering. Skills named next to a subagent go into the subagent's task. See [Skills](/docs/skills/) for how skills work.
 
+## Where references work
+
+References work in the input box and in the form of the `question` tool, when you type an answer of your own or feedback. The model gets your answer with its references replaced, while the card keeps what you typed. Skills and subagents stay in the input box: in an answer, `@skill:pdf` is sent as you typed it. Models work in both places.
+
+The popup in the question form is only in Makima's own terminal UI. In the terminal UI of ukai and on its page you type references in an answer by hand, and they are replaced all the same. The guidance you give with a permission answer has no popup and no references.
+
 ## What passes through
 
 Not every `@` is a reference. Makima only treats `@` as a reference start when it begins a token, meaning nothing but whitespace comes before it on the line. So `foo@bar`, email addresses, and unknown prefixes like `@nothing:whatever` are left alone and sent to the agent verbatim.
 
 ## Custom completion sources
 
-The `@` popup is extensible. A plugin can call `makima.api.register_completion_source` to add its own candidate kind (with its own `kind` color and insertion behavior) and `makima.api.register_expander` to control what its `@prefix:` token becomes at submit. See the [Lua API reference](/docs/lua-api/#makima-api-register_completion_source) for both. A one-line sketch:
+The `@` popup is extensible. A plugin can call `makima.api.register_completion_source` to add its own candidate kind (with its own `kind` color and insertion behavior) and `makima.api.register_expander` to control what its `@prefix:` token becomes at submit. Both take `surfaces`, the places where they apply: `"prompt"` for the input box and `"question"` for the question form. Without it they apply everywhere. A plugin that reads text of its own calls `makima.api.expand_references` to give references the same meaning there. See the [Lua API reference](/docs/lua-api/#makima-api-register_completion_source) for all three. A one-line sketch:
 
 ```lua
 makima.api.register_completion_source("ticket", {
@@ -88,3 +94,21 @@ makima.api.register_expander("ticket", function(ref)
   return "<ticket:" .. ref.value .. ">", nil
 end)
 ```
+
+## How sent references look
+
+The message keeps the intent token, because that is what the agent reads. A plugin decides how the token looks on screen. The built-in ones draw `<skill:pdf>` as a chip with two parts, `skill` and `pdf`, and the session title, the search and the queue show `@skill:pdf`, as you typed it. A token without a renderer shows as it is.
+
+A renderer gets the prefix and the value and returns spans, in the same form as `buf:line`, and a plain text. It cannot change the rest of the message. When it fails or takes too long, the token shows as it is.
+
+```lua
+makima.api.register_reference_renderer("ticket", function(ref)
+  return {
+    text = "@ticket:" .. ref.value,
+    spans = { { "ticket", "keyword" }, { ref.value } },
+    chip = true,
+  }
+end)
+```
+
+See [`register_reference_renderer`](/docs/lua-api/#makima-api-register_reference_renderer).

@@ -154,7 +154,7 @@ impl SeenThread {
     fn item(&self, item: Option<&Item>) -> Value {
         match item {
             None => Value::Null,
-            Some(Item::User { text, pictures }) => {
+            Some(Item::User { text, pictures, .. }) => {
                 json!({ "user": (!text.is_empty()).then_some(text), "pictures": pictures })
             }
             Some(Item::Agent { text, .. }) => json!({ "agent": text }),

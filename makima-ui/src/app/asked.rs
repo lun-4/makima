@@ -175,7 +175,8 @@ impl App {
             self.raise(now);
         }
         self.focus_first();
-        Dirty::from(before != (self.first(), self.asks.attention.answers()))
+        let closed = self.close_stale_completion();
+        Dirty::from(closed || before != (self.first(), self.asks.attention.answers()))
     }
 
     pub(super) fn update_asks(&mut self) {

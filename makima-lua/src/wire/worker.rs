@@ -857,6 +857,7 @@ impl Worker {
                     label: label.into(),
                 })
             }
+            UiAction::RenderersChanged => self.act_everywhere(&ui::UiAction::RenderersChanged),
             UiAction::Builtin {
                 asker,
                 action,

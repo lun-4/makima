@@ -1,4 +1,5 @@
 local ToolView = require("makima.tool_view")
+local ReferenceChip = require("makima.reference_chip")
 local output_limits = require("makima.output_limits")
 local plan_spec = require("makima.plan_spec")
 
@@ -965,7 +966,11 @@ local SUBAGENT_TYPES = {
 }
 local SUBAGENT_ORDER = { "research", "general", "plan_reviewer" }
 
+-- A subagent is asked for in a message, not in an answer to a question.
+local SURFACES = { "prompt" }
+
 makima.api.register_completion_source("subagent", {
+  surfaces = SURFACES,
   get_items = function(ctx)
     local mode = ctx.mode or "build"
     local items = {}
@@ -1001,8 +1006,9 @@ local function expand_subagent(ref)
   return "<subagent:" .. value .. ">", nil
 end
 
-makima.api.register_expander("subagent", expand_subagent)
-makima.api.register_expander("a", expand_subagent)
+makima.api.register_expander("subagent", expand_subagent, { surfaces = SURFACES })
+makima.api.register_expander("a", expand_subagent, { surfaces = SURFACES })
+makima.api.register_reference_renderer("subagent", ReferenceChip.renderer("subagent"))
 
 -- `after_instructions` is a system-only slot, so this teaches the main agent
 -- what the token means without costing subagent prompts any tokens.

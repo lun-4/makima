@@ -246,10 +246,12 @@ export type SessionLink =
   | "read_only"
   | { lost: { since: Time; reason: string } };
 
+export type Reference = { start: number; end: number; text: string; look: Raw };
+
 export type Agent = { id: string; name: string };
 
 export type Item =
-  | { user: { text: string; pictures: number } }
+  | { user: { text: string; pictures: number; references?: Array<Reference> } }
   | { agent: { text: string; writer: string | null; pictures: number } }
   | { thinking: { text: string; writer: string | null } }
   | { note: { text: string; is_error: boolean } }

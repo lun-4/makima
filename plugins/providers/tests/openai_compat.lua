@@ -8,7 +8,17 @@ local PLAN_BASE = "https://plan.example.invalid/v1"
 local LOGIN_URL = "https://example.invalid/keys"
 local PLAN_LOGIN_URL = "https://example.invalid/plan-keys"
 local HEADER_ERROR = "provider 'test' header 'X-Gateway': environment variable 'GATEWAY' is unset or empty"
-local PROVIDERS = { "synthetic", "mistral", "zai", "deepseek", "openrouter", "requesty", "regolo", "tensorx" }
+local PROVIDERS = {
+  "synthetic",
+  "mistral",
+  "zai",
+  "deepseek",
+  "openrouter",
+  "requesty",
+  "regolo",
+  "tensorx",
+  "fireworks_nexus",
+}
 local DONE = "data: [DONE]\n\n"
 
 local function def(overrides)
