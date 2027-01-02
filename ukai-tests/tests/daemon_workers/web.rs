@@ -3,10 +3,15 @@
 use std::io::{BufReader as IoReader, Write as _};
 use std::net::TcpStream;
 
+use async_tungstenite::tungstenite::Message as Frame;
+use async_tungstenite::tungstenite::client::IntoClientRequest;
+use async_tungstenite::{WebSocketStream, client_async};
+use futures_lite::StreamExt;
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
+use smol::net::TcpStream as AsyncStream;
 use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN, in_words};
-use ukai_protocol::REVOKED_THREADS_GO_ON;
+use ukai_protocol::{HELLO, REVOKED_THREADS_GO_ON};
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -1512,4 +1517,79 @@ fn waiting_messages() {
             _browser: browser,
         }
     });
+}
+
+/// One line of JSON-RPC, as a page sends it.
+fn page_line(id: u64, request: &Request) -> Frame {
+    let mut line = serde_json::to_value(request).unwrap();
+    line["jsonrpc"] = json!("2.0");
+    line["id"] = json!(id);
+    Frame::binary(format!("{line}\n").into_bytes())
+}
+
+/// A page that logged in with {address}, through the door for pages.
+async fn page_of(address: &str) -> WebSocketStream<AsyncStream> {
+    let (page, code) = address.split_once("/#login=").unwrap();
+    let host = page.strip_prefix("http://").unwrap();
+    let mut request = format!("ws://{host}/socket").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", page.parse().unwrap());
+    let stream = AsyncStream::connect(host).await.unwrap();
+    let (mut socket, _) = client_async(request, stream).await.unwrap();
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token: code.to_owned(),
+        client: TABLET.to_owned(),
+        ignores_pushes: true,
+    };
+    let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": HELLO, "params": hello });
+    let hello = Frame::binary(format!("{hello}\n").into_bytes());
+    socket.send(hello).await.unwrap();
+    let welcome = socket.next().await.unwrap().unwrap().into_data();
+    let welcome: Value = serde_json::from_slice(&welcome).unwrap();
+    assert!(welcome["result"]["device_token"].is_string(), "{welcome}");
+    socket
+}
+
+/// The daemon stops serving a client while the worker that this client asked for starts. The worker
+/// has the session by then, so it must not get lost.
+#[test]
+fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
+    let mut desk = Machine::new();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = desk.start(new).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&thread);
+    let Machine {
+        home,
+        host,
+        cli,
+        node,
+    } = desk;
+    drop(cli);
+    host.stop();
+
+    let halt = Halt::at(&home, "owning");
+    let _daemon = DaemonProcess::start(&home.place, Some(&halt));
+    let mut owner = connect(&home.place, "owner");
+    let address: String = owner.request(&Request::LogInBrowser {}).unwrap();
+    let open = Request::OpenThread {
+        machine: node.clone(),
+        thread: thread.clone(),
+        worker_protocol: PROTOCOL_VERSION,
+    };
+    smol::block_on(async {
+        let mut page = page_of(&address).await;
+        page.send(page_line(1, &open)).await.unwrap();
+        halt.wait();
+        owner.request::<Value>(&Request::LogOutBrowsers {}).unwrap();
+        // Until the daemon hangs up.
+        while let Some(Ok(_)) = page.next().await {}
+    });
+    halt.go_on();
+
+    let opened = owner.open(&node, &thread);
+    assert!(opened.is_ok(), "{}", opened.err().unwrap());
 }
