@@ -32,6 +32,7 @@ use crate::args::{DaemonArgs, WebAddress};
 pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
 const STOPPING_MSG: &str =
     "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
+const SAYING_THREAD: &str = "stopping-said";
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub(crate) const PROJECTS_DIR: &str = "projects";
 /// Of the state directory. The notes of `memory` are there, by project.
@@ -109,7 +110,10 @@ fn serve_until_stopped(state: &StateDir, args: DaemonArgs, stop: &StopRequest) -
     let folders = Folders { projects, config };
     run_daemon(state, listen, advertise, reach, folders, async {
         stop.requested().await;
-        say(STOPPING_MSG);
+        // Stderr may be a pipe that nobody reads, which must not hold up the end.
+        let _ = thread::Builder::new()
+            .name(SAYING_THREAD.to_owned())
+            .spawn(|| say(STOPPING_MSG));
     })?;
     say(DAEMON_STOPPED_MSG);
     Ok(())

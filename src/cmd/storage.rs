@@ -25,7 +25,8 @@ pub fn serve(dir: &StateDir, listen: SocketAddr, advertise: Option<String>) -> R
     run_until_stopped(Front::Server, |stop, _| {
         let serving = prepare_serve(dir, listen, advertise, &mut io::stderr())?;
         serving.run(stop.requested())?;
-        eprintln!("{STOPPED_MSG}");
+        // The terminal may be gone.
+        let _ = writeln!(io::stderr(), "{STOPPED_MSG}");
         Ok(())
     })
 }

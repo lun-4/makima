@@ -191,6 +191,7 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
         session_options: Default::default(),
         lua_handle: makima_lua::EventHandle::disconnected_for_test(),
         elsewhere: None,
+        stop: StopRequest::default(),
     }
 }
 

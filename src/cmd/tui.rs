@@ -131,11 +131,12 @@ fn run_headless(
         session_options: lua_handle.session_option_catalog(),
         lua_handle,
         elsewhere,
+        stop: stop.clone(),
     };
     if sdk {
-        crate::sdk_mode::run(params, stop, deferral).context("run sdk mode")
+        crate::sdk_mode::run(params, deferral).context("run sdk mode")
     } else {
-        crate::print::run(params, initial_prompt, stop, deferral).context("run print mode")
+        crate::print::run(params, initial_prompt, deferral).context("run print mode")
     }
 }
 

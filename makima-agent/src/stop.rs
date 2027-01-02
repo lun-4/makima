@@ -95,12 +95,32 @@ impl StopRequest {
     #[cfg(debug_assertions)]
     pub fn request_for_test(&self) {
         const ANY_SIGNAL: i32 = 15;
-        self.0.signal.store(ANY_SIGNAL, Ordering::Release);
-        let _ = self.0.requested.set_blocking(());
+        self.record(ANY_SIGNAL, false);
     }
 
     pub fn is_deferred(&self) -> bool {
         self.0.deferrals.load(Ordering::Acquire) > 0
+    }
+
+    /// The client reads no more, as a failed write tells: a request as SIGHUP,
+    /// on every system. Where the process watches, the watching thread makes it.
+    pub fn lose_client(&self) {
+        #[cfg(unix)]
+        if let Some(watched) = &self.0.watched {
+            return watched.pass_client_lost();
+        }
+        self.record(HANGUP, true);
+    }
+
+    /// Records the first request and wakes those who wait for it. Takes a lock,
+    /// so the watching thread of Unix leaves it to its other thread.
+    fn record(&self, signal: i32, client_gone: bool) {
+        let first = &self.0.signal;
+        if client_gone && first.load(Ordering::Acquire) == NO_SIGNAL {
+            self.0.client_gone.store(true, Ordering::Release);
+        }
+        let _ = first.compare_exchange(NO_SIGNAL, signal, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.0.requested.set_blocking(());
     }
 }
 
@@ -135,16 +155,15 @@ fn insists(signal: i32, since: Duration) -> bool {
 mod other {
     use std::io;
     use std::process;
-    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::Instant;
 
     use async_signal::{Signal, Signals};
     use futures_lite::StreamExt;
-    use futures_lite::future::or;
+    use futures_lite::future::{self, or};
     use tracing::{info, warn};
 
-    use super::{CHECK_INTERVAL, NO_SIGNAL, StopRequest, Watching, configured_limit, insists};
+    use super::{CHECK_INTERVAL, StopRequest, Watching, configured_limit, insists};
 
     const INTERRUPT: i32 = 2;
 
@@ -159,30 +178,37 @@ mod other {
                 .name("stop-watch".into())
                 .spawn(move || {
                     smol::block_on(async {
-                        if signals.next().await.is_none() {
-                            return;
+                        let mut signalled_at = None;
+                        if or(interrupted(&mut signals), async {
+                            watching.requested().await;
+                            false
+                        })
+                        .await
+                        {
+                            signalled_at = Some(Instant::now());
+                            watching.record(INTERRUPT, false);
+                            info!(signal = INTERRUPT, "signal received, shutting down");
                         }
                         let at = Instant::now();
-                        let first = &watching.0.signal;
-                        let _ = first.compare_exchange(
-                            NO_SIGNAL,
-                            INTERRUPT,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        let _ = watching.0.requested.set_blocking(());
-                        info!(signal = INTERRUPT, "signal received, shutting down");
                         loop {
                             let left = limit.saturating_sub(at.elapsed());
                             if !watching.is_deferred() || left.is_zero() {
                                 break;
                             }
-                            let again = or(async { signals.next().await.is_some() }, async {
+                            let again = or(interrupted(&mut signals), async {
                                 smol::Timer::after(left.min(CHECK_INTERVAL)).await;
                                 false
                             });
-                            if again.await && insists(INTERRUPT, at.elapsed()) {
-                                break;
+                            if !again.await {
+                                continue;
+                            }
+                            match signalled_at {
+                                Some(first) if insists(INTERRUPT, first.elapsed()) => break,
+                                Some(_) => {}
+                                None => {
+                                    signalled_at = Some(Instant::now());
+                                    watching.record(INTERRUPT, false);
+                                }
                             }
                         }
                         warn!("exiting without a shutdown");
@@ -195,6 +221,14 @@ mod other {
         pub fn check_terminal(&self) {}
 
         pub fn leave_interrupts_to_editor(&self, _editing: bool) {}
+    }
+
+    /// Whether Ctrl+C came. Never resolves once nothing can come any more.
+    async fn interrupted(signals: &mut Signals) -> bool {
+        match signals.next().await {
+            Some(_) => true,
+            None => future::pending().await,
+        }
     }
 }
 
@@ -233,6 +267,8 @@ mod unix {
     const LATE_INTERRUPT: Duration = Duration::from_secs(2);
     /// A log that takes no writes must not hold up a forced exit.
     const LOG_TIMEOUT: Duration = Duration::from_millis(500);
+    /// Passed on like a signal, whose numbers are all below it.
+    const CLIENT_LOST: u8 = u8::MAX;
 
     pub(super) struct Watched {
         /// The standard descriptors that were a terminal at startup.
@@ -247,6 +283,8 @@ mod unix {
         editing_until: AtomicU64,
         news: UnixStream,
         limit: Duration,
+        /// Where the signals go to the watching thread.
+        signals: Arc<UnixStream>,
     }
 
     /// Where the descriptors of a closed terminal or client lead: input that is
@@ -270,6 +308,10 @@ mod unix {
         fn now(&self) -> u64 {
             self.start.elapsed().as_millis() as u64
         }
+
+        pub(super) fn pass_client_lost(&self) {
+            let _ = (&*self.signals).write(&[CLIENT_LOST]);
+        }
     }
 
     impl StopRequest {
@@ -287,6 +329,10 @@ mod unix {
             input.set_nonblocking(true)?;
             let (news, told) = UnixStream::pair()?;
             news.set_nonblocking(true)?;
+            let (sender, signals) = UnixStream::pair()?;
+            sender.set_nonblocking(true)?;
+            signals.set_nonblocking(true)?;
+            let sender = Arc::new(sender);
             let watched = Watched {
                 terminal,
                 client,
@@ -300,16 +346,13 @@ mod unix {
                 editing_until: AtomicU64::new(0),
                 news,
                 limit: configured_limit(),
+                signals: Arc::clone(&sender),
             };
             let request = Self(Arc::new(Shared {
                 watched: Some(watched),
                 ..Shared::default()
             }));
 
-            let (sender, signals) = UnixStream::pair()?;
-            sender.set_nonblocking(true)?;
-            signals.set_nonblocking(true)?;
-            let sender = Arc::new(sender);
             let own = process::id();
             for signal in STOP_SIGNALS.into_iter().filter(|&s| !is_ignored(s)) {
                 let (sender, request) = (Arc::clone(&sender), request.clone());
@@ -342,8 +385,11 @@ mod unix {
         pub fn check_terminal(&self) {
             // On macOS a closed terminal still counts as one, and only `poll` tells.
             let is_gone = |fd| hung_up(fd, Duration::ZERO) || !is_terminal(fd);
-            if self.terminal().is_some_and(is_gone) {
-                self.lose(news::TERMINAL_GONE);
+            if self.terminal().is_some_and(is_gone)
+                && let Some(watched) = &self.0.watched
+            {
+                self.lead_nowhere(&watched.terminal);
+                self.request(libc::SIGHUP, news::TERMINAL_GONE);
             }
         }
 
@@ -402,7 +448,10 @@ mod unix {
             };
             let mut terminal = self.terminal();
             let mut client = watched.client;
+            // When the shutdown began, for its limit, and when the first signal
+            // came, which only a later signal insists on.
             let mut requested_at: Option<Instant> = None;
+            let mut signalled_at: Option<Instant> = None;
             loop {
                 let mut limit = CHECK_INTERVAL;
                 if let Some(at) = requested_at {
@@ -419,26 +468,43 @@ mod unix {
                 let [_, terminal_hung_up, client_hung_up] =
                     wait(signals.as_raw_fd(), [terminal, client], limit);
                 // Before the signals, since what they wake may print.
-                if terminal.is_some_and(|fd| terminal_hung_up || !is_terminal(fd)) {
+                let terminal_lost = terminal.is_some_and(|fd| terminal_hung_up || !is_terminal(fd));
+                if terminal_lost {
                     terminal = None;
-                    self.lose(news::TERMINAL_GONE);
-                    requested_at.get_or_insert_with(Instant::now);
+                    self.lead_nowhere(&watched.terminal);
                 }
-                if client.is_some() && client_hung_up {
+                let mut client_lost = client.is_some() && client_hung_up;
+                if client_lost {
                     client = None;
-                    self.lose(news::CLIENT_GONE);
-                    requested_at.get_or_insert_with(Instant::now);
+                    self.lead_nowhere(watched.client.as_slice());
                 }
-                let mut signal = [0];
-                while let Ok(1) = signals.read(&mut signal) {
-                    let signal = i32::from(signal[0]);
-                    match requested_at {
+                let mut byte = [0];
+                while let Ok(1) = signals.read(&mut byte) {
+                    if byte[0] == CLIENT_LOST {
+                        client_lost = true;
+                        continue;
+                    }
+                    let signal = i32::from(byte[0]);
+                    match signalled_at {
                         None => {
-                            requested_at = Some(Instant::now());
+                            let now = Instant::now();
+                            signalled_at = Some(now);
+                            requested_at.get_or_insert(now);
                             self.request(signal, news::SIGNAL);
                         }
                         Some(at) if insists(signal, at.elapsed()) => self.exit_now(watched),
                         Some(_) => {}
+                    }
+                }
+                // After the signals, so that one that came with a hangup names
+                // the request.
+                for (lost, why) in [
+                    (terminal_lost, news::TERMINAL_GONE),
+                    (client_lost, news::CLIENT_GONE),
+                ] {
+                    if lost {
+                        requested_at.get_or_insert_with(Instant::now);
+                        self.request(libc::SIGHUP, why);
                     }
                 }
             }
@@ -447,24 +513,10 @@ mod unix {
         /// Leads the descriptors of a closed terminal or client nowhere.
         /// Otherwise output fails, on which `eprintln!` panics, and input is at
         /// its end, which crossterm reads again and again without a pause.
-        fn lose(&self, why: u8) {
-            let Some(Watched {
-                terminal,
-                client,
-                nowhere,
-                ..
-            }) = &self.0.watched
-            else {
+        fn lead_nowhere(&self, lost: &[RawFd]) {
+            let Some(Watched { nowhere, .. }) = &self.0.watched else {
                 return;
             };
-            let lost = if why == news::CLIENT_GONE {
-                client.as_slice()
-            } else {
-                terminal.as_slice()
-            };
-            if why == news::CLIENT_GONE && self.0.signal.load(Ordering::Acquire) == NO_SIGNAL {
-                self.0.client_gone.store(true, Ordering::Release);
-            }
             for &fd in lost {
                 let to = if fd == libc::STDIN_FILENO {
                     nowhere.input.as_raw_fd()
@@ -474,11 +526,13 @@ mod unix {
                 // SAFETY: replaces a standard descriptor, which nothing owns.
                 unsafe { libc::dup2(to, fd) };
             }
-            self.request(libc::SIGHUP, why);
         }
 
         fn request(&self, signal: i32, news: u8) {
             let first = &self.0.signal;
+            if news == news::CLIENT_GONE && first.load(Ordering::Acquire) == NO_SIGNAL {
+                self.0.client_gone.store(true, Ordering::Release);
+            }
             let _ = first.compare_exchange(NO_SIGNAL, signal, Ordering::AcqRel, Ordering::Acquire);
             self.tell(news);
         }
@@ -667,5 +721,22 @@ mod tests {
     #[test_case(Some("0"), MIN_SHUTDOWN_LIMIT ; "zero_would_force_every_exit")]
     fn the_shutdown_limit_is_never_zero(setting: Option<&str>, expected: Duration) {
         assert_eq!(shutdown_limit(setting), expected);
+    }
+
+    #[test_case(false, HANGUP, true ; "the_client_asks_first")]
+    #[test_case(true, TERMINATE, false ; "a_signal_asked_before")]
+    fn a_lost_client_names_the_request_only_when_it_came_first(
+        signalled: bool,
+        signal: i32,
+        client_gone: bool,
+    ) {
+        let request = StopRequest::default();
+        if signalled {
+            request.record(TERMINATE, false);
+        }
+        request.lose_client();
+        assert_eq!(request.exit_code(), Some(SIGNAL_EXIT_BASE + signal));
+        assert_eq!(request.is_client_gone(), client_gone);
+        assert!(request.0.requested.is_initialized());
     }
 }

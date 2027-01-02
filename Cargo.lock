@@ -4627,7 +4627,6 @@ version = "0.8.0"
 dependencies = [
  "arboard",
  "arc-swap",
- "async-lock",
  "base64 0.22.1",
  "color-eyre",
  "criterion",

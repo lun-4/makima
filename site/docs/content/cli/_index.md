@@ -109,7 +109,7 @@ Closing the terminal window, or ending Makima with `kill`, is a normal exit: run
 
 The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. Makima then ends at once. What it could not save by then is lost, and a session can be opened again after a few seconds.
 
-[Headless runs](/docs/headless/) and [ACP](/docs/acp/) end the same way. The turn that runs is cancelled, and the client hears of it: print mode writes its result with `is_error`, SDK mode sends a `result` for the turn, and ACP answers the open prompt with `cancelled`. On Linux a client that no longer reads the output counts as `SIGHUP`, so `makima --print | head -1` exits with 129 and without an error. The end of stdin alone is no request to stop: the work that runs still finishes.
+[Headless runs](/docs/headless/) and [ACP](/docs/acp/) end the same way. The turn that runs is cancelled, and the client hears of it: print mode writes its result with `is_error`, SDK mode sends a `result` for the turn, and ACP answers the open prompt with `cancelled`. A client that no longer reads the output counts as `SIGHUP`: on Linux at once, elsewhere at the next write. So `makima --print --output-format stream-json | head -1` stops the run and exits with 129, without an error. A run that had already ended, and SDK mode and ACP, whose client just left, exit with 0. The end of stdin alone is no request to stop: the work that runs still finishes.
 
 `makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`. The daemon, its workers and `makima storage serve` stop in order too, and exit with 0 then; a second signal ends them at once.
 

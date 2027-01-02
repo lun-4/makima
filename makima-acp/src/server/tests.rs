@@ -8241,14 +8241,17 @@ impl Write for ClosedOutput {
     }
 }
 
-/// The writer ends while messages can still come, which is what stops the
-/// server from waiting for work that nobody would read.
+/// The writer ends while messages can still come and loses the client, which
+/// stops the server on every system instead of serving nobody.
 #[test]
 fn the_writer_ends_once_the_client_stops_reading() {
     let (out_tx, out_rx) = flume::unbounded();
     out_tx.send(Value::Null).unwrap();
-    let output_closed = spawn_writer(out_rx, ClosedOutput).unwrap();
+    let stop = StopRequest::default();
+    let output_closed = spawn_writer(out_rx, ClosedOutput, stop.clone()).unwrap();
     smol::block_on(within(output_ended(&output_closed), WRITER_OUTLIVED_OUTPUT));
+    assert!(stop.is_requested());
+    assert!(stop.is_client_gone());
 }
 
 /// Blocks every write until the test lets it fail, as a full pipe does while
@@ -8276,7 +8279,8 @@ fn a_stop_closes_the_session_while_a_write_blocks() {
     const STILL_FLUSHING: &str = "the stop waited for a blocked write";
     let (mut srv, _, out_rx, turns) = server_awaiting_answer();
     let (_unblock, blocked) = flume::bounded::<()>(0);
-    let output_closed = spawn_writer(out_rx, BlockedOutput(blocked)).unwrap();
+    let output_closed =
+        spawn_writer(out_rx, BlockedOutput(blocked), StopRequest::default()).unwrap();
     smol::block_on(async {
         let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
         handle_prompt(

@@ -407,6 +407,7 @@ impl FrontendServices for SdkServices<'_> {
                 params.project_config.clone(),
                 self.params.command_registry.clone(),
                 &params.config.disabled_tools,
+                &self.params.stop,
             )
             .await;
             Ok(())
@@ -925,14 +926,11 @@ fn sdk_command_error(error: impl ToString) -> CommandError {
 }
 
 /// Takes a share in {deferral} before anything starts that the session ends.
-pub fn run(
-    params: HeadlessParams,
-    stop: &StopRequest,
-    deferral: &mut Option<Deferral>,
-) -> Result<()> {
+pub fn run(params: HeadlessParams, deferral: &mut Option<Deferral>) -> Result<()> {
     params.cli.warn_ignored_flags();
+    let stop = &params.stop.clone();
     let storage = StateDir::resolve().context("resolve state dir")?;
-    let (out_tx, output) = ClientOutput::spawn(io::stdout());
+    let (out_tx, output) = ClientOutput::spawn(io::stdout(), stop);
     *deferral = Some(stop.defer());
     let session = SdkSession::new(params, storage, out_tx)?;
     let (user_tx, dispatcher) = session.spawn_dispatcher(stop);
@@ -961,8 +959,8 @@ pub fn run(
 
     drop(user_tx);
     let ended = end_session(session, dispatcher, stop);
-    output.finish(stop);
-    input_result.and(ended)
+    let written = output.finish(stop).context("write to stdout");
+    input_result.and(ended).and(written)
 }
 
 /// Reads {input} on a thread of its own, so that waiting for a line does not

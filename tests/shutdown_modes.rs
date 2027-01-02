@@ -20,7 +20,7 @@ mod programs;
 mod signals;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -60,6 +60,9 @@ const NO_EXIT: &str = "makima did not exit";
 const NO_ANSWER: &str = "makima never answered";
 const NO_STALL: &str = "the reader of makima's stdout never stopped";
 const NO_SERVER: &str = "the MCP server never started";
+const NO_STDERR_END: &str = "makima's stderr never ended";
+const TERMINAL_IS_READ: &str = "a terminal is always read";
+const PANICKED: &str = "panicked";
 const LEASE_HELD: &str = "the lease was not released";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,33 +96,83 @@ enum Client {
 #[test_case(Mode::Acp, Client::Reading, libc::SIGHUP ; "acp_sighup")]
 #[test_case(Mode::Acp, Client::Stalled, libc::SIGTERM ; "acp_sigterm_with_a_stalled_client")]
 fn a_signal_ends_the_mode_and_all_it_started(mode: Mode, client: Client, signal: i32) {
-    let world = World::new();
-    let server = world.watch(SERVER_PIPE);
-    let makima = world.start(mode);
-    let command = world
-        .pipe(COMMAND_PIPE)
-        .wait_for_start_until(Signalled::Group, world.deadline);
-    let server = server.join().expect(NO_SERVER);
+    let started = Started::new(mode);
     if client == Client::Stalled {
-        makima.stall();
+        started.makima.stall();
     }
 
-    makima.signal(signal);
+    started.makima.signal(signal);
 
-    let status = makima.exit_status();
-    assert_eq!(
-        status.code(),
-        Some(128 + signal),
-        "{status:?}\n{}",
-        world.log()
-    );
-    command.wait_for_end_until(world.deadline);
-    server.wait_for_end_until(world.deadline);
-    // Print mode keeps no session, so it has no lease either.
-    if mode != Mode::Print {
-        world.assert_session_saved_and_free();
+    started.assert_all_ended(signal);
+}
+
+/// Only Linux tells makima that nobody reads its stdout any more, which counts
+/// as SIGHUP. Print mode must not panic at its next write either.
+#[cfg(target_os = "linux")]
+#[test]
+fn print_mode_ends_when_its_client_goes_away() {
+    let mut started = Started::new(Mode::Print);
+
+    started.makima.go_away();
+
+    started.assert_all_ended(libc::SIGHUP);
+}
+
+/// A makima in {mode} whose bash command and MCP server both run.
+struct Started {
+    world: World,
+    mode: Mode,
+    makima: Makima,
+    command: Running,
+    server: Running,
+}
+
+impl Started {
+    fn new(mode: Mode) -> Self {
+        let world = World::new();
+        let server = world.watch(SERVER_PIPE);
+        let makima = world.start(mode);
+        let command = world
+            .pipe(COMMAND_PIPE)
+            .wait_for_start_until(Signalled::Group, world.deadline);
+        let server = server.join().expect(NO_SERVER);
+        Self {
+            world,
+            mode,
+            makima,
+            command,
+            server,
+        }
     }
-    programs::assert_no_provider_cli(world.home.path());
+
+    /// Makima exited as after {signal}, ended both, gave up its lease and did
+    /// not panic.
+    fn assert_all_ended(self, signal: i32) {
+        let Self {
+            world,
+            mode,
+            makima,
+            command,
+            server,
+        } = self;
+        let status = makima.exit_status();
+        command.wait_for_end_until(world.deadline);
+        server.wait_for_end_until(world.deadline);
+        // Only now, as the processes that it started may hold it too.
+        let stderr = makima.stderr();
+        assert_eq!(
+            status.code(),
+            Some(128 + signal),
+            "{status:?}\n{stderr}\n{}",
+            world.log()
+        );
+        assert!(!stderr.contains(PANICKED), "{stderr}");
+        // Print mode keeps no session, so it has no lease either.
+        if mode != Mode::Print {
+            world.assert_session_saved_and_free();
+        }
+        programs::assert_no_provider_cli(world.home.path());
+    }
 }
 
 /// An isolated home whose only provider answers {PROMPT} with a bash command
@@ -281,6 +334,9 @@ struct Makima {
     _terminal: Option<PseudoTerminal>,
     stdin: Option<ChildStdin>,
     output: Option<Output>,
+    /// All that makima wrote to stderr, once it has ended. The TUI writes it
+    /// to its terminal.
+    stderr: Option<Receiver<String>>,
 }
 
 impl Makima {
@@ -297,7 +353,7 @@ impl Makima {
             };
             let (opened, stdout) = Output::open(world.home.path().join(OUTPUT_PIPE));
             output = Some(opened);
-            command.stdin(stdin).stdout(stdout);
+            command.stdin(stdin).stdout(stdout).stderr(Stdio::piped());
         }
         let on_terminal = terminal.is_some();
         // SAFETY: only async-signal-safe calls between fork and exec.
@@ -317,6 +373,15 @@ impl Makima {
         // Only makima may hold the writing end, or its end would not show.
         drop(command);
         let stdin = child.stdin.take();
+        let stderr = child.stderr.take().map(|mut pipe| {
+            let (text_tx, text) = mpsc::channel();
+            thread::spawn(move || {
+                let mut written = String::new();
+                let _ = pipe.read_to_string(&mut written);
+                let _ = text_tx.send(written);
+            });
+            text
+        });
         let pid = child.id() as libc::pid_t;
         let (exited_tx, exited) = mpsc::channel();
         thread::spawn(move || exited_tx.send(child.wait().unwrap()));
@@ -327,6 +392,7 @@ impl Makima {
             _terminal: terminal.map(|(terminal, _)| terminal),
             stdin,
             output,
+            stderr,
         };
         match (mode, &mut makima.stdin, &makima.output) {
             (Mode::Sdk, Some(stdin), _) => send(
@@ -348,7 +414,23 @@ impl Makima {
 
     /// Reads no more of what makima writes, and lets nothing more of it fit.
     fn stall(&self) {
-        let output = self.output.as_ref().expect("a terminal is always read");
+        let filler = self.stop_reading();
+        // The reader may have taken a part of the first filling.
+        fill_with_lines(&filler);
+    }
+
+    /// Closes the reading end of makima's stdout.
+    #[cfg(target_os = "linux")]
+    fn go_away(&mut self) {
+        drop(self.stop_reading());
+        self.output = None;
+    }
+
+    /// Stops the reader between two lines. Returns a writer of the test's own,
+    /// with which the pipe was filled, so that a reader that waited for a
+    /// line got to its end.
+    fn stop_reading(&self) -> File {
+        let output = self.output.as_ref().expect(TERMINAL_IS_READ);
         output.stop.send(()).unwrap();
         let filler = open_nonblocking(&output.fifo, false);
         fill_with_lines(&filler);
@@ -356,8 +438,13 @@ impl Makima {
             .stopped
             .recv_timeout(left(self.deadline))
             .expect(NO_STALL);
-        // The reader may have taken a part of the first filling.
-        fill_with_lines(&filler);
+        filler
+    }
+
+    fn stderr(&self) -> String {
+        self.stderr.as_ref().map_or_else(String::new, |text| {
+            text.recv_timeout(left(self.deadline)).expect(NO_STDERR_END)
+        })
     }
 
     fn exit_status(&self) -> ExitStatus {

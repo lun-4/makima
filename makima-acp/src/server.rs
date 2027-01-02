@@ -345,8 +345,8 @@ impl Server {
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     let (out_tx, out_rx) = flume::unbounded::<Value>();
-    let output_closed =
-        spawn_writer(out_rx, std::io::stdout()).context("start the acp output thread")?;
+    let output_closed = spawn_writer(out_rx, std::io::stdout(), params.stop.clone())
+        .context("start the acp output thread")?;
 
     let mut server = Server {
         out_tx,
@@ -375,17 +375,18 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 /// Writes {out_rx} to {output} on a thread of its own: a client that stops
 /// reading blocks a write, and no executor thread may wait on it. The
 /// returned receiver disconnects once the writer ended, as it does once the
-/// client stops reading.
+/// client stops reading. A write that fails loses the client through {stop}.
 fn spawn_writer(
     out_rx: Receiver<Value>,
     output: impl Write + Send + 'static,
+    stop: StopRequest,
 ) -> std::io::Result<Receiver<()>> {
     let (output_open, output_closed) = flume::bounded::<()>(0);
     thread::Builder::new()
         .name(WRITER_THREAD.into())
         .spawn(move || {
             let _output_open = output_open;
-            write_messages(out_rx, output);
+            write_messages(out_rx, output, &stop);
         })?;
     Ok(output_closed)
 }
@@ -484,8 +485,9 @@ async fn finish(
 }
 
 /// Writes each message as a line until {output} fails, as it does once the
-/// client stops reading.
-fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
+/// client stops reading. Nothing reaches the client after that, so the
+/// session stops as if the client were gone, on every system.
+fn write_messages(out_rx: Receiver<Value>, output: impl Write, stop: &StopRequest) {
     let mut output = BufWriter::new(output);
     while let Ok(msg) = out_rx.recv() {
         let written = serde_json::to_writer(&mut output, &msg)
@@ -494,6 +496,7 @@ fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
             .and_then(|()| output.flush());
         if let Err(error) = written {
             warn!(%error, "acp output closed");
+            stop.lose_client();
             return;
         }
     }

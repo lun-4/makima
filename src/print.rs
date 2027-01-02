@@ -269,7 +269,6 @@ fn dispatch_print(
 impl VerboseOutput {
     fn emit(&mut self, value: &impl Serialize) -> Result<()> {
         match self {
-            // A client that is gone makes a stop request, which ends the run.
             Self::StreamJson(client) => drop(client.send(json_line(value)?)),
             Self::Json(events) => events.push(serde_json::to_value(value)?),
         }
@@ -671,7 +670,6 @@ fn collect_turns(
 pub fn run(
     params: HeadlessParams,
     prompt_arg: Option<String>,
-    stop: &StopRequest,
     deferral: &mut Option<Deferral>,
 ) -> Result<()> {
     let HeadlessParams {
@@ -691,8 +689,10 @@ pub fn run(
         command_registry,
         session_options,
         lua_handle,
+        stop,
         ..
     } = params;
+    let stop = &stop;
     let wait_limit = config.background_wait_limit();
     let Cli {
         images: image_paths,
@@ -725,14 +725,19 @@ pub fn run(
         project_config.clone(),
         command_registry.clone(),
         &config.disabled_tools,
+        stop,
     ));
     // A server that ignores the end of its input outlives the session else.
     let mcp = mcp_handle.clone();
 
-    let (client, output) = ClientOutput::spawn(io::stdout());
+    // A send fails only once the writer ended, and `finish` says why.
+    let (client, output) = ClientOutput::spawn(io::stdout(), stop);
     let terminal_result_emitted = std::cell::Cell::new(false);
     let state_dir = makima_storage::paths::state_dir().ok();
     let outcome = (|| {
+        if stop.is_requested() {
+            return Err(eyre!(RUN_STOPPED));
+        }
         let session = start_print_session(
             InteractiveParams {
                 config,
@@ -911,8 +916,8 @@ pub fn run(
         drop(client.send(json_line(&result)?));
     }
     drop(client);
-    output.finish(stop);
-    outcome
+    let written = output.finish(stop).context("write the result to stdout");
+    outcome.and(written)
 }
 
 #[cfg(test)]
