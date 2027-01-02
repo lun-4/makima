@@ -15,8 +15,13 @@ local VERSION_SUFFIX = "/v1"
 local IMAGE = "image"
 local TEXT = "text"
 local AUTO = "auto"
-local FULL = 100
 local FIVE_HOURS = 5
+-- Fireworks sends 2048 tokens when a request names no limit, and lowers a
+-- larger one to what the context window leaves.
+local MAX_OUTPUT_TOKENS = 131072
+-- https://docs.fireworks.ai/guides/querying-vision-language-models: base64
+-- images total under 10 MB per request.
+local MAX_REQUEST_IMAGE_BYTES = 9500000
 local DIALECT = { supported = { "low", "medium", "high", "xhigh", "max" }, adaptive = "high", off = "none" }
 -- https://docs.fireworks.ai/api-reference/post-chatcompletions: these take
 -- three levels and refuse `none`.
@@ -269,6 +274,8 @@ M.def = {
   notes = "Fireworks Nexus serves open models and Nexus Auto (`auto`) through the Fireworks gateway. Create a key in [Nexus settings](https://nexus.fireworks.ai/settings/api-keys) and set `FIREWORKS_NEXUS_API_KEY`. Use short model ids such as `auto`, `glm-5p3`, `kimi-k3p1-pro`, or `deepseek-v4p1-flash-1214-ultrafast`; the live serverless listing supplies the plan's models and prices. Requires a Nexus plan (Pro, Max, Ultra, or Enterprise).",
   defaults = {
     context_window = 1048576,
+    max_output_tokens = MAX_OUTPUT_TOKENS,
+    max_request_image_bytes = MAX_REQUEST_IMAGE_BYTES,
     supports_thinking = true,
     supports_vision = false,
   },

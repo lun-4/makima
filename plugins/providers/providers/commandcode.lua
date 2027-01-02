@@ -23,6 +23,9 @@ local OFF_EFFORT = "off"
 local IMAGE = "image"
 local FIVE_HOURS = 5
 local MILLIS = 1000000000000
+-- https://commandcode.ai/docs/provider: a body over 32 MiB is refused, so the
+-- images leave room for the text.
+local MAX_REQUEST_IMAGE_BYTES = 28000000
 
 local function pricing(input, output, cache_write, cache_read)
   return { input = input, output = output, cache_write = cache_write, cache_read = cache_read }
@@ -277,6 +280,7 @@ M.def = {
   defaults = {
     context_window = 1000000,
     max_output_tokens = 65536,
+    max_request_image_bytes = MAX_REQUEST_IMAGE_BYTES,
     supports_thinking = false,
     supports_vision = false,
   },
@@ -345,9 +349,7 @@ end
 
 M.ROUTE = {
   def = M.def,
-  stream = function(client, model, ctx, request, emit)
-    return M.stream(client, model, ctx, request, emit)
-  end,
+  stream = M.stream,
   list_models = M.list_models,
 }
 

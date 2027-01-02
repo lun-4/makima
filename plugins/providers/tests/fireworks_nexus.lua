@@ -105,6 +105,7 @@ t.case("discovery_reads_serverless_models", function()
     t.eq(ctx.requests[1].headers.Authorization, "Bearer k")
     t.eq(by_id(models)["glm"], nil)
     t.eq(by_id(models).auto.id, "auto")
+    t.eq(by_id(models)["deepseek-flash-latest"].max_output_tokens, 131072)
   end)
 end)
 

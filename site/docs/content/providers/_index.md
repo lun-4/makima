@@ -383,10 +383,10 @@ No curated models. The provider lists them once it is configured.
 | Tier | Model | Pricing (in/out per 1M tokens) | Limits |
 |------|-------|-------------------------------|--------|
 | medium | **auto** (default) |  | 1048K ctx / 131K out |
-| medium | deepseek-v4p1-flash-1214 | $0.15 / $0.60 | 1048K ctx |
-| medium | glm-5p3 | $1.40 / $4.40 | 1048K ctx |
-| medium | minimax-m4 | $0.80 / $3.10 | 1048K ctx |
-| strong | **kimi-k3p1-pro** (default) | $2.00 / $10.00 | 1048K ctx |
+| medium | deepseek-v4p1-flash-1214 | $0.15 / $0.60 | 1048K ctx / 131K out |
+| medium | glm-5p3 | $1.40 / $4.40 | 1048K ctx / 131K out |
+| medium | minimax-m4 | $0.80 / $3.10 | 1048K ctx / 131K out |
+| strong | **kimi-k3p1-pro** (default) | $2.00 / $10.00 | 1048K ctx / 131K out |
 
 Fireworks Nexus serves open models and Nexus Auto (`auto`) through the Fireworks gateway. Create a key in [Nexus settings](https://nexus.fireworks.ai/settings/api-keys) and set `FIREWORKS_NEXUS_API_KEY`. Use short model ids such as `auto`, `glm-5p3`, `kimi-k3p1-pro`, or `deepseek-v4p1-flash-1214-ultrafast`; the live serverless listing supplies the plan's models and prices. Requires a Nexus plan (Pro, Max, Ultra, or Enterprise).
 
