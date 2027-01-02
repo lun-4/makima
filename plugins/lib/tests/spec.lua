@@ -1484,7 +1484,8 @@ case("set_markdown_builds_only_the_lines_it_keeps", function()
   eq(buf.lines[#buf.lines][1][1], "99998 lines omitted", "after the rendering")
 end)
 
-local REFERENCES_ONLY = "[makima]: https://example.com"
+-- Markdown that the renderer draws as no line at all.
+local RENDERS_NOTHING = "<br>"
 
 case("set_markdown_keeps_plain_lines_when_nothing_renders", function()
   local buf = mock_buf()
@@ -1493,15 +1494,15 @@ case("set_markdown_keeps_plain_lines_when_nothing_renders", function()
   makima.async.run = function(task)
     task()
   end
-  local ok, err = pcall(view.set_markdown, view, REFERENCES_ONLY)
+  local ok, err = pcall(view.set_markdown, view, RENDERS_NOTHING)
   makima.async.run = original_run
   assert(ok, tostring(err))
-  eq(buf.lines[1][1][1], REFERENCES_ONLY)
+  eq(buf.lines[1][1][1], RENDERS_NOTHING)
 end)
 
 case("restore_markdown_keeps_plain_lines_when_nothing_renders", function()
-  local buf = ToolView.restore_markdown(REFERENCES_ONLY, false, { width = 80 })
-  eq(buf:get_lines()[1][1][1], REFERENCES_ONLY)
+  local buf = ToolView.restore_markdown(RENDERS_NOTHING, false, { width = 80 })
+  eq(buf:get_lines()[1][1][1], RENDERS_NOTHING)
 end)
 
 for _, c in ipairs({

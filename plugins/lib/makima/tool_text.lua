@@ -15,8 +15,8 @@ function M.markdown(text, width)
   return ok and type(lines) == "table" and lines or nil
 end
 
--- Whether any of the Markdown {lines} shows some text. A note of only
--- reference definitions renders as one blank line.
+-- Whether any of the Markdown {lines} shows some text: a lone `<br>`
+-- renders as no line at all.
 function M.shows_text(lines)
   for _, line in ipairs(lines) do
     for _, span in ipairs(line) do
