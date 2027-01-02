@@ -27,6 +27,8 @@ return {
   { module = "openrouter", kind = "compat" },
   { module = "requesty", kind = "compat" },
   { module = "tensorx", kind = "compat" },
+  { module = "fireworks_nexus", kind = "compat" },
+  { module = "commandcode", own_route = true },
   { module = "stencil" },
   { module = "ollama", kind = "local" },
   { module = "llama_cpp", kind = "local" },
