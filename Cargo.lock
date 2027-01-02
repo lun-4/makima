@@ -4672,6 +4672,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "unicode-width",
+ "url",
  "wait-timeout",
  "windows-sys 0.61.2",
 ]
