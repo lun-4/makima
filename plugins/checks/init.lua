@@ -156,7 +156,9 @@ makima.api.create_autocmd("ToolDone", {
     -- The agent's own directory, which its tools resolved the path against. An
     -- ACP session has one of its own, whatever directory the server runs in.
     local cwd = data.cwd
-    if not cwd or not is_checked(data.input.path, cwd) then
+    -- The input as the model wrote it, before the tool resolved its aliases.
+    local path = data.input.path or data.input.file_path
+    if not cwd or not path or not is_checked(path, cwd) then
       return
     end
     if checks[cwd] then

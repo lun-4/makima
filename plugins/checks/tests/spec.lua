@@ -258,6 +258,13 @@ case("relative_paths_count_from_the_working_directory", function()
   eq(#jobs, 1)
 end)
 
+case("an_edit_that_names_its_file_file_path_is_checked", function()
+  setup("rs")
+  exit_at(1, 1, 0)
+  done(nil, { input = { file_path = "src/main.rs" } })
+  eq(#jobs, 1)
+end)
+
 case("the_check_runs_in_the_directory_of_the_agent_and_not_of_the_process", function()
   setup()
   exit_at(1, 1, 0)
