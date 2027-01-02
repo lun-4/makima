@@ -10490,10 +10490,23 @@ function M.markdown(text, width)
   return ok and type(lines) == "table" and lines or nil
 end
 
+-- Whether any of the Markdown {lines} shows some text: a lone `<br>`
+-- renders as no line at all.
+function M.shows_text(lines)
+  for _, line in ipairs(lines) do
+    for _, span in ipairs(line) do
+      if span[1] ~= "" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 -- The Markdown lines of {text}, else {text} as one plain line.
 function M.markdown_or_plain(text, width)
   local lines = M.markdown(text, width)
-  if not lines or #lines == 0 then
+  if not lines or not M.shows_text(lines) then
     return { { { text, "" } } }
   end
   return lines
@@ -10558,7 +10571,8 @@ function ToolView:set_highlight(content, ext)
 -- highlight thread, which a busy machine can make slow, so a tool call must
 -- never wait on it. An {opts.prefix} span starts every line, narrowing the
 -- wrap width to fit it. Only the source lines the view keeps are rendered,
--- and the rest count as omitted. Returns false when {text} is empty.
+-- and the rest count as omitted. A rendering that shows no text keeps the
+-- plain lines. Returns false when {text} is empty.
 function ToolView:set_markdown(text, opts)
 
 -- Shows {content} of the file at {path}: Markdown rendered, anything else
