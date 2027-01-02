@@ -853,7 +853,7 @@ impl<'h> Agent<'h> {
         let held = self.held_prefix(&fresh);
         let withheld = held
             .as_ref()
-            .map(|prefix| prefix.withheld(&fresh, self.mode_tools()))
+            .map(|prefix| prefix.withheld(&fresh, self.mode_tools(), self.tools.filter()))
             .unwrap_or_default();
         fresh.retain_tools(|name| !outside_mode.contains(name));
         Ok(match held {
@@ -935,7 +935,9 @@ impl<'h> Agent<'h> {
             .filter(|prefix| prefix.holds_history(origin));
         let prefix = match held {
             Some(prefix) => {
-                if self.is_session_root() && prefix.untold_tool_change(&fresh, self.mode_tools()) {
+                if self.is_session_root()
+                    && prefix.untold_tool_change(&fresh, self.mode_tools(), self.tools.filter())
+                {
                     self.post_notice(TOOLS_CHANGED_NOTICE);
                 }
                 prefix
