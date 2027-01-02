@@ -110,6 +110,18 @@ fn cut_keeps_the_prompt_when_the_copy_fails() {
     assert!(notice.contains(COPY_ERROR), "{notice}");
 }
 
+/// OSC 52 is all that is left, and the terminal never says whether it took it.
+#[test]
+fn cut_keeps_the_prompt_when_only_the_terminal_may_have_it() {
+    let mut app = app_with_prompt(None);
+    app.clipboard = ClipboardState::stub_terminal_only();
+
+    press(&mut app, (KeyCode::Char('y'), CTRL_SHIFT));
+
+    assert_eq!(app.input_box.buffer.value(), PROMPT);
+    assert_eq!(notices(&app), [FLASH_PROMPT_SENT_KEPT]);
+}
+
 #[test_case(BuiltinAction::CopyPrompt ; "copy")]
 #[test_case(BuiltinAction::CutPrompt ; "cut")]
 fn an_empty_prompt_copies_nothing(action: BuiltinAction) {
@@ -296,14 +308,22 @@ fn the_help_window_shows_the_keys_as_they_are_bound() {
     assert!(row_of(CUT_ROW).is_none(), "a released action has no row");
 }
 
-#[test]
-fn esc_stops_a_turn_whatever_it_is_bound_to() {
+#[test_case(ESC, BuiltinAction::Help ; "esc_help")]
+#[test_case(ESC, BuiltinAction::DeferInput ; "esc_defer_input")]
+#[test_case(ESC, BuiltinAction::ResumeAutoScroll ; "esc_resume_auto_scroll")]
+#[test_case(CTRL_C, BuiltinAction::Help ; "ctrl_c_help")]
+#[test_case(CTRL_C, BuiltinAction::DeferInput ; "ctrl_c_defer_input")]
+#[test_case(CTRL_C, BuiltinAction::ResumeAutoScroll ; "ctrl_c_resume_auto_scroll")]
+fn stop_key_stops_a_turn_whatever_it_is_bound_to(
+    key: (KeyCode, KeyModifiers),
+    action: BuiltinAction,
+) {
     let mut app = streaming_app();
     app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
     app.last_esc = Some(Instant::now());
-    bind(&mut app, ESC, KeymapRhs::Action(BuiltinAction::Help));
+    bind(&mut app, key, KeymapRhs::Action(action));
 
-    let actions = press(&mut app, ESC);
+    let actions = press(&mut app, key);
 
     assert!(matches!(actions.first(), Some(Action::CancelAgent)));
     assert!(!app.help_modal.is_open());
