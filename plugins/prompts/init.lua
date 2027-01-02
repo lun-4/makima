@@ -147,6 +147,8 @@ local RETIRED_TOOL = "Do not call it again."
 
 local OUTSIDE_MODE_TOOL = "Use only the tools this mode allows."
 
+local AWAY_TOOL = "It may come back later; until then, work without it."
+
 local function many(name)
   return { name = name, kind = "many" }
 end
@@ -191,3 +193,4 @@ makima.api.register_prompt_text({ name = "saved_output", text = SAVED_OUTPUT })
 makima.api.register_prompt_text({ name = "changed_values", text = CHANGED_VALUES })
 makima.api.register_prompt_text({ name = "retired_tool", text = RETIRED_TOOL })
 makima.api.register_prompt_text({ name = "outside_mode_tool", text = OUTSIDE_MODE_TOOL })
+makima.api.register_prompt_text({ name = "away_tool", text = AWAY_TOOL })

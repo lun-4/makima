@@ -22,6 +22,7 @@ const COMPACTION_CONTINUE: &str = "Continue with the next step; do not stop just
 const CHANGED_VALUES: &str = "These values changed since your system prompt was written. Each replaces what the system prompt says about it.";
 const RETIRED_TOOL: &str = "Do not call it again.";
 const OUTSIDE_MODE_TOOL: &str = "Use only the tools this mode allows.";
+const AWAY_TOOL: &str = "It may come back later; until then, work without it.";
 
 #[test_case(TextId::EmptyResponse, EMPTY_RESPONSE ; "empty_response")]
 #[test_case(TextId::OutputLimit, OUTPUT_LIMIT ; "output_limit")]
@@ -32,6 +33,7 @@ const OUTSIDE_MODE_TOOL: &str = "Use only the tools this mode allows.";
 #[test_case(TextId::ChangedValues, CHANGED_VALUES ; "changed_values")]
 #[test_case(TextId::RetiredTool, RETIRED_TOOL ; "retired_tool")]
 #[test_case(TextId::OutsideModeTool, OUTSIDE_MODE_TOOL ; "outside_mode_tool")]
+#[test_case(TextId::AwayTool, AWAY_TOOL ; "away_tool")]
 fn bundled_text_keeps_its_words(id: TextId, expected: &str) {
     let (handle, _guard) =
         spawn_host_with_fs_for_tests(BUNDLE, DEFAULT_BUILTINS, Arc::new(InMemoryFs::new()), None);

@@ -23,7 +23,9 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
-use crate::agent::prefix::{NOTE_PREFIX, RETIRED_TOOL_REFUSAL};
+use crate::agent::prefix::{
+    AWAY_TOOL_REFUSAL, NOTE_PREFIX, OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL,
+};
 use crate::agent::test_support::{Captured, Ended, MockProvider, dyn_provider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
@@ -31,11 +33,13 @@ use crate::agent::{
 };
 use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
-use crate::mcp::{test_support::gated_session, tool_names};
+use crate::mcp::test_support::{gated_session, stub_upfront_session_with_result};
+use crate::mcp::tool_names;
 use crate::permissions::PermissionManager;
 use crate::prompt::test_support::{
-    COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT, OUTPUT_LIMIT_TEXT,
-    RETIRED_TOOL_TEXT, TEST_TEMPLATE, with_test_prompts, with_test_template, with_test_texts,
+    AWAY_TOOL_TEXT, COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT,
+    OUTPUT_LIMIT_TEXT, OUTSIDE_MODE_TOOL_TEXT, RETIRED_TOOL_TEXT, TEST_TEMPLATE, with_test_prompts,
+    with_test_template, with_test_texts,
 };
 use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
@@ -77,6 +81,11 @@ const GONE_TOOL: &str = "gone_tool";
 const NEW_TOOL: &str = "new_tool";
 const TURNS: usize = 4;
 const MCP_PROBE: &str = "late_probe";
+const MCP_QUALIFIED_PROBE: &str = "srv.probe";
+const MCP_WIRE_PROBE: &str = "srv__probe";
+const MCP_RESULT: &str = "probed";
+const AUDIT_MODE: &str = "audit";
+const TOOL_RAN: &str = "ran";
 
 struct MockInterruptSource {
     commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -3959,37 +3968,6 @@ fn tool_context_needs_an_admitted_cwd() {
 }
 
 #[test]
-fn mode_tools_swaps_requested_toolset() {
-    let modes = crate::ModeRegistry::builtin();
-    modes
-        .define(crate::ModeDefSpec {
-            name: "audit".into(),
-            tools: Some(vec!["read".into(), "grep".into()]),
-            ..Default::default()
-        })
-        .unwrap();
-    let all = serde_json::json!([
-        {"name": "read"},
-        {"name": "write"},
-        {"name": "grep"},
-        {"name": "task"},
-    ]);
-    let def = modes.current(&AgentMode::Custom(crate::ModeId::Custom("audit".into())));
-    let tools = def
-        .tools
-        .as_ref()
-        .map(|names| filter_tools(&all, names))
-        .unwrap_or_else(|| all.clone());
-    let names: Vec<&str> = tools
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["name"].as_str())
-        .collect();
-    assert_eq!(names, ["read", "grep"]);
-}
-
-#[test]
 fn missing_custom_mode_fails_closed() {
     let mut history = History::new(Vec::new());
     let (mut agent, _rx) = make_agent(MockProvider::replying(vec![]), &mut history);
@@ -5663,5 +5641,175 @@ fn mcp_tools_that_arrive_later_follow_the_recorded_tools() {
         assert_eq!(second[..first.len()], first[..]);
         assert_eq!(second.len(), first.len() + 1);
         assert!(second[first.len()].ends_with(MCP_PROBE), "{second:?}");
+    });
+}
+
+/// One turn of an agent with the local tools {tools} that keeps its prefix
+/// in {slot}, set up further by {configure}, and its events.
+async fn prefixed_turn(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    tools: &[&str],
+    configure: impl FnOnce(&mut Agent<'_>),
+) -> Vec<Envelope> {
+    let (mut agent, events) = make_agent(dyn_provider(provider), history);
+    agent.prompt_slots = Arc::new(with_test_prompts());
+    agent.system = FIRST_SYSTEM.into();
+    agent.prefix = Some(slot.clone());
+    let local = tools.iter().map(|name| {
+        let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+            Box::pin(async { Ok(TOOL_RAN.into()) })
+        });
+        ((*name).to_owned(), tool)
+    });
+    agent = agent.with_local_tools(Arc::new(local.collect()));
+    agent.tools = RequestTools::assembled(tool_schemas(tools), &agent.config, &agent.model);
+    configure(&mut agent);
+    run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+    drop(agent);
+    events.drain().collect()
+}
+
+fn tools_changed_notices(events: &[Envelope]) -> usize {
+    events
+        .iter()
+        .filter(|envelope| {
+            matches!(&envelope.event, AgentEvent::Post(post) if post.text == TOOLS_CHANGED_NOTICE)
+        })
+        .count()
+}
+
+fn tool_results(request: &Captured) -> Vec<(&str, bool)> {
+    request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A prefix recorded in a mode with fewer tools holds the others too: a
+/// call to one of them is refused while the mode lasts and runs once it
+/// ends, and nobody is told to reload.
+#[test]
+fn a_prefix_recorded_in_a_mode_with_fewer_tools_keeps_the_others() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                tool_call_response(GONE_TOOL, "t1"),
+                text_response(StopReason::EndTurn),
+                tool_call_response(GONE_TOOL, "t2"),
+                text_response(StopReason::EndTurn),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let mut posted = 0;
+        for in_mode in [true, false] {
+            let events = prefixed_turn(
+                &provider,
+                &mut history,
+                &slot,
+                &[KEPT_TOOL, GONE_TOOL],
+                move |agent| {
+                    if in_mode {
+                        agent
+                            .modes
+                            .define(crate::ModeDefSpec {
+                                name: AUDIT_MODE.into(),
+                                tools: Some(vec![KEPT_TOOL.into()]),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        agent.mode = AgentMode::Custom(crate::ModeId::Custom(AUDIT_MODE.into()));
+                    }
+                },
+            )
+            .await;
+            posted += tools_changed_notices(&events);
+        }
+        assert_eq!(posted, 0);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let listed = tool_schemas(&[KEPT_TOOL, GONE_TOOL]);
+        assert!(requests.iter().all(|request| request.tools == listed));
+        let refused = format!("{OUTSIDE_MODE_REFUSAL} {OUTSIDE_MODE_TOOL_TEXT}");
+        assert_eq!(
+            tool_results(requests.last().unwrap()),
+            [(refused.as_str(), true), (TOOL_RAN, false)]
+        );
+    });
+}
+
+/// An MCP tool in the recorded list whose server went away is refused as
+/// not there right now, since the server may come back.
+#[test]
+fn a_recorded_mcp_tool_whose_server_left_is_away() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_call_response(MCP_WIRE_PROBE, "t1"),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let connected =
+            stub_upfront_session_with_result(&[(MCP_QUALIFIED_PROBE, MCP_PROBE)], MCP_RESULT);
+        for mcp in [Some(connected), None] {
+            prefixed_turn(&provider, &mut history, &slot, &[KEPT_TOOL], move |agent| {
+                agent.mcp = mcp;
+            })
+            .await;
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert!(tool_names(&requests[0].tools).contains(&MCP_WIRE_PROBE));
+        assert_eq!(requests[1].tools, requests[0].tools);
+        let away = format!("{AWAY_TOOL_REFUSAL} {AWAY_TOOL_TEXT}");
+        assert_eq!(
+            tool_results(requests.last().unwrap()),
+            [(away.as_str(), true)]
+        );
+    });
+}
+
+/// `/reload-context` rebuilds only the root's prefix, so only the root
+/// tells the user that its tools changed.
+#[test_case(true ; "root")]
+#[test_case(false ; "subagent")]
+fn only_the_root_is_told_to_reload(root: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let parent = AgentId::generate();
+        let agent_id = AgentId::generate();
+        let journal = Arc::new(SessionJournal::default());
+        let mut agents = vec![test_record(agent_id, (!root).then_some(parent))];
+        if !root {
+            agents.push(test_record(parent, None));
+        }
+        journal
+            .commit(JournalCommit {
+                agents,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut history = History::new(Vec::new()).with_journal(agent_id, journal);
+        let slot = PrefixSlot::default();
+        let mut posted = 0;
+        for tools in [&[KEPT_TOOL, GONE_TOOL][..], &[KEPT_TOOL]] {
+            let events = prefixed_turn(&provider, &mut history, &slot, tools, |agent| {
+                agent.agent_id = agent_id;
+            })
+            .await;
+            posted += tools_changed_notices(&events);
+        }
+        assert_eq!(posted, usize::from(root));
     });
 }

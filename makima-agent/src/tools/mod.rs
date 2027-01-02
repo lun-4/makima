@@ -52,7 +52,9 @@ use humantime::format_duration;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
-use crate::agent::prefix::{OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL, Withheld, WithheldTools};
+use crate::agent::prefix::{
+    AWAY_TOOL_REFUSAL, OUTSIDE_MODE_REFUSAL, RETIRED_TOOL_REFUSAL, Withheld, WithheldTools,
+};
 pub use crate::calls::CallOrigin;
 use crate::calls::{CallRef, CallScope};
 use crate::cancel::{CancelMap, CancelToken};
@@ -664,6 +666,7 @@ impl ToolContext {
         let (fact, advice) = match self.withheld_tools.get(name)? {
             Withheld::Retired => (RETIRED_TOOL_REFUSAL, TextId::RetiredTool),
             Withheld::OutsideMode => (OUTSIDE_MODE_REFUSAL, TextId::OutsideModeTool),
+            Withheld::Away => (AWAY_TOOL_REFUSAL, TextId::AwayTool),
         };
         Some(match self.prompt_slots.text(advice) {
             Some(advice) => format!("{fact} {advice}"),

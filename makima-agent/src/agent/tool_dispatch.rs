@@ -793,16 +793,28 @@ fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
 
 pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
     let resolved = resolve(ctx, name);
-    let Some(mode) = ctx.mode_def.as_ref() else {
-        return false;
-    };
-    if mode
-        .tools
-        .as_ref()
-        .is_some_and(|names| !lists_tool(names, &resolved))
-    {
-        return false;
-    }
+    in_mode(ctx, &resolved) && offered(ctx, &resolved)
+}
+
+/// Whether {name} could be advertised in a mode that allows every tool.
+pub(crate) fn offered_in_any_mode(ctx: &ToolContext, name: &str) -> bool {
+    offered(ctx, &resolve(ctx, name))
+}
+
+/// Whether the current mode allows {name}.
+pub(crate) fn mode_allows(ctx: &ToolContext, name: &str) -> bool {
+    in_mode(ctx, &resolve(ctx, name))
+}
+
+fn in_mode(ctx: &ToolContext, resolved: &Resolved<'_>) -> bool {
+    ctx.mode_def.as_ref().is_some_and(|mode| {
+        mode.tools
+            .as_ref()
+            .is_none_or(|names| lists_tool(names, resolved))
+    })
+}
+
+fn offered(ctx: &ToolContext, resolved: &Resolved<'_>) -> bool {
     let available = match &resolved.route {
         Route::Native(entry) => {
             entry.tool.audience().contains(ctx.audience)
@@ -814,7 +826,7 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
         Route::ToolSearch(_) => ctx.tool_filter.matches_mcp(TOOL_SEARCH_TOOL_NAME),
         Route::Unknown => false,
     };
-    available && binding_matches(&resolved, ctx)
+    available && binding_matches(resolved, ctx)
 }
 
 fn authorize_mode(resolved: &Resolved<'_>, ctx: &ToolContext) -> Result<(), String> {
