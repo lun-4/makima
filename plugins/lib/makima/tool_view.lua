@@ -271,10 +271,17 @@ end
 -- draws the view into a buf of its own redraws. Rendering hops to the
 -- highlight thread, which a busy machine can make slow, so a tool call must
 -- never wait on it. An {opts.prefix} span starts every line, narrowing the
--- wrap width to fit it. Returns false when {text} is empty.
+-- wrap width to fit it. Only the source lines the view keeps are rendered,
+-- and the rest count as omitted. Returns false when {text} is empty.
 function ToolView:set_markdown(text, opts)
   opts = opts or {}
-  if type(text) ~= "string" or text == "" then
+  if type(text) ~= "string" then
+    return false
+  end
+  if text:sub(-1) == "\n" then
+    text = text:sub(1, -2)
+  end
+  if text == "" then
     return false
   end
   local prefix = opts.prefix
@@ -286,11 +293,17 @@ function ToolView:set_markdown(text, opts)
       self:append(line)
     end
   end
+  local source_lines = makima.split(text, "\n")
   local plain = {}
-  for _, line in ipairs(makima.split(text, "\n")) do
+  for _, line in ipairs(source_lines) do
     plain[#plain + 1] = { { line } }
   end
   append_lines(plain)
+  local omitted = 0
+  if self.keep == "head" and #source_lines > self.max_expand_lines then
+    omitted = #source_lines - self.max_expand_lines
+    text = table.concat(source_lines, "\n", 1, self.max_expand_lines)
+  end
   local prefix_cols = prefix and utf8.len(prefix) or 0
   local width =
     math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS - prefix_cols, ToolView.MIN_BODY_COLS)
@@ -301,6 +314,8 @@ function ToolView:set_markdown(text, opts)
     end
     self:clear()
     append_lines(lines)
+    self.skipped = self.skipped + omitted
+    self.all_skipped = self.all_skipped + omitted
     self:finish()
     if opts.on_rendered then
       opts.on_rendered()

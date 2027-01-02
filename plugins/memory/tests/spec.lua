@@ -649,9 +649,16 @@ case("handler_reports_an_unknown_command_without_a_directory", function()
   eq(memory.handler({ command = "list" }, ctx).llm_output, "error: " .. cwd_err)
 end)
 
-for _, c in ipairs({ { "notes.md", 1 }, { "notes", 1 }, { "notes.toml", 0 } }) do
-  local path, expected = c[1], c[2]
-  case("restore_draws_markdown_of_" .. path, function()
+for _, c in ipairs({
+  { name = "notes.md", input = { command = "write", path = "notes.md", content = "**a**" }, want = 1 },
+  { name = "notes", input = { command = "write", path = "notes", content = "**a**" }, want = 1 },
+  { name = "notes.toml", input = { command = "write", path = "notes.toml", content = "a" }, want = 0 },
+  { name = "read", input = { command = "read", path = "notes.md" }, want = 1 },
+  { name = "error", input = { command = "read", path = "notes.md" }, is_error = true, want = 0 },
+  { name = "list", input = { command = "list" }, want = 0 },
+  { name = "delete", input = { command = "delete", path = "notes.md" }, want = 0 },
+}) do
+  case("restore_draws_markdown_of_" .. c.name, function()
     local memory
     local register_tool = makima.api.register_tool
     makima.api.register_tool = function(spec)
@@ -685,11 +692,11 @@ for _, c in ipairs({ { "notes.md", 1 }, { "notes", 1 }, { "notes.toml", 0 } }) d
         return nil
       end,
     }
-    local ok, err = pcall(memory.restore, { command = "write", path = path, content = "**a**" }, "", false, ctx)
+    local ok, err = pcall(memory.restore, c.input, "**out**", c.is_error or false, ctx)
     makima.ui.buf, makima.ui.markdown = original.buf, original.markdown
     makima.ui.highlight, makima.async.run = original.highlight, original.run
     assert(ok, tostring(err))
-    eq(calls, expected)
+    eq(calls, c.want)
   end)
 end
 

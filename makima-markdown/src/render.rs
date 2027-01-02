@@ -13,7 +13,7 @@ use makima_highlight::{CodeHighlighter, StyledSegment, TAB_SPACES};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::nested::{Nested, is_markdown};
+use crate::nested::{Nested, holds_document};
 use crate::table::{Align, Column, TableRow, border_width, constrain_widths, draw, natural_widths};
 use crate::{
     Block, Cell, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind, code_lines, parse,
@@ -261,6 +261,7 @@ impl Renderer {
             width,
             wrap_paragraphs: self.wrap_paragraphs,
             depth: 0,
+            documents: 0,
         };
 
         for block in &blocks {
@@ -280,6 +281,8 @@ struct RenderCtx<'a> {
     wrap_paragraphs: bool,
     /// How many quotes and list items are around what is drawn.
     depth: usize,
+    /// How many documents in code blocks are around what is drawn.
+    documents: usize,
 }
 
 struct RenderState<'a> {
@@ -368,7 +371,7 @@ fn render_block(
         Block::Code {
             fence: Some(fence),
             code,
-        } if is_markdown(&ctx.text[fence.clone()]) => {
+        } if holds_document(&ctx.text[fence.clone()], ctx.documents) => {
             ensure_blank_line(lines);
             render_nested(code, lines, state, ctx);
             ensure_blank_line(lines);
@@ -415,6 +418,7 @@ fn render_block(
                 width,
                 wrap_paragraphs: false,
                 depth: ctx.depth + 1,
+                documents: ctx.documents,
             };
             let mut quoted = Vec::new();
             for block in blocks {
@@ -453,6 +457,7 @@ fn render_nested(
         width,
         wrap_paragraphs: false,
         depth: ctx.depth + 1,
+        documents: ctx.documents + 1,
     };
     let mut document = Vec::new();
     for block in &parse(&nested.text) {
@@ -531,6 +536,7 @@ fn render_item(
         width: ctx.width.saturating_sub(indent as u16),
         wrap_paragraphs: ctx.wrap_paragraphs,
         depth: ctx.depth + 1,
+        documents: ctx.documents,
     };
     let mut item = Vec::new();
     for block in blocks {
@@ -1614,6 +1620,15 @@ mod tests {
     #[test_case("- ```md\n  a\n  b\n  ```", &["• ", "  │ a", "  │ b"]; "in_a_list")]
     fn nested_markdown_layout(text: &str, expected: &[&str]) {
         assert_eq!(lines_text(&render(text, 12)), expected);
+    }
+
+    #[test]
+    fn documents_in_code_blocks_nest_only_so_deep() {
+        use crate::nested::MAX_DOCUMENTS;
+        let text = format!("{}x", "```md\n".repeat(MAX_DOCUMENTS + 2));
+        let rows = lines_text(&render(&text, 0));
+        let bars = CODE_BAR.repeat(MAX_DOCUMENTS + 1);
+        assert_eq!(rows.last(), Some(&format!("{bars}x")), "{rows:?}");
     }
 
     #[test]

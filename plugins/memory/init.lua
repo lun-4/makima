@@ -178,9 +178,16 @@ makima.api.register_tool({
     return table.concat(parts, " ")
   end,
 
-  restore = function(input, output, _is_error, ctx)
-    local content = (input.command == "write" and input.content) or output
-    return render_content(content, input.path or "memory.md", ctx)
+  -- Only a note is drawn as its file; errors, lists and the like stay as written.
+  restore = function(input, output, is_error, ctx)
+    if not is_error and input.path then
+      if input.command == "write" and input.content then
+        return render_content(input.content, input.path, ctx)
+      elseif input.command == "read" then
+        return render_content(output, input.path, ctx)
+      end
+    end
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "other"))
   end,
 
   mutable_path = function(input, ctx)

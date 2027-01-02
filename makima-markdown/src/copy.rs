@@ -13,7 +13,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Tag, TagEnd};
 
 use crate::mask::mask;
-use crate::nested::{Nested, is_markdown};
+use crate::nested::{Nested, holds_document};
 use crate::parse::{ESCAPED_PIPE, code_in_span, events, has_url, link_target, parse};
 use crate::render::{Line, Source, rendered_text};
 use crate::{Block, InlineLine, InlineSpan, Row, SpanKind, code_lines, split_fence};
@@ -88,7 +88,7 @@ impl Selection {
     /// `text` is what the drawn lines were rendered from.
     pub fn copy(&self, text: &str) -> String {
         let text = rendered_text(text);
-        let copier = Copier::new(text, self.range.clone());
+        let copier = Copier::new(text, self.range.clone(), 0);
         copier.copy(&parse(text), self.max_depth).join("\n")
     }
 }
@@ -156,20 +156,28 @@ struct Copier<'a> {
     /// The selected source.
     range: Range<usize>,
     formatting: Vec<Formatting>,
+    /// How many documents in code blocks are around `text`.
+    documents: usize,
 }
 
 impl<'a> Copier<'a> {
-    fn new(text: &'a str, range: Range<usize>) -> Self {
+    fn new(text: &'a str, range: Range<usize>, documents: usize) -> Self {
         Self {
             text,
             range,
             formatting: formatting(text),
+            documents,
         }
     }
 
     /// The copier of the Markdown in a code block.
     fn nested<'b>(&self, nested: &'b Nested) -> Copier<'b> {
-        Copier::new(&nested.text, nested.inner_range(&self.range))
+        let range = nested.inner_range(&self.range);
+        Copier::new(&nested.text, range, self.documents + 1)
+    }
+
+    fn holds_document(&self, fence: &Range<usize>) -> bool {
+        holds_document(&self.text[fence.clone()], self.documents)
     }
 
     /// The context can be `max_depth` containers deep.
@@ -187,7 +195,7 @@ impl<'a> Copier<'a> {
                         fence: Some(fence),
                         code,
                     },
-                ] if is_markdown(&self.text[fence.clone()]) => {
+                ] if self.holds_document(fence) => {
                     let nested = Nested::new(self.text, code);
                     let blocks = parse(&nested.text);
                     return self.nested(&nested).copy(&blocks, max_depth - depth - 1);
@@ -262,13 +270,15 @@ impl<'a> Copier<'a> {
             match run {
                 [Block::Rule(range)] => lines.push(self.text[range.clone()].trim_end().to_owned()),
                 [Block::Code { fence, code }] => {
-                    let Some(fence) = fence.clone().map(|fence| &self.text[fence]) else {
+                    let Some(fence) = fence.clone() else {
                         let code = self.code(code);
                         lines.extend(code.iter().map(|line| format!("{CODE_INDENT}{line}")));
                         continue;
                     };
+                    let holds_document = self.holds_document(&fence);
+                    let fence = &self.text[fence];
                     lines.push(fence.to_owned());
-                    if is_markdown(fence) {
+                    if holds_document {
                         let nested = Nested::new(self.text, code);
                         lines.extend(self.nested(&nested).blocks(&parse(&nested.text)));
                     } else {
@@ -593,6 +603,13 @@ mod tests {
     #[test_case("- x\n  ```md\n  **y** z\n  ```", "y z", "**y** z"; "in_a_list")]
     fn copied_nested_markdown(markdown: &str, selected: &str, expected: &str) {
         assert_eq!(copy_drawn(markdown, 12, selected), expected);
+    }
+
+    #[test]
+    fn a_long_run_of_markdown_fences_keeps_the_stack() {
+        const FENCES: usize = 5_000;
+        let markdown = format!("{}x", "```md\n".repeat(FENCES));
+        assert_eq!(copy_drawn(&markdown, NO_WRAP, "x"), "x");
     }
 
     const TABLE: &str = "| a | b |\n|:--|---|\n| c | `d\\|e` f |\n| g | h |\ni";

@@ -121,10 +121,7 @@ const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
         "namespace",
         "entity.name.namespace, entity.name.module, meta.path",
     ),
-    (
-        "markup.raw",
-        "markup.raw, markup.raw.inline, markup.raw.block",
-    ),
+    ("markup.raw", "markup.raw, markup.raw.block"),
     // Helix means the list marker, but TextMate's `markup.list` spans the whole
     // item, which would leave inline code as the only uncoloured text in it.
     // The trailing `.markdown` lets the numbered key outrank the plain one.
@@ -160,8 +157,11 @@ const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
     ("operator", "keyword.operator"),
 ];
 /// Inline code in Markdown source. It takes the colour of `inline_code`, and the font
-/// style of what is around it.
-const INLINE_CODE_SCOPE: &str = "markup.raw";
+/// style of what is around it. Code blocks keep `markup.raw`.
+const INLINE_CODE_SCOPE: &str = "markup.raw.inline";
+/// Code in Markdown source, whose rule also reaches inline code. Without modifiers of its
+/// own it keeps the font style around it, as bold or italics hold inline code.
+const RAW_SCOPE: &str = "markup.raw";
 
 pub struct ThemeEntry {
     pub name: &'static str,
@@ -754,17 +754,18 @@ fn style_def_to_syn(def: &StyleDef, raw_palette: &HashMap<String, String>) -> St
     }
 }
 
-/// Keeps the font style around inline code, unless the theme gives it one.
-fn inline_code_syn(style: StyleModifier, inline_code: Style) -> StyleModifier {
-    let foreground = match inline_code.fg {
-        Some(Color::Rgb(r, g, b)) => Some(SynColor { r, g, b, a: 0xFF }),
-        _ => style.foreground,
+fn inline_code_item(inline_code: Style) -> Option<ThemeItem> {
+    let Some(Color::Rgb(r, g, b)) = inline_code.fg else {
+        return None;
     };
-    StyleModifier {
-        foreground,
-        font_style: style.font_style.filter(|font| !font.is_empty()),
-        ..style
-    }
+    Some(ThemeItem {
+        scope: INLINE_CODE_SCOPE.parse().ok()?,
+        style: StyleModifier {
+            foreground: Some(SynColor { r, g, b, a: 0xFF }),
+            background: None,
+            font_style: None,
+        },
+    })
 }
 
 fn build_syntax_theme(
@@ -786,10 +787,12 @@ fn build_syntax_theme(
         ..Default::default()
     };
 
+    let inline_code = inline_code_item(inline_code);
     let mut scopes = Vec::new();
 
     for (key, value) in toml_table {
-        if RESERVED_KEYS.contains(&key.as_str()) || key.starts_with("ui.") {
+        let replaced = inline_code.is_some() && key == INLINE_CODE_SCOPE;
+        if replaced || RESERVED_KEYS.contains(&key.as_str()) || key.starts_with("ui.") {
             continue;
         }
 
@@ -808,22 +811,13 @@ fn build_syntax_theme(
             continue;
         };
 
-        let style = style_def_to_syn(&def, raw_palette);
-        let style = if key == INLINE_CODE_SCOPE {
-            inline_code_syn(style, inline_code)
-        } else {
-            style
-        };
+        let mut style = style_def_to_syn(&def, raw_palette);
+        if key == RAW_SCOPE {
+            style.font_style = style.font_style.filter(|font| !font.is_empty());
+        }
         scopes.push(ThemeItem { scope, style });
     }
-    if !toml_table.contains_key(INLINE_CODE_SCOPE)
-        && let Ok(scope) = helix_to_textmate_scope(INLINE_CODE_SCOPE).parse::<ScopeSelectors>()
-    {
-        scopes.push(ThemeItem {
-            scope,
-            style: inline_code_syn(StyleModifier::default(), inline_code),
-        });
-    }
+    scopes.extend(inline_code);
 
     syntect::highlighting::Theme {
         name: None,
@@ -1487,6 +1481,28 @@ inline_code = { fg = "yellow" }
         let (text, fonts) = drawn_in(&theme, "markdown", line, YELLOW);
         assert_eq!(text, "b");
         assert_eq!(fonts, [font]);
+    }
+
+    /// Code blocks in Markdown source keep the colour of `markup.raw`.
+    #[test_case(&["```", "plain", "```"]; "untagged_fence")]
+    #[test_case(&["```rs", "plain", "```"]; "tagged_fence")]
+    #[test_case(&["", "    plain"]; "indented")]
+    fn markdown_code_blocks_keep_their_colour(lines: &[&str]) {
+        let theme = Theme::from_toml(SCOPED_TOML).unwrap();
+        let syntax = makima_highlight::syntax_for_token("markdown");
+        let mut highlighter = HighlightLines::new(syntax, &theme.syntax);
+        for line in lines {
+            let line = format!("{line}\n");
+            let segments = highlighter
+                .highlight_line(&line, makima_highlight::syntax_set())
+                .unwrap();
+            let inline: String = segments
+                .into_iter()
+                .filter(|(style, _)| style.foreground == YELLOW)
+                .map(|(_, text)| text)
+                .collect();
+            assert_eq!(inline, "", "{line:?}");
+        }
     }
 
     #[test]

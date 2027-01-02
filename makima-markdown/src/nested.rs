@@ -8,9 +8,17 @@ use crate::render::Source;
 use crate::split_fence;
 
 const MARKDOWN_LANGUAGES: [&str; 2] = ["markdown", "md"];
+/// Each document is parsed and drawn in a frame of its own, and a fence with a language
+/// cannot close a block, so a long run of them must not set the stack depth.
+pub(crate) const MAX_DOCUMENTS: usize = 4;
+
+/// Whether a code block with `fence` is drawn as a document, inside `documents` others.
+pub(crate) fn holds_document(fence: &str, documents: usize) -> bool {
+    documents < MAX_DOCUMENTS && is_markdown(fence)
+}
 
 /// Whether the fence of a code block says that it holds Markdown.
-pub(crate) fn is_markdown(fence: &str) -> bool {
+fn is_markdown(fence: &str) -> bool {
     let language = split_fence(fence).1.split_whitespace().next();
     language.is_some_and(|language| {
         MARKDOWN_LANGUAGES

@@ -1373,15 +1373,17 @@ case("set_highlight_toggle_keeps_lines_and_collapses_back", function()
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)
 
--- Runs {fn} with Markdown rendered as one line `RENDERED_MARKDOWN`, and the
--- tasks it starts held back. Returns how often Markdown was rendered and a
--- function that runs the held tasks.
 local RENDERED_MARKDOWN = "rendered"
+
+-- Runs {fn} with Markdown rendered as one line `RENDERED_MARKDOWN`, and the
+-- tasks it starts held back. Hands {fn} a function that runs the held tasks.
+-- Returns how often Markdown was rendered and the last text rendered.
 local function with_markdown(fn)
   local original = { markdown = makima.ui.markdown, run = makima.async.run }
-  local calls, tasks = 0, {}
-  makima.ui.markdown = function()
+  local calls, tasks, last = 0, {}, nil
+  makima.ui.markdown = function(text)
     calls = calls + 1
+    last = text
     return { { { RENDERED_MARKDOWN, "md" } } }
   end
   makima.async.run = function(task)
@@ -1394,7 +1396,7 @@ local function with_markdown(fn)
   end)
   makima.ui.markdown, makima.async.run = original.markdown, original.run
   assert(ok, tostring(err))
-  return calls
+  return calls, last
 end
 
 case("set_markdown_shows_plain_lines_until_rendered", function()
@@ -1428,11 +1430,24 @@ case("set_markdown_empty_text_returns_false", function()
     local buf = mock_buf()
     local view = ToolView.new(buf, { max_lines = 3 })
     eq(view:set_markdown(""), false)
+    eq(view:set_markdown("\n"), false)
     eq(view:set_markdown(nil), false)
     run_tasks()
     eq(buf.lines, nil, "nothing flushed for empty text")
   end)
   eq(calls, 0)
+end)
+
+case("set_markdown_renders_only_the_lines_it_keeps", function()
+  local buf = mock_buf()
+  local _, rendered = with_markdown(function(run_tasks)
+    local view = ToolView.new(buf, { max_lines = 10, max_expand_lines = 2, keep = "head" })
+    view:set_markdown("a\nb\nc\nd\n")
+    run_tasks()
+    view:toggle()
+  end)
+  eq(rendered, "a\nb")
+  eq(buf.lines[#buf.lines][1][1], "2 lines omitted")
 end)
 
 for _, c in ipairs({

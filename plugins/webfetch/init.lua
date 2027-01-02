@@ -68,12 +68,13 @@ local function strip_html(html)
   return trim(result)
 end
 
--- Whether a body fetched as {fmt}, with the content type {ct}, is Markdown.
-local function is_markdown(fmt, ct, is_html)
+-- Whether a body fetched as {fmt}, with the lowercase content type {ct}, is
+-- Markdown. HTML is once it {converted}.
+local function is_markdown(fmt, ct, converted)
   if fmt ~= "markdown" then
     return false
   end
-  if is_html then
+  if converted then
     return true
   end
   for _, markdown in ipairs(MARKDOWN_TYPES) do
@@ -135,10 +136,9 @@ makima.api.register_tool({
     return input.url
   end,
 
-  -- Plain: the content type is not saved, as `state` cannot go with
-  -- `output_limits`, and JSON or plain text must not be read as Markdown.
-  restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
+  restore = function(_input, output, is_error, ctx)
+    local state = ctx:state()
+    return body_view(output, not is_error and type(state) == "table" and state.markdown == true, ctx)
   end,
 
   handler = function(input, ctx)
@@ -169,31 +169,40 @@ makima.api.register_tool({
       return { llm_output = "error: HTTP " .. tostring(resp.status), is_error = true }
     end
 
-    local ct = resp.content_type or ""
+    local content_type = resp.content_type or ""
+    local ct = content_type:lower()
     if ct:find("^image/") and not ct:find("svg") then
       return { llm_output = "error: image content cannot be displayed as text", is_error = true }
     end
     -- Text never has NUL, PDFs and zips almost always do. The model can act on this error,
     -- not on a page of U+FFFD.
     if resp.body:find("\0", 1, true) then
-      return { llm_output = "error: binary content (" .. ct .. ") cannot be displayed as text", is_error = true }
+      return {
+        llm_output = "error: binary content (" .. content_type .. ") cannot be displayed as text",
+        is_error = true,
+      }
     end
 
     -- Decode before truncating, so the cut counts final bytes and not legacy ones that triple.
     local body = makima.text.to_utf8(resp.body)
     local is_html = ct:find("text/html") ~= nil
 
+    local converted = false
     if fmt == "markdown" and is_html then
-      local converted = makima.text.html_to_markdown(body)
-      body = converted or body
+      local markdown = makima.text.html_to_markdown(body)
+      converted = markdown ~= nil
+      body = markdown or body
     elseif fmt == "text" and is_html then
       body = strip_html(body)
     end
 
+    local markdown = is_markdown(fmt, ct, converted)
     return {
       llm_output = body,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = body_view(body, is_markdown(fmt, ct:lower(), is_html), ctx),
+      body = body_view(body, markdown, ctx),
+      -- What restore cannot tell from the output.
+      state = markdown and { markdown = true } or nil,
     }
   end,
 })
