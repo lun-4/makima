@@ -416,6 +416,10 @@ async fn set_title(
 /// deleted can be imported again, so remember what you imported if it should
 /// stay deleted.
 ///
+/// The session begins on the model the user switched to last. In print
+/// (`makima -p`), which keeps no recent models, and before any session runs,
+/// it begins on the placeholder model `unknown/unknown`.
+///
 /// @param messages table Array of messages in the shape `Agent:history` returns, oldest first.
 /// @param opts table Required fields:
 ///   `key` (string) names the conversation where it came from, such as its path.
