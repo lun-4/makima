@@ -60,6 +60,17 @@ fn start_threads(desk: &mut Machine, titles: &[&str]) {
     }
 }
 
+/// Allow stays disabled only for a moment, which a poll can miss on a loaded machine.
+fn latch_allow_disabled(page: &Page) {
+    page.eval(&format!(
+        "new MutationObserver((_, observer) => {{
+            if (document.querySelector('[role=dialog]') || {ALLOW}?.matches(':disabled') !== true) return;
+            observer.disconnect();
+            window.wasDisabled = true;
+        }}).observe(document.body, {{ attributes: true, attributeFilter: ['disabled'], childList: true, subtree: true }})"
+    ));
+}
+
 fn send(page: &Page, text: &str) {
     page.click("Message");
     page.write(text);
@@ -625,8 +636,9 @@ fn an_answer_right_after_a_menu_closes_does_not_count() {
             {ALLOW}.click();
         }}).observe(document.body, {{ childList: true, subtree: true }})"
     ));
+    latch_allow_disabled(&page);
     page.press("Escape");
-    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === true"));
+    page.wait_until("window.wasDisabled === true");
     page.wait_until(&takes);
     page.click("Allow");
     desk.home.provider.next_turn().finish("done");
@@ -665,8 +677,9 @@ fn an_answer_right_after_a_file_is_chosen_does_not_count() {
     ));
     let picture = desk.home.place.0.join("pixel.png");
     fs::write(&picture, PICTURE).unwrap();
+    latch_allow_disabled(&page);
     page.attach(&picture);
-    page.wait_until(&format!("{ALLOW}?.matches(':disabled') === true"));
+    page.wait_until("window.wasDisabled === true");
     page.wait_until(&takes);
     page.click("Allow");
     desk.home.provider.next_turn().finish("done");

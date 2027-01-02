@@ -246,9 +246,13 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
   );
 }
 
-/** It lies above the thread, as all but a panel do. */
-export function floats({ config }: WindowState): boolean {
-  return config.visible && config.split !== "panel";
+/** A panel stands above the field, unless it takes the keys: then it lies above the thread like the rest. */
+function isDocked({ config, focus }: WindowState): boolean {
+  return config.split === "panel" && !focus;
+}
+
+export function floats(window: WindowState): boolean {
+  return window.config.visible && !isDocked(window);
 }
 
 export function Windows({ here }: { here: Here }) {
@@ -261,7 +265,7 @@ export function Windows({ here }: { here: Here }) {
 
 /** Above the field, where they take neither the keys nor the conversation. */
 export function Panels({ here }: { here: Here }) {
-  const shown = surfaces(here.thread, "window").filter(([, { config }]) => config.visible && config.split === "panel");
+  const shown = surfaces(here.thread, "window").filter(([, window]) => window.config.visible && isDocked(window));
   if (!shown.length) return null;
   const sorted = shown.toSorted(([, one], [, other]) => one.config.order - other.config.order);
   const panels = sorted.map(([win, { config, buffer }]) => (
