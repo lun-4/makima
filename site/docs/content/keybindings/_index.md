@@ -124,15 +124,17 @@ Messages are copied as Markdown. The selection decides how much markup comes alo
 
 ## Plugins
 
-Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`:
+Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`. Move one by its name, as `makima.keymap.set("n", "<M-j>", "todo_toggle")` does:
 
-| Key | Action |
-|-----|--------|
-| `Ctrl+P` | Browse sessions |
-| `Ctrl+R` | Browse prompt history |
-| `Alt+P` | Previous prompt, however many lines it has |
-| `Alt+N` | Next prompt, or back to your draft |
-| `Alt+R` | Send the last request again |
+| Key | Name | Action |
+|-----|------|--------|
+| `Ctrl+P` | `sessions` | Browse sessions |
+| `Ctrl+R` | `prompt_history` | Browse prompt history |
+| `Alt+P` | `previous_prompt` | Previous prompt, however many lines it has |
+| `Alt+N` | `next_prompt` | Next prompt, or back to your draft |
+| `Alt+R` | `resend` | Send the last request again |
+| `Alt+T` | `thinking_effort` | Thinking effort |
+| `Ctrl+T` | `todo_toggle` | Show or hide the todo panel |
 
 ## Context Inheritance
 
@@ -155,6 +157,8 @@ makima.keymap.del("n", "<C-S-y>")
 
 `makima.keymap.del` on a key that a plugin bound gives the default back. On a key that no plugin bound, it takes the default away. The help window, the hints and `makima.keymap.chord` show the keys as they are bound now, and a hint whose action has no key is left out.
 
+What `init.lua` binds, moves or deletes stays so, although the bundled plugins load after it and bind keys of their own. A name that no plugin defined once all plugins loaded is most likely mistyped, and Makima warns of it.
+
 Precedence, high to low:
 
 1. **Suspend** (`Ctrl+Z`, Unix). Always wins, non-remappable.
@@ -162,7 +166,7 @@ Precedence, high to low:
 3. **The keymap**: plugin mappings over the built-in defaults.
 4. **`Ctrl+C`** copies a selection, clears the prompt, stops or quits. It is not a named action, so it cannot move, but a mapping on it shadows it.
 
-Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot. The keys inside pickers, lists and forms stay as they are. A thread in `makima ukai` and the web page keep the default keys of the actions.
+Only single-key bindings can be overridden. Multi-key combinations and non-key rows (like `Type` to filter) cannot. The keys inside pickers, lists, forms and the windows of plugins stay as they are, and so do the keys that their footers name. A thread in `makima ukai` and the web page keep the default keys of the actions.
 
 ### Actions
 

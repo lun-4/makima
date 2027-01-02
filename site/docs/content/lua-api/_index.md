@@ -5074,8 +5074,10 @@ With the name of an action of [`makima.ui.action`](#makima-ui-action) as
 {rhs}, the action moves to {lhs}: the key it had before does nothing
 anymore, and a text field does not get it either. An action has one key,
 so binding it again moves it again. The `name` that a plugin gave one of
-its keymaps works the same way: `makima.keymap.set("n", "<M-t>",
-"todo_toggle")` moves the todo panel to Alt+T.
+its keymaps works the same way: `makima.keymap.set("n", "<M-j>",
+"todo_toggle")` moves the todo panel to Alt+J, also from `init.lua`, which
+loads before the plugin that defines the name. What `init.lua` binds wins
+over what the bundled plugins bind after it.
 
 Without control, shift is part of the character it types: `"<S-a>"` is
 `"A"`, and `"<S-Space>"` is `"<Space>"`. `"<S-1>"` is `"1"`, so bind
