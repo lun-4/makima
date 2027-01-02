@@ -387,15 +387,15 @@ Runs the `index` tool on a file and prints the skeleton, so you can see what the
 ### `makima prompt`
 
 ```bash
-makima prompt                  # rendered system prompt (default: system variant)
-makima prompt research
+makima prompt                  # the root agent's prompt, from the default template
+makima prompt research         # any registered template, as a subagent gets it
 makima prompt general
-makima prompt --plan           # system prompt + plan-mode reminder (system only)
+makima prompt --plan           # the root agent's prompt in plan mode
 makima prompt --tools          # tool definitions as JSON
 makima prompt --tools --names  # tool names only, one per line
 ```
 
-Debug helper for inspecting the prompt and tool surface the agent sees. `--plan` is rejected on non-system variants.
+Debug helper for inspecting the prompt and tool surface the agent sees. The templates come from plugins ([Prompts](/docs/plugins/#prompts)), and an unknown name lists the ones there are. `--plan` works only with the root agent's template.
 
 ## Everyday examples
 

@@ -458,6 +458,10 @@ and expanders (submit-time token replacement) keyed by prefix. The
 built-in `skill`, `task`, and `model` plugins provide the defaults; you
 can add your own kinds the same way.
 
+Prompt templates and the host's texts to the model. The bundled
+`prompts` plugin registers the defaults; a plugin can add its own or
+replace the default template.
+
 ---
 
 ### `makima.api.register_tool()` {#makima-api-register_tool}
@@ -748,22 +752,27 @@ makima.api.register_command({
 makima.api.register_prompt_hint({spec})
 ```
 
-Add a piece of text to an aggregate prompt slot. Multiple plugins can each
-contribute to the same slot, and all contributions are concatenated.
+Add a piece of text to a `many` slot of a prompt template. Multiple
+plugins can each contribute to the same slot, and all contributions are
+joined.
 
 Good for things like tool usage guidelines or extra context that should
 appear alongside other plugins' hints. If you need to own the whole slot
 (e.g. identity or tone), use `set_prompt` instead.
 
-Throws for singleton slots or duplicate names within the same plugin and slot.
+The templates may register before or after the hint. When a prompt is
+assembled, the hint goes into every template that declares its slot as
+`many`; one that names a template without such a slot is logged.
+
+Throws for duplicate names within the same plugin and slot.
 
 **Parameters:**
 
 - `{spec}` (`table`) Hint specification:
-  - `slot` (`string`) Required. Aggregate slot name (e.g. "tool_usage").
+  - `slot` (`string`) Required. Slot name (e.g. "tool_usage").
   - `name` (`string`) Optional. Stable name for recorded context. Omit it to use an ordinal. Names must not begin with `#`.
   - `content` (`string|function`) Required. Static text, or a `function()` that returns a string. Max 1 MiB.
-  - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
+  - `prompt` (`string|string[]`) Optional. Restrict to these template names (e.g. "system").
 
 **Example:**
 
@@ -817,21 +826,22 @@ local opts = makima.api.register_options({
 makima.api.set_prompt({spec})
 ```
 
-Set a singleton prompt slot. Only one plugin owns each singleton slot at a
-time, so calling this replaces any previous value from your plugin.
+Set a `single` slot of a prompt template, such as "identity" or "tone".
+The last plugin to set a slot wins, so calling this again replaces your
+plugin's previous value.
 
-Use this for slots like "identity" or "tone" where a single coherent value
-makes more sense than combining fragments. For aggregate slots like
-"tool_usage", use `register_prompt_hint` instead.
-
-Throws if you pass an aggregate slot name.
+Use this for slots where a single coherent value makes more sense than
+combining fragments. For `many` slots like "tool_usage", use
+`register_prompt_hint` instead. As with hints, the templates may register
+later, and the value goes into every template that declares its slot as
+`single`.
 
 **Parameters:**
 
 - `{spec}` (`table`) Singleton prompt specification:
-  - `slot` (`string`) Required. Singleton slot name (e.g. "identity", "tone").
+  - `slot` (`string`) Required. Slot name (e.g. "identity", "tone").
   - `content` (`string|function`) Required. Static text or a `function()` returning a string. Max 1 MiB.
-  - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids.
+  - `prompt` (`string|string[]`) Optional. Restrict to these template names.
 
 **Example:**
 
@@ -1025,6 +1035,80 @@ end)
 makima.api.register_expander("s", function(ref)
   return "<skill:" .. ref.value .. ">", nil
 end)
+```
+
+---
+
+### `makima.api.register_prompt_template()` {#makima-api-register_prompt_template}
+
+```lua
+makima.api.register_prompt_template({spec})
+```
+
+Register a prompt template: the text an agent's system prompt is built
+from. Each `{{slot}}` marker in `text` takes the contributions of
+`register_prompt_hint` (a `many` slot) or `set_prompt` (a `single`
+slot), and `{{instructions}}` takes the project instructions. Hints may
+name a template that registers later; the host matches them when it
+assembles a prompt.
+
+`default = true` makes it the template of the root agent. A default of a
+user's plugin wins over the bundled one; two defaults on the same side
+are an error. Another plugin that registers the same name gets an error.
+A plugin's templates are replaced when it reloads and removed when it
+unloads. A saved session keeps the text it was started with until
+`/reload-context`. Only available while the calling plugin is loading.
+
+**Parameters:**
+
+- `{spec}` (`table`) Template specification:
+  - `name` (`string`) Required. Template name (e.g. "system", "research").
+  - `text` (`string`) Required. Template text with `{{slot}}` markers. Max 1 MiB.
+  - `slots` (`table[]`) Optional. `{ name, kind?, default?, separator? }` for each marker:
+    `kind` is "single" (the last contribution wins, else `default`)
+    or "many" (default: `default`, then every contribution,
+    joined with `separator`, a newline unless given).
+    `{identity_name}` in a `default` takes the configured name.
+  - `default` (`boolean`) Optional. The root agent's template.
+
+**Example:**
+
+```lua
+makima.api.register_prompt_template({
+  name = "reviewer",
+  text = "You review code.\n\n{{tool_usage}}\n{{instructions}}",
+  slots = { { name = "tool_usage", kind = "many" } },
+})
+```
+
+---
+
+### `makima.api.register_prompt_text()` {#makima-api-register_prompt_text}
+
+```lua
+makima.api.register_prompt_text({spec})
+```
+
+Register a text that the host sends to the model at a moment it decides
+itself, such as the environment section before the project instructions.
+The host sends nothing where a text is missing. Another plugin that
+registers the same name gets an error; a plugin's texts are replaced when
+it reloads and removed when it unloads. Only available while the calling
+plugin is loading.
+
+**Parameters:**
+
+- `{spec}` (`table`) Text specification:
+  - `name` (`string`) Required. One of the host's text names (`environment`, `model_identity`, `empty_response`, `output_limit`, `interrupt`, `late_reports`, `saved_output`, `compaction_continue`).
+  - `text` (`string`) Required. The text, with the variables its name documents. Max 1 MiB.
+
+**Example:**
+
+```lua
+makima.api.register_prompt_text({
+  name = "model_identity",
+  text = "# Model identity\n- Model: {model}\n- Provider: {provider}",
+})
 ```
 
 ---
@@ -1848,15 +1932,16 @@ print(model.provider, model.id, model.tier)
 makima.agent.system_prompt({ctx}, {opts})
 ```
 
-Build a system prompt from a built-in template. Environment variables like
-`{cwd}` are substituted automatically. Use this when you need a ready-made
-prompt for a subagent session.
+Build a system prompt from a registered prompt template. Environment
+variables like `{cwd}` are substituted automatically. Use this when you
+need a ready-made prompt for a subagent session. A session keeps the
+templates it recorded, so a resumed one gets the same prompt.
 
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
 - `{opts}` (`table`) Required fields:
-  - `prompt_id` (`string`) one of `"research"`, `"general"`, `"system"`.
+  - `prompt_id` (`string`) a template name, such as `"research"` or `"general"`.
 
   Optional fields:
 
@@ -2356,7 +2441,7 @@ raises and fails the compaction, even one with malformed arguments.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{messages}` (`table`) Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
-- `{opts?}` (`table?`) `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
+- `{opts?}` (`table?`) `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the `compaction_continue` text (`makima.api.register_prompt_text`) and then the `post_compaction_instructions` setting, or whichever of the two there is, a string sends that text, `false` sends nothing.
 
 **Returns:** (`boolean?`, `string?`) Success.
 
