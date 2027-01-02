@@ -2798,7 +2798,9 @@ fn build_message_lines(
     let style = message_style(&msg.role);
     let prefix = message_prefix(msg, &style);
     let text = visible_message_text(msg);
-    let marked = references::stand_ins(text, &msg.references, chip_end);
+    let marked = (msg.role == DisplayRole::User)
+        .then(|| references::stand_ins(text, &msg.references, chip_end))
+        .flatten();
     let text = marked.as_ref().map_or(text, |(marked, _)| marked.as_str());
     let mut lines = if msg.result_preview.is_some() {
         child_result_lines(text, msg.result_agent)

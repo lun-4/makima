@@ -130,7 +130,7 @@ pub use api::completion::{
 };
 pub use api::net::set_allowed_private_hosts;
 pub use api::renderer::RenderedToken;
-pub use makima_protocol::reference::InputSurface;
+pub use makima_protocol::reference::{InputSurface, intent_tokens};
 
 #[cfg(debug_assertions)]
 pub mod test_support;

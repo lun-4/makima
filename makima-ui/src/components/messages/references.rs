@@ -1,15 +1,15 @@
 //! Intent tokens, such as `<skill:rev>`, in a message of the user, drawn as their plugins say.
 //!
-//! Markdown could read a token as a link or as HTML, so each token that a plugin draws goes into
-//! the markdown as one stand-in character. Once the lines are painted, the spans of the token take
-//! the place of its stand-in, in the style of what surrounds it. Lines wrap after that, so the
+//! Markdown could read a token as a link or as HTML, so each token goes into the markdown as one
+//! stand-in character. Once the lines are painted, the spans that a plugin draws for the token, or
+//! else the token itself, take the place of its stand-in, in the style of what surrounds it. Lines wrap after that, so the
 //! spans need not be as wide as the token.
 
 use std::mem;
 use std::ops::Range;
 
 use makima_client::view::Reference;
-use makima_lua::as_json;
+use makima_lua::{as_json, intent_tokens};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -26,33 +26,36 @@ pub(super) enum Drawn {
     Chip(Vec<Span<'static>>),
 }
 
-/// {text} with a stand-in for each of {references} that can be drawn, and what each stand-in
-/// becomes. `None` when there is nothing to draw, or the text has stand-ins of its own.
+/// {text} with a stand-in for each intent token, and what each stand-in becomes: how the one of
+/// {references} at its place draws it, or the token as it is. `None` when the text has no token,
+/// or stand-ins of its own.
 pub(super) fn stand_ins(
     text: &str,
     references: &[Reference],
     chip_end: &'static str,
 ) -> Option<(String, Vec<Drawn>)> {
-    if references.is_empty() || text.chars().any(is_stand_in) {
+    if text.chars().any(is_stand_in) {
         return None;
     }
     let mut marked = String::with_capacity(text.len());
     let mut drawn = Vec::new();
     let mut at = 0;
-    for reference in references {
-        let (start, end) = (reference.start as usize, reference.end as usize);
-        let Some(before) = text.get(at..start).filter(|_| text.is_char_boundary(end)) else {
-            continue;
-        };
+    for (range, _) in intent_tokens(text) {
         let Some(stand_in) = char::from_u32(STAND_INS.start + drawn.len() as u32)
             .filter(|c| STAND_INS.contains(&u32::from(*c)))
         else {
             break;
         };
-        marked.push_str(before);
+        marked.push_str(&text[at..range.start]);
         marked.push(stand_in);
-        drawn.push(draw(reference, chip_end));
-        at = end;
+        let reference = references.iter().find(|reference| {
+            (reference.start as usize, reference.end as usize) == (range.start, range.end)
+        });
+        drawn.push(reference.map_or_else(
+            || Drawn::Spans(vec![(text[range.clone()].to_owned(), Style::new())]),
+            |reference| draw(reference, chip_end),
+        ));
+        at = range.end;
     }
     marked.push_str(&text[at..]);
     (!drawn.is_empty()).then_some((marked, drawn))
@@ -172,7 +175,7 @@ mod tests {
         let (marked, drawn) = stand_ins(SAID, &references, chip_end(ARROW)).unwrap();
         let mut lines = [Line::from(Span::raw(marked))];
         put_back(&mut lines, &drawn);
-        assert_eq!(texts(&lines[0]), ["$rev", " and <x:y>"]);
+        assert_eq!(texts(&lines[0]), ["$rev", " and ", "<x:y>"]);
     }
 
     #[test_case(true, &[" skill ", " rev ", "\u{e0b0}"] ; "powerline")]
@@ -186,7 +189,7 @@ mod tests {
         let mut lines = [Line::from(Span::raw(marked))];
         put_back(&mut lines, &drawn);
         let mut expected: Vec<String> = expected.iter().map(|it| (*it).to_owned()).collect();
-        expected.push(" and <x:y>".to_owned());
+        expected.extend([" and ", "<x:y>"].map(str::to_owned));
         assert_eq!(texts(&lines[0]), expected);
     }
 
