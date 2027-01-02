@@ -24,6 +24,7 @@ export type Item = { key: string } & (
   | { kind: "thinking"; text: string; generation: number | undefined }
   | { kind: "tool"; id: string; name: string; input: unknown }
   | { kind: "note"; text: string }
+  | { kind: "system_note"; text: string }
 );
 
 type Entry = {
@@ -254,8 +255,13 @@ function totalOf(usage: TokenUsage): StoredTokenUsage {
 function shown(id: string, message: StoredMessage, generation: number | undefined): Item[] {
   const { content } = message;
   if (message.role === "user") {
-    if (message.kind === "observation" || message.display_text === "") return [];
     const texts = content.flatMap((block) => (block.type === "text" ? [block.text] : []));
+    // The page did not have these.
+    if (message.kind === "system_note") {
+      const text = texts.filter((text) => text.trim()).join("\n\n");
+      return text ? [{ key: id, kind: "system_note", text }] : [];
+    }
+    if (message.kind === "observation" || message.display_text === "") return [];
     const text = message.display_text ?? texts.find((text) => text.trim()) ?? "";
     const pictures = content.flatMap((block) =>
       block.type === "image" ? [{ type: block.source.media_type, data: block.source.data }] : [],

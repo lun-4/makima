@@ -201,10 +201,12 @@ export type ContentBlock =
 
 export type MessageKind =
   | "turn"
-  | "observation";
+  | "observation"
+  | "system_note";
 
 export type ObservationSource =
-  | { kind: "child_result"; agent_id: string; turn_id: string };
+  | { kind: "child_result"; agent_id: string; turn_id: string }
+  | { kind: "frame"; prefix: string; values: Record<string, string> };
 
 export type Message = { role: Role; content: Array<ContentBlock>; display_text?: string; kind?: MessageKind; observation_source?: ObservationSource };
 

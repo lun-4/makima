@@ -558,7 +558,8 @@ fn size(item: &Item) -> usize {
         Item::User { text, .. }
         | Item::Agent { text, .. }
         | Item::Thinking { text, .. }
-        | Item::Note { text, .. } => text.len(),
+        | Item::Note { text, .. }
+        | Item::SystemNote { text } => text.len(),
         Item::Tool {
             header,
             lines,

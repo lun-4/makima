@@ -14,6 +14,7 @@ function shown(item: Item): unknown[] {
     case "tool":
       return [item.kind, item.id, item.name, item.input];
     case "note":
+    case "system_note":
       return [item.kind, item.text];
     default:
       return [item.kind, item.text, item.generation ?? null];
