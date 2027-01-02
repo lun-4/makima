@@ -2,6 +2,8 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs::{File, FileType};
 use std::io::{Error as IoError, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use makima_agent::GrepFileEntry;
@@ -16,6 +18,14 @@ use super::{
     LineWindow, TYPE_DIRECTORY, TYPE_FILE, TYPE_LINK, TYPE_UNKNOWN,
 };
 
+#[cfg(unix)]
+const READ_BITS: u32 = 0o444;
+#[cfg(unix)]
+const EXECUTE_BITS: u32 = 0o111;
+/// How far the read bits of a mode lie above its execute bits.
+#[cfg(unix)]
+const READ_TO_EXECUTE_SHIFT: u32 = 2;
+
 /// Production backend: the exact semantics `makima.fs` always had — symlinks,
 /// gitignore, permissions, real mtimes.
 pub struct RealFs;
@@ -29,6 +39,30 @@ fn open_sized(path: &Path) -> std::io::Result<(File, u64)> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     Ok((file, size))
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &std::fs::Metadata) -> bool {
+    meta.is_file() && meta.permissions().mode() & EXECUTE_BITS != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Lets whoever may read {path} also run it.
+#[cfg(unix)]
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    let mode = permissions.mode();
+    permissions.set_mode(mode | (mode & READ_BITS) >> READ_TO_EXECUTE_SHIFT);
+    std::fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub(crate) async fn mutate<T: Send + 'static>(
@@ -77,6 +111,9 @@ impl FsBackend for RealFs {
                     size: meta.len(),
                     is_file: meta.is_file(),
                     is_dir: meta.is_dir(),
+                    is_symlink: std::fs::symlink_metadata(&path)
+                        .is_ok_and(|link| link.file_type().is_symlink()),
+                    executable: is_executable(&meta),
                     mtime: meta.modified().ok(),
                 })
             })
@@ -88,15 +125,23 @@ impl FsBackend for RealFs {
         Box::pin(async move { mutate(move || std::fs::write(&path, &content)).await })
     }
 
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         Box::pin(async move {
-            mutate(
-                move || match makima_storage::atomic_write(&path, &content) {
-                    Ok(()) => Ok(()),
-                    Err(makima_storage::StorageError::Io(e)) => Err(e),
-                    Err(e) => Err(IoError::other(e)),
-                },
-            )
+            mutate(move || {
+                makima_storage::atomic_write(&path, &content).map_err(|e| match e {
+                    makima_storage::StorageError::Io(e) => e,
+                    e => IoError::other(e),
+                })?;
+                if executable {
+                    make_executable(&path)?;
+                }
+                Ok(())
+            })
             .await
         })
     }

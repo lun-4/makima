@@ -74,6 +74,10 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     /** The message goes out once its pictures are read. */
     var isHeld by mutableStateOf(false)
         private set
+
+    /** An earlier prompt is in the field, and [unrecall] brings back what was written. */
+    var isEarlier by mutableStateOf(false)
+        private set
     val writing = Writing { compose(ComposeAction.Write(it)) }
 
     fun take(part: ThreadPart) {
@@ -95,6 +99,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
                 choices = part.v1.choices
                 pictures = part.v1.pictures
                 isHeld = part.v1.isHeld
+                isEarlier = part.v1.isEarlier
                 files.follow(id, pictures)
                 writing.take(part.v1.field)
             }
@@ -119,6 +124,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         choices = emptyList()
         pictures = emptyList()
         isHeld = false
+        isEarlier = false
         writing.beginAnew()
     }
 
@@ -127,6 +133,8 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     fun choose(choice: Int) = compose(ComposeAction.Take(choice.toUInt()))
 
     fun detach(picture: Attached) = compose(ComposeAction.Detach(picture.id))
+
+    fun unrecall() = compose(ComposeAction.Unrecall)
 
     /** Goes on writing instead of waiting for pictures. */
     fun unhold() = compose(ComposeAction.Unhold)
@@ -145,11 +153,14 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun answer(ask: Ask.Permission, choice: PermissionChoice) = act(ThreadAction.Permit(ask.id, choice))
 
-    fun answer(ask: Ask.Question, answers: List<List<String>>?) = act(ThreadAction.Answer(ask.id, answers))
+    fun answer(ask: Ask.Question, answers: List<List<String>>?, feedback: String?) =
+        act(ThreadAction.Answer(ask.id, answers, feedback))
 
     fun answer(ask: Ask.Other) = act(ThreadAction.Done(ask.id))
 
     fun rewind() = act(ThreadAction.Rewind)
+
+    fun showHistory() = act(ThreadAction.History)
 
     fun showPlan() = act(ThreadAction.Plan)
 

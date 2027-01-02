@@ -78,6 +78,7 @@ pub(super) async fn start_mcp(
     let (handle, errors) = mcp::start_with_extra_and_commands(
         cwd,
         project_config,
+        params.inherit_mcp,
         injected_servers(servers),
         params.command_registry.clone(),
         blocked,

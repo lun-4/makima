@@ -348,6 +348,9 @@ pub struct Draft {
     pub pictures: Vec<Attached>,
     /// It goes out once every picture is read.
     pub is_held: bool,
+    /// An earlier message is in the field, and
+    /// [`ComposeAction::Unrecall`](crate::ComposeAction::Unrecall) brings back what was written.
+    pub is_earlier: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -405,6 +408,8 @@ pub struct Dialog {
     pub is_waiting: bool,
     /// Of a [`DialogKind::Plan`], for a client that draws it in a way of its own.
     pub plan: Option<PlanOffer>,
+    /// Each option can be deleted, with [`DialogAction::Remove`](crate::DialogAction::Remove).
+    pub removes: bool,
 }
 
 /// What there is to do with a plan.
@@ -444,6 +449,8 @@ pub enum DialogKind {
     Login,
     /// MCP servers, which are switched on and off.
     Servers,
+    /// The prompts sent earlier on the machine of the worker, the newest first.
+    History,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -589,6 +596,7 @@ mod tests {
                     staged: styled(),
                     ..PlanOffer::default()
                 }),
+                removes: true,
             })),
             SessionPart::Surface(Surface {
                 name: text(),

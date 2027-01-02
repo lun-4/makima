@@ -400,9 +400,14 @@ impl FsBackend for Watch {
         self.plain.store(true, Ordering::SeqCst);
         self.fs.write(path, content)
     }
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         self.atomic.store(true, Ordering::SeqCst);
-        self.fs.atomic_write(path, content)
+        self.fs.atomic_write(path, content, executable)
     }
     fn rm(
         &self,
@@ -520,8 +525,13 @@ impl FsBackend for ReadBarrierFs {
     fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
-        self.fs.atomic_write(path, content)
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
+        self.fs.atomic_write(path, content, executable)
     }
     fn rm(
         &self,
@@ -707,7 +717,12 @@ impl FsBackend for ProbeFs {
             fs.write(path, content).await
         })
     }
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         let fs = &self.fs;
         let events = Arc::clone(&self.events);
         Box::pin(async move {
@@ -715,7 +730,7 @@ impl FsBackend for ProbeFs {
                 .lock()
                 .expect("probe events poisoned")
                 .push("write".into());
-            fs.atomic_write(path, content).await
+            fs.atomic_write(path, content, executable).await
         })
     }
     fn rm(
@@ -1161,8 +1176,13 @@ impl FsBackend for RealReadBarrierFs {
     fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
-        self.fs.atomic_write(path, content)
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
+        self.fs.atomic_write(path, content, executable)
     }
     fn rm(
         &self,
@@ -1389,8 +1409,13 @@ impl FsBackend for FailingFs {
     fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
-        self.fs.atomic_write(path, content)
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
+        self.fs.atomic_write(path, content, executable)
     }
     fn rm(
         &self,

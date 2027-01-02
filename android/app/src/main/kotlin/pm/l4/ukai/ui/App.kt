@@ -245,6 +245,10 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
                     close()
                     open.rewind()
                 }
+                Choice("Earlier prompts", "Those sent on its machine, to write one again or to delete it.") {
+                    close()
+                    open.showHistory()
+                }
                 Choice("Show the plan", "And what to do with it, if the agent has one.") {
                     close()
                     open.showPlan()
