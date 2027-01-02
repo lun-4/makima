@@ -46,6 +46,8 @@ const LINE_BREAK: &str = "\n";
 const NEWLINE_PAD: &str = "  ";
 const HISTORY_NOT_SAVED: &str = "input history entry not saved";
 const PREFIX_WIDTH: u16 = 2;
+/// What an `[Image N]` marker starts with, which a paste keeps a space from.
+const MARKER_START: char = '[';
 /// The border above the text and the one below it.
 const BORDER_ROWS: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
@@ -411,7 +413,8 @@ impl InputBox {
             |c: char| -> bool { c.is_alphanumeric() || c == '_' || ")]}>".contains(c) };
 
         let needs_leading = char_before.is_some_and(is_word_boundary) && !text.starts_with(' ');
-        let needs_trailing = char_after.is_some_and(is_word_boundary) && !text.ends_with(' ');
+        let needs_trailing = char_after.is_some_and(|c| is_word_boundary(c) || c == MARKER_START)
+            && !text.ends_with(' ');
 
         if !needs_leading && !needs_trailing {
             return text.to_owned();
@@ -749,7 +752,17 @@ impl InputBox {
     /// The name of image {index} for its chip and its window.
     pub(crate) fn image_name(&self, index: usize) -> Option<String> {
         let source = self.buffer.images().get(index)?;
-        Some(self.strip.name_of(source).unwrap_or_default().to_owned())
+        Some(self.strip.name_of(source))
+    }
+
+    /// The name that {source} came with, which a draft keeps.
+    pub(crate) fn given_image_name(&self, source: &ImageSource) -> Option<&str> {
+        self.strip.given_name(source)
+    }
+
+    /// Gives {source} the {name} that its chip shows.
+    pub(crate) fn name_image(&mut self, source: &ImageSource, name: String) {
+        self.strip.name(source, name);
     }
 
     pub(crate) fn remove_image(&mut self, index: usize) {
@@ -3143,6 +3156,49 @@ abcdef"
         input
     }
 
+    /// `ab [Image 1] cd`, the marker at chars 3 to 12.
+    fn text_with_a_marker() -> InputBox {
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("ab ".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        type_text(&mut input, " cd");
+        input
+    }
+
+    #[test_case(PREFIX_WIDTH + 5, 3 ; "near_its_start")]
+    #[test_case(PREFIX_WIDTH + 10, 12 ; "near_its_end")]
+    fn a_click_inside_a_marker_lands_at_its_nearer_end(col: u16, expected: usize) {
+        let mut input = text_with_a_marker();
+        input.handle_click(area(40), 0, col, true);
+        assert_eq!(input.buffer.x(), expected);
+    }
+
+    #[test_case(5, "ab [Image 2] [Image 1] cd" ; "inside_a_marker")]
+    #[test_case(3, "ab [Image 2] [Image 1] cd" ; "right_before_a_marker")]
+    fn an_image_pasted_at_a_marker_goes_beside_it(x: usize, expected: &str) {
+        let mut input = text_with_a_marker();
+        input.buffer.set_cursor(0, x);
+        input.attach_image(image("second"));
+        assert_eq!(input.buffer.value(), expected);
+        assert_eq!(input.pending_images().len(), 2);
+    }
+
+    #[test]
+    fn a_marker_wraps_as_one_word() {
+        const WIDTH: u16 = 30;
+        let mut input = InputBox::new(InputHistory::default(), 20, false);
+        input.set_input("a prompt that is long ".into());
+        input.buffer.move_to_end();
+        input.attach_image(image("first"));
+        let terminal = render_input(&mut input, WIDTH, 6);
+        let rows: Vec<String> = (0..6).map(|row| rendered_row(&terminal, row)).collect();
+        assert!(
+            rows.iter().any(|row| row.contains("[Image 1]")),
+            "rows: {rows:?}"
+        );
+    }
+
     #[test_case("abc", (0, 0) => Some((0, 0)); "click in chevron prefix of first row")]
     #[test_case("abc", (0, 1) => Some((0, 0)); "click on trailing part of prefix")]
     #[test_case("abc", (0, 2) => Some((0, 0)); "click on first text column")]
@@ -3626,7 +3682,7 @@ abcdef"
         input.buffer.set_cursor(0, 0);
         input.handle_key(alt(KeyCode::Right));
         assert_eq!(input.focused_image(), None);
-        assert_eq!(input.buffer.x(), "[Image".len());
+        assert_eq!(input.buffer.x(), "[Image 1]".len());
     }
 
     #[test]

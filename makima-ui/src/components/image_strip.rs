@@ -47,13 +47,14 @@ const HEADER_CHARS: usize = 256 * 1024;
 
 struct Thumbnail {
     source: ImageSource,
-    name: String,
+    /// `None` for an image that came with no name.
+    name: Option<String>,
     size: Option<(u32, u32)>,
     image: InlineImage,
 }
 
 impl Thumbnail {
-    fn new(source: ImageSource, name: String) -> Self {
+    fn new(source: ImageSource, name: Option<String>) -> Self {
         Self {
             size: pixel_size(&source),
             image: InlineImage::new(source.clone(), None, STRIP_ROWS),
@@ -118,15 +119,23 @@ impl ImageStrip {
     }
 
     pub fn name(&mut self, source: &ImageSource, name: String) {
+        let name = Some(name).filter(|name| !name.is_empty());
         match self.thumbnails.iter_mut().find(|it| it.source == *source) {
             Some(thumbnail) => thumbnail.name = name,
             None => self.thumbnails.push(Thumbnail::new(source.clone(), name)),
         }
     }
 
-    pub fn name_of(&self, source: &ImageSource) -> Option<&str> {
+    /// The name that {source} came with, if it had one.
+    pub fn given_name(&self, source: &ImageSource) -> Option<&str> {
         let thumbnail = self.thumbnails.iter().find(|it| it.source == *source);
-        thumbnail.map(|it| it.name.as_str())
+        thumbnail.and_then(|it| it.name.as_deref())
+    }
+
+    /// The name that the chip of {source} shows.
+    pub fn name_of(&self, source: &ImageSource) -> String {
+        self.given_name(source)
+            .map_or_else(|| unnamed(source), str::to_owned)
     }
 
     /// Knows each of {images}. The others are kept for the inputs of other
@@ -138,8 +147,7 @@ impl ImageStrip {
         }
         for source in images {
             if !self.thumbnails.iter().any(|it| it.source == *source) {
-                self.thumbnails
-                    .push(Thumbnail::new(source.clone(), unnamed(source)));
+                self.thumbnails.push(Thumbnail::new(source.clone(), None));
             }
         }
         self.focus = self.focus.filter(|&index| index < images.len());
@@ -237,10 +245,11 @@ impl ImageStrip {
         };
         for (index, source) in images.iter().enumerate() {
             // Known once it is drawn, which comes after its first measure.
-            let (name, size) = match self.thumbnail(source) {
-                Some(it) => (it.name.clone(), it.size),
-                None => (unnamed(source), pixel_size(source)),
+            let size = match self.thumbnail(source) {
+                Some(it) => it.size,
+                None => pixel_size(source),
             };
+            let name = self.name_of(source);
             let rest = label(index + 1, "", size, source).width() as u16;
             let room = width.saturating_sub(rest.saturating_add(CHIP_TAIL));
             let label = label(index + 1, &shortened(&name, room), size, source);

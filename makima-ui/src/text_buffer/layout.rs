@@ -12,6 +12,7 @@ use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 
 use super::TextBuffer;
+use super::markers::markers;
 
 /// A drawn row: chars {chars} of line {line}, the {index}th row that line
 /// wraps into.
@@ -195,7 +196,8 @@ impl Layout {
 /// Greedy wrapping, where a char that no longer fits moves to the next row and
 /// leaves the gap behind. Dividing the columns by the width looks close enough
 /// for plain text, but it cannot see those gaps, so with wide chars it lands on
-/// the wrong row.
+/// the wrong row. A marker that fits in a row is never cut in two, whatever
+/// image count it is read with, so the counts need no images.
 ///
 /// Calls {emit} with the char range of every row, and returns whether the last
 /// row is full, where a caret after it needs a row of its own.
@@ -203,9 +205,15 @@ fn wrap(line: &str, width: usize, mut emit: impl FnMut(Range<usize>)) -> bool {
     let mut row_start = 0;
     let mut row_col = 0;
     let mut len = 0;
-    for (i, c) in line.chars().enumerate() {
+    let mut markers = markers(line, usize::MAX).peekable();
+    for (i, (byte, c)) in line.char_indices().enumerate() {
         let w = c.width().unwrap_or(1);
-        if row_col + w > width && row_col > 0 {
+        let unbroken = markers
+            .next_if(|(marker, _)| marker.start == byte)
+            .map(|(marker, _)| marker.len())
+            .filter(|&marker_width| marker_width <= width)
+            .unwrap_or(w);
+        if row_col + unbroken > width && row_col > 0 {
             emit(row_start..i);
             row_start = i;
             row_col = 0;
