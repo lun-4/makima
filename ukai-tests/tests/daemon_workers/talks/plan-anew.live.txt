@@ -1,5 +1,7 @@
         you  a question for the model
         slow  the answer of the model
+        [system] These values changed since your system prompt was written. Each replaces what the system
+        prompt says about it.
         you  think first
 done    write  ~/.local/state/makima/plans/a-plan.md (17 bytes)  1↑ 1↓
         1 # First the tests
