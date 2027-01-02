@@ -991,7 +991,7 @@ in every surface.
 - `{prefix}` (`string`) The prefix this source owns (e.g. "skill"); labels typically carry the prefix (`skill:review`) so the fuzzy filter narrows by kind as the user types.
 - `{spec}` (`table`) `{ get_items = function(ctx) -> { {label, kind, insertion, description?} }, surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `spec` has a key it does not know or `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -1029,7 +1029,7 @@ surface; elsewhere its tokens stay as they were typed.
 - `{f}` (`function`) `{ value = string } -> (string, string|nil)`.
 - `{opts?}` (`table?`) `{ surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `surfaces` names an unknown surface.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `opts` has a key it does not know or `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -1060,7 +1060,7 @@ somewhere else calls it to give references the same meaning there.
 - `{text}` (`string`) The text as the user typed it.
 - `{opts?}` (`table?`) `{ surface = string? }`.
 
-**Returns:** (`string|nil`, `string|nil`) The rewritten text, or nil and the error of the expander that refused it, or of an unknown surface.
+**Returns:** (`string|nil`, `string|nil`) The rewritten text, or nil and the error of the expander that refused it, of an unknown surface, or of a key in `opts` it does not know.
 
 **Example:**
 
