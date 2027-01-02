@@ -518,87 +518,6 @@ const look: {
                 "path": {
                   "clear_stack": [],
                   "scopes": [
-                    "diff.delta"
-                  ]
-                }
-              }
-            ]
-          },
-          "style": {
-            "background": null,
-            "font_style": {
-              "bits": 0
-            },
-            "foreground": {
-              "a": 255,
-              "b": 106,
-              "g": 176,
-              "r": 232
-            }
-          }
-        },
-        {
-          "scope": {
-            "selectors": [
-              {
-                "excludes": [],
-                "path": {
-                  "clear_stack": [],
-                  "scopes": [
-                    "diff.minus"
-                  ]
-                }
-              }
-            ]
-          },
-          "style": {
-            "background": null,
-            "font_style": {
-              "bits": 0
-            },
-            "foreground": {
-              "a": 255,
-              "b": 69,
-              "g": 69,
-              "r": 255
-            }
-          }
-        },
-        {
-          "scope": {
-            "selectors": [
-              {
-                "excludes": [],
-                "path": {
-                  "clear_stack": [],
-                  "scopes": [
-                    "diff.plus"
-                  ]
-                }
-              }
-            ]
-          },
-          "style": {
-            "background": null,
-            "font_style": {
-              "bits": 0
-            },
-            "foreground": {
-              "a": 255,
-              "b": 128,
-              "g": 128,
-              "r": 255
-            }
-          }
-        },
-        {
-          "scope": {
-            "selectors": [
-              {
-                "excludes": [],
-                "path": {
-                  "clear_stack": [],
-                  "scopes": [
                     "entity.name.function"
                   ]
                 }
@@ -1492,6 +1411,89 @@ const look: {
                 "path": {
                   "clear_stack": [],
                   "scopes": [
+                    "markup.changed"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "markup.changed",
+                    "punctuation.definition.changed"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "meta.diff.range"
+                  ]
+                }
+              }
+            ]
+          },
+          "style": {
+            "background": null,
+            "font_style": {
+              "bits": 0
+            },
+            "foreground": {
+              "a": 255,
+              "b": 106,
+              "g": 176,
+              "r": 232
+            }
+          }
+        },
+        {
+          "scope": {
+            "selectors": [
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "markup.deleted"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "markup.deleted",
+                    "punctuation.definition.deleted"
+                  ]
+                }
+              }
+            ]
+          },
+          "style": {
+            "background": null,
+            "font_style": {
+              "bits": 0
+            },
+            "foreground": {
+              "a": 255,
+              "b": 69,
+              "g": 69,
+              "r": 255
+            }
+          }
+        },
+        {
+          "scope": {
+            "selectors": [
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
                     "markup.heading"
                   ]
                 }
@@ -1519,7 +1521,17 @@ const look: {
                 "path": {
                   "clear_stack": [],
                   "scopes": [
-                    "markup.italic"
+                    "markup.inserted"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "markup.inserted",
+                    "punctuation.definition.inserted"
                   ]
                 }
               }
@@ -1528,13 +1540,13 @@ const look: {
           "style": {
             "background": null,
             "font_style": {
-              "bits": 4
+              "bits": 0
             },
             "foreground": {
               "a": 255,
-              "b": 128,
-              "g": 128,
-              "r": 255
+              "b": 112,
+              "g": 184,
+              "r": 157
             }
           }
         },
@@ -1546,7 +1558,7 @@ const look: {
                 "path": {
                   "clear_stack": [],
                   "scopes": [
-                    "markup.link.text"
+                    "markup.italic"
                   ]
                 }
               }
@@ -1555,7 +1567,7 @@ const look: {
           "style": {
             "background": null,
             "font_style": {
-              "bits": 0
+              "bits": 4
             },
             "foreground": {
               "a": 255,
@@ -1663,14 +1675,12 @@ const look: {
           },
           "style": {
             "background": null,
-            "font_style": {
-              "bits": 0
-            },
+            "font_style": null,
             "foreground": {
               "a": 255,
-              "b": 222,
-              "g": 222,
-              "r": 233
+              "b": 128,
+              "g": 128,
+              "r": 255
             }
           }
         },
@@ -2098,6 +2108,60 @@ const look: {
               "a": 255,
               "b": 138,
               "g": 176,
+              "r": 255
+            }
+          }
+        },
+        {
+          "scope": {
+            "selectors": [
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "string.other.link.title"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "string.other.link.description"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "meta.link.inline.description"
+                  ]
+                }
+              },
+              {
+                "excludes": [],
+                "path": {
+                  "clear_stack": [],
+                  "scopes": [
+                    "meta.link.reference.description"
+                  ]
+                }
+              }
+            ]
+          },
+          "style": {
+            "background": null,
+            "font_style": {
+              "bits": 0
+            },
+            "foreground": {
+              "a": 255,
+              "b": 128,
+              "g": 128,
               "r": 255
             }
           }
