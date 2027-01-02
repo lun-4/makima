@@ -30,24 +30,22 @@ end
 local function key_of(questions)
   local parts = {}
   for i, q in ipairs(questions) do
-    local labels = {}
+    local options = {}
     for j, option in ipairs(q.options) do
-      labels[j] = option.label
+      options[j] = { option.label, option.description or "" }
     end
-    parts[i] = { q.question or "", q.header, q.multiple, labels }
+    parts[i] = { q.question or "", q.header, q.multiple, options }
   end
   return assert(makima.json.encode(parts))
 end
 
 -- The questions for the form, each with what was entered when the same ones
--- were dismissed last, and whether there was a draft. A session without state
--- has none.
+-- were dismissed last, and whether there was such a draft. A session without
+-- state has none.
 local function with_draft(questions, key, ctx)
   local last = dismissed:get(ctx)
-  if type(last) ~= "table" then
+  if type(last) ~= "table" or last.key ~= key then
     return questions, false
-  elseif last.key ~= key then
-    return questions, true
   end
   local asked = {}
   for i, q in ipairs(questions) do
@@ -150,10 +148,16 @@ makima.api.register_tool({
     end
     if payload.dismissed then
       -- What was entered stays on the card and in the journal, but the model
-      -- gets no answers the user did not send. A client that sends none may
-      -- not have shown the draft, so it stays.
-      if payload.answers or payload.feedback then
+      -- gets no answers the user did not send. A client that sends no answers
+      -- may not have shown the draft, so it stays.
+      local entered = payload.feedback ~= nil
+      for _, answer in ipairs(payload.answers or {}) do
+        entered = entered or #answer > 0
+      end
+      if entered then
         keep_draft(ctx, { key = key, answers = payload.answers, feedback = payload.feedback })
+      elseif payload.answers and had_draft then
+        keep_draft(ctx, nil)
       end
       return {
         llm_output = "(question dismissed by user)",

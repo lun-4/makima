@@ -50,9 +50,18 @@ fn a_reference_that_came_at_once_is_known(put: fn(&mut App)) {
 fn labels_asked_before_a_mode_change_are_asked_again() {
     let (_tmp, mut app, backend) = completion_app();
     bind_root(&mut app, parked_root());
-    seed_skill(&backend, "review");
     app.update(Msg::Paste(TEXT_WITH_SKILL.into()));
+    wait_for(
+        || {
+            app.hear_lines();
+            app.asked_at_ref_labels
+                .as_ref()
+                .is_some_and(|(_, answer)| !answer.is_empty())
+        },
+        "the worker never answered",
+    );
     set_root_mode(&mut app, Mode::from_key("plan"));
+    seed_skill(&backend, "review");
     wait_for_label(&mut app);
 }
 

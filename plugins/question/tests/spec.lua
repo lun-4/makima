@@ -258,9 +258,11 @@ local DISMISSED_OUTPUT = "(question dismissed by user)"
 -- Runs the tool with {reply}, the JSON that a client answers the form with, and
 -- restores its card from the saved state. Returns the output for the model, the
 -- live card, the restored one and the questions that the form got.
-local function run_question_tool(reply)
+local OTHER_QUESTIONS = { { question = "C?", header = "c", options = { { label = "c1" } } } }
+
+local function run_question_tool(reply, questions)
   local input = {
-    questions = {
+    questions = questions or {
       { question = "A?", header = "a", options = { { label = "a1" }, { label = "a2" } } },
       { question = "B?", header = "b", options = { { label = "b1" }, { label = "b2" } } },
     },
@@ -334,10 +336,18 @@ case("a_dismissed_form_keeps_what_was_entered_and_offers_it_again", function()
   local _, _, _, asked = run_question_tool({ dismissed = true })
   eq(makima.json.encode(asked[1].draft), '["a2"]', "the same questions begin with the draft")
   eq(asked[1].draft_feedback, FEEDBACK, "and with its feedback")
+  run_question_tool({ answers = { { "c1" } } }, OTHER_QUESTIONS)
   local _, _, _, still = run_question_tool({ answers = { { "a1" }, { "b1" } } })
-  eq(makima.json.encode(still[1].draft), '["a2"]', "a client that sends no answers keeps the draft")
+  eq(makima.json.encode(still[1].draft), '["a2"]', "neither answerless clients nor other questions use it up")
   local _, _, _, again = run_question_tool({ answers = { { "a1" }, { "b1" } } })
   eq(again[1].draft, nil, "an answer uses the draft up")
+end)
+
+case("a_draft_that_was_emptied_is_gone", function()
+  kept.draft = nil
+  run_question_tool({ dismissed = true, answers = { { "a2" }, {} } })
+  run_question_tool({ dismissed = true, answers = { {}, {} } })
+  eq(kept.draft, nil)
 end)
 
 if #failures > 0 then

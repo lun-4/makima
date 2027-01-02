@@ -240,7 +240,10 @@ fn dismiss_keys_per_mode(mut form: QuestionForm, event: KeyEvent) {
 fn a_dismissal_keeps_what_was_entered(keys: &[KeyEvent]) {
     const OWN: &str = "my own";
     let mut form = two_questions();
-    assert_eq!(form.dismissal(), json!({ "dismissed": true }));
+    assert_eq!(
+        form.dismissal(),
+        json!({ "dismissed": true, "answers": [[], []] })
+    );
     press(
         &mut form,
         &[KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Enter],
@@ -250,6 +253,24 @@ fn a_dismissal_keeps_what_was_entered(keys: &[KeyEvent]) {
     assert_eq!(actions.last(), Some(&QuestionAction::Dismissed));
     let entered = json!({ "dismissed": true, "answers": [["a1"], [OWN]] });
     assert_eq!(form.dismissal(), entered);
+}
+
+/// An own answer that was left, and then replaced by a choice, is gone.
+#[test]
+fn a_choice_takes_the_place_of_an_own_answer_that_was_left() {
+    let mut form = two_questions();
+    press(&mut form, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+    type_text(&mut form, "my own");
+    press(
+        &mut form,
+        &[KeyCode::Esc, KeyCode::Up, KeyCode::Up, KeyCode::Enter],
+    );
+    assert_eq!(
+        form.handle_key(key(KeyCode::Esc)),
+        QuestionAction::Dismissed
+    );
+    let chosen = json!({ "dismissed": true, "answers": [["a1"], []] });
+    assert_eq!(form.dismissal(), chosen);
 }
 
 #[test]

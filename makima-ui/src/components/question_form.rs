@@ -329,8 +329,8 @@ pub struct QuestionForm {
     tab: usize,
     cursor: usize,
     editor: TextBuffer,
-    /// The question whose own answer Esc left unsent. Its text stays in the editor.
-    left_own: Option<usize>,
+    /// Per question, the own answer that was typed and left without Enter.
+    unsent: Vec<String>,
     feedback: TextBuffer,
     takes_feedback: bool,
     viewport: Viewport,
@@ -355,6 +355,7 @@ impl QuestionForm {
             .and_then(|first| first.get(DRAFT_FEEDBACK));
         let feedback = feedback.and_then(Value::as_str).unwrap_or_default();
         let questions: Vec<Question> = questions.iter().map(Question::parse).collect();
+        let unsent = vec![String::new(); questions.len()];
         if questions.is_empty() {
             return Err(NO_QUESTIONS.to_owned());
         }
@@ -369,7 +370,7 @@ impl QuestionForm {
             tab: 0,
             cursor: 0,
             editor: TextBuffer::new(String::new()),
-            left_own: None,
+            unsent,
             feedback: TextBuffer::new(feedback.to_owned()),
             takes_feedback: true,
             viewport: Viewport::default(),
@@ -439,16 +440,19 @@ impl QuestionForm {
                 self.cursor = 0;
                 match tab {
                     Tab::Question(index) => {
+                        self.leave_own();
                         self.tab = index;
-                        self.mode = Mode::Selecting;
                     }
-                    Tab::Review => self.mode = Mode::Reviewing,
+                    Tab::Review => {
+                        self.leave_own();
+                        self.mode = Mode::Reviewing;
+                    }
                 }
                 QuestionAction::Consumed
             }
             Target::Choice(index) => {
+                self.leave_own();
                 self.cursor = index;
-                self.mode = Mode::Selecting;
                 self.choose()
             }
             Target::Input(row) => {
@@ -641,29 +645,26 @@ impl QuestionForm {
         QuestionAction::Answered(answer)
     }
 
-    /// What a dismissal hands back: `{"dismissed": true}`, with the answers and the feedback that
-    /// the user entered by then, the own answer that is being typed among them. So none of it is lost.
+    /// What a dismissal hands back: `{"dismissed": true}` with the answers, the own ones that were
+    /// typed and not sent among them, and the feedback. So none of it is lost, and a draft that the
+    /// user emptied is seen to be empty.
     pub fn dismissal(&self) -> Value {
         let mut answers = self.answers.clone();
-        let typed = self.editor.value();
-        let typed = typed.trim_matches(is_space);
-        let typed_for = match self.mode {
-            Mode::Editing => Some(self.tab),
-            _ => self.left_own,
-        };
-        if let Some(tab) = typed_for.filter(|_| !typed.is_empty()) {
+        let mut unsent = self.unsent.clone();
+        if self.mode == Mode::Editing {
+            unsent[self.tab] = self.typed();
+        }
+        for (tab, typed) in unsent.into_iter().enumerate() {
             let question = &self.questions[tab];
             let own = &mut answers[tab];
             match question.custom_index(own) {
-                Some(index) => own[index] = typed.to_owned(),
-                None if question.multiple => own.push(typed.to_owned()),
-                None => *own = vec![typed.to_owned()],
+                _ if typed.is_empty() => {}
+                Some(index) => own[index] = typed,
+                None if question.multiple => own.push(typed),
+                None => *own = vec![typed],
             }
         }
-        let mut answer = json!({ "dismissed": true });
-        if answers.iter().any(|answer| !answer.is_empty()) {
-            answer["answers"] = answers.into();
-        }
+        let mut answer = json!({ "dismissed": true, "answers": answers });
         if let Some(feedback) = self.feedback_text() {
             answer["feedback"] = feedback.into();
         }
@@ -717,20 +718,35 @@ impl QuestionForm {
         QuestionAction::Consumed
     }
 
+    fn typed(&self) -> String {
+        self.editor.value().trim_matches(is_space).to_owned()
+    }
+
+    /// Out of the own answer without Enter, which keeps what was typed for a dismissal.
+    fn leave_own(&mut self) {
+        if self.mode == Mode::Editing {
+            self.unsent[self.tab] = self.typed();
+        }
+        self.mode = Mode::Selecting;
+    }
+
     /// Enter on the row under the cursor.
     fn choose(&mut self) -> QuestionAction {
         let question = &self.questions[self.tab];
         let answers = &mut self.answers[self.tab];
         let Some(choice) = question.choices.get(self.cursor) else {
+            let unsent = mem::take(&mut self.unsent[self.tab]);
+            let own = question.custom_index(answers).map(|index| &answers[index]);
+            let text = Some(unsent).filter(|it| !it.is_empty());
             self.editor = TextBuffer::new(String::new());
-            self.left_own = None;
-            if let Some(index) = question.custom_index(answers) {
-                self.editor.insert_text(&answers[index]);
-            }
+            self.editor
+                .insert_text(text.as_ref().or(own).map_or("", String::as_str));
             self.mode = Mode::Editing;
             return QuestionAction::Consumed;
         };
         if !question.multiple {
+            // The choice takes the place of an own answer that was left.
+            self.unsent[self.tab].clear();
             *answers = vec![choice.label.clone()];
             return self.advance();
         }
@@ -762,10 +778,7 @@ impl QuestionForm {
                 self.mode = Mode::Reviewing;
             }
             Some(Nav::Enter) => return self.submit_custom(),
-            Some(Nav::Esc) => {
-                self.left_own = Some(self.tab);
-                self.mode = Mode::Selecting;
-            }
+            Some(Nav::Esc) => self.leave_own(),
             Some(Nav::Interrupt) => return QuestionAction::Dismissed,
             Some(Nav::Up | Nav::Down | Nav::Next | Nav::Back) | None => return self.edit(event),
         }
@@ -796,8 +809,7 @@ impl QuestionForm {
 
     fn submit_custom(&mut self) -> QuestionAction {
         self.mode = Mode::Selecting;
-        self.left_own = None;
-        let text = self.editor.value().trim_matches(is_space).to_owned();
+        let text = self.typed();
         let question = &self.questions[self.tab];
         let answers = &mut self.answers[self.tab];
         let custom = question.custom_index(answers);
