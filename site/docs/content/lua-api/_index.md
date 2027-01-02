@@ -458,6 +458,9 @@ and expanders (submit-time token replacement) keyed by prefix. The
 built-in `skill`, `task`, and `model` plugins provide the defaults; you
 can add your own kinds the same way.
 
+How intent tokens such as `<skill:rev>` are drawn in messages. The built-in `skill`,
+`task`, and `model` plugins draw theirs as chips.
+
 ---
 
 ### `makima.api.register_tool()` {#makima-api-register_tool}
@@ -972,17 +975,23 @@ makima.api.register_completion_source({prefix}, {spec})
 ```
 
 Register a completion source for `prefix`. The source's `get_items(ctx)` is
-called once when the `@` popup opens; `ctx` is `{ mode = "...", models = {...} }`.
+called once when the `@` popup opens; `ctx` is
+`{ mode = "...", models = {...}, surface = "prompt" | "question" }`.
 Returns candidates as `{ label, kind, insertion, description? }`. `insertion`
 is a logical `@` reference. The UI adds quotes when its value contains
 whitespace or trailing sentence punctuation.
 
+`surfaces` names the input surfaces where the source is offered: `"prompt"`
+(the message field) and `"question"` (an answer of the user's own, or the
+feedback, in the question tool's form). Without it the source is offered
+in every surface.
+
 **Parameters:**
 
 - `{prefix}` (`string`) The prefix this source owns (e.g. "skill"); labels typically carry the prefix (`skill:review`) so the fuzzy filter narrows by kind as the user types.
-- `{spec}` (`table`) `{ get_items = function(ctx) -> { {label, kind, insertion, description?} } }`.
+- `{spec}` (`table`) `{ get_items = function(ctx) -> { {label, kind, insertion, description?} }, surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `spec` has a key it does not know or `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -991,6 +1000,7 @@ makima.api.register_completion_source("skill", {
   get_items = function(ctx)
     return { { label = "skill:review", kind = "skill", insertion = "@skill:review" } }
   end,
+  surfaces = { "prompt" },
 })
 ```
 
@@ -999,7 +1009,7 @@ makima.api.register_completion_source("skill", {
 ### `makima.api.register_expander()` {#makima-api-register_expander}
 
 ```lua
-makima.api.register_expander({prefix}, {f})
+makima.api.register_expander({prefix}, {f}, {opts?})
 ```
 
 Register a submit-time expander for `prefix`. Called with `{ value = "..." }`
@@ -1009,12 +1019,17 @@ splice that string in place of the token, or `(nil, err)` to flash `err` and
 abort the run. Unknown prefixes pass through verbatim, so register an
 expander under every alias you accept (e.g. both `"skill"` and `"s"`).
 
+`opts.surfaces` names the input surfaces where the expander applies, as on
+`register_completion_source`. Without it the expander applies in every
+surface; elsewhere its tokens stay as they were typed.
+
 **Parameters:**
 
 - `{prefix}` (`string`) The prefix this expander owns (e.g. "skill" or "s").
 - `{f}` (`function`) `{ value = string } -> (string, string|nil)`.
+- `{opts?}` (`table?`) `{ surfaces = { string }? }`.
 
-**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `opts` has a key it does not know or `surfaces` names an unknown surface.
 
 **Example:**
 
@@ -1024,6 +1039,69 @@ makima.api.register_expander("skill", function(ref)
 end)
 makima.api.register_expander("s", function(ref)
   return "<skill:" .. ref.value .. ">", nil
+end, { surfaces = { "prompt" } })
+```
+
+---
+
+### `makima.api.expand_references()` {#makima-api-expand_references}
+
+```lua
+makima.api.expand_references({text}, {opts?})
+```
+
+Rewrites the `@prefix:value` references in `text` with the expanders that
+apply in `opts.surface` (`"prompt"` when not given), as a message is
+rewritten when it is sent. A plugin that reads text the user typed
+somewhere else calls it to give references the same meaning there.
+
+**Parameters:**
+
+- `{text}` (`string`) The text as the user typed it.
+- `{opts?}` (`table?`) `{ surface = string? }`.
+
+**Returns:** (`string|nil`, `string|nil`) The rewritten text, or nil and the error of the expander that refused it, of an unknown surface, or of a key in `opts` it does not know.
+
+**Example:**
+
+```lua
+local text, err = makima.api.expand_references(answer, { surface = "question" })
+if err then makima.notify(err, "error") end
+```
+
+---
+
+### `makima.api.register_reference_renderer()` {#makima-api-register_reference_renderer}
+
+```lua
+makima.api.register_reference_renderer({prefix}, {f?})
+```
+
+Register how tokens of `prefix` are drawn in messages. An expander that returns the canonical
+form `<prefix:value>` gets them. `f` is called with `{ prefix, value }` for each token a client
+shows, and returns `{ text = string, spans = line?, chip = boolean? }`: `text` stands in for the
+token where there is only text (the session title, the search, the queue), and `spans` is a line
+as `buf:line` takes it. With `chip = true` each span is a part of a chip, filled with the color of
+its style, as the chips before messages are. Without `spans` the token shows as `text`. A token
+without a renderer, or whose renderer fails or runs too long, shows as it is. The last
+registration for a prefix wins; pass nil to withdraw your own.
+
+**Parameters:**
+
+- `{prefix}` (`string`) The prefix of the tokens (e.g. "skill").
+- `{f?}` (`function|nil`) `{ prefix = string, value = string } -> { text = string, spans = table?, chip = boolean? }`.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+
+**Example:**
+
+```lua
+makima.api.register_reference_renderer("skill", function(ref)
+  return {
+    text = "skill " .. ref.value,
+    spans = { { "skill", "keyword" }, { ref.value, "path" } },
+    chip = true,
+  }
 end)
 ```
 
@@ -10270,6 +10348,42 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
 --
 -- Ported from polytoken's default plan specification (plan_spec_default.md);
 -- keep in sync with upstream.
+```
+
+### `require("makima.reference_chip")`
+
+```lua
+-- ReferenceChip: draws an intent token such as `<skill:rev>` as a chip of two
+-- parts, its prefix in the color that the completion popup gives its kind and
+-- its value beside it. The text that stands in for it is what the user types.
+
+local ReferenceChip = {}
+
+local VALUE_STYLE = "item_desc"
+
+-- As the popup writes a value: in quotes when it has blanks, quotes or a
+-- backslash.
+local function typed(value)
+  if not value:find('[%s"\\]') then
+    return value
+  end
+  return '"' .. value:gsub('[\\"]', "\\%0") .. '"'
+end
+
+-- A renderer for `makima.api.register_reference_renderer` that colors the
+-- prefix as completion items of `kind`.
+function ReferenceChip.renderer(kind)
+  local prefix_style = "completion." .. kind
+  return function(ref)
+    return {
+      text = "@" .. ref.prefix .. ":" .. typed(ref.value),
+      spans = { { ref.prefix, prefix_style }, { ref.value, VALUE_STYLE } },
+      chip = true,
+    }
+  end
+end
+
+return ReferenceChip
 ```
 
 ### `require("makima.regular_file")`

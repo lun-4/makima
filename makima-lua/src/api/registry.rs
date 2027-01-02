@@ -9,6 +9,7 @@ use crate::api::completion::{CompletionStore, ExpanderStore, PendingPrefixFns};
 use crate::api::keymap::{KeymapStore, PendingKeymapStore, PendingKeymaps};
 use crate::api::options::{PendingPluginOptionSpecs, PluginOptionSpecs};
 use crate::api::provider::{PendingProviders, ProviderStore};
+use crate::api::renderer::{PendingRenderers, Renderers};
 use crate::api::session_option::PendingSessionOptions;
 use crate::api::slot::{PendingSlotStore, SlotStore};
 use crate::api::state::{PendingState, StateStore};
@@ -75,6 +76,7 @@ unload_order!(
     KeymapStore,
     HintStore,
     LabelPolicies,
+    Renderers,
     BarStore,
     ToastStore,
     CompletionStore,
@@ -149,6 +151,7 @@ pub(crate) struct PluginRegistrations {
     pub(crate) options: PendingPluginOptionSpecs,
     pub(crate) sources: PendingPrefixFns,
     pub(crate) expanders: PendingPrefixFns,
+    pub(crate) renderers: PendingRenderers,
     pub(crate) slots: PendingSlotStore,
     pub(crate) prompts: PendingPromptHintCallbacks,
     pub(crate) hint: PendingHintStore,
@@ -183,6 +186,7 @@ impl PluginRegistrations {
             options: Arc::default(),
             sources: Arc::default(),
             expanders: Arc::default(),
+            renderers: Arc::default(),
             slots: Arc::new(Mutex::new(slots)),
             prompts: Arc::default(),
             hint: Arc::default(),
@@ -215,6 +219,10 @@ impl PluginRegistrations {
                 .flatten()
                 .filter_map(|reg| reg.content.into_key()),
         );
+        // The closures that registered them hold these maps, so they would go with the collector.
+        drop(std::mem::take(&mut *self.sources.lock_unpoisoned()));
+        drop(std::mem::take(&mut *self.expanders.lock_unpoisoned()));
+        drop(std::mem::take(&mut *self.renderers.lock_unpoisoned()));
     }
 
     /// Publishes the plugin-owned registrations of a load that passed every
@@ -264,6 +272,7 @@ impl PluginRegistrations {
         if let Some(mut store) = lua.app_data_mut::<ExpanderStore>() {
             store.0.insert(Arc::clone(plugin), expanders);
         }
+        crate::api::renderer::commit_pending(lua, plugin, &self.renderers);
     }
 
     fn commit_keymaps(&self, lua: &Lua, plugin: &Arc<str>) {

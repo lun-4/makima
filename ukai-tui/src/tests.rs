@@ -332,6 +332,7 @@ fn a_thread_shows_what_was_said_and_where_it_is() {
         Item::User {
             text: "a question".to_owned(),
             pictures: 0,
+            references: Vec::new(),
         },
         Item::Agent {
             text: "an answer".to_owned(),
@@ -1096,6 +1097,7 @@ fn said(texts: &[&str]) -> SessionPart {
     let items = texts.iter().map(|text| Item::User {
         text: (*text).to_owned(),
         pictures: 0,
+        references: Vec::new(),
     });
     SessionPart::Items {
         total: texts.len() as u32,

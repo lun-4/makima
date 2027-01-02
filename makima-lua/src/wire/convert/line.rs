@@ -3,6 +3,9 @@ use std::sync::Arc;
 use makima_agent::types::InlineStyle;
 use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_protocol::buffer::{self, Line, Span, Style};
+use makima_protocol::reference::Rendering;
+
+use crate::api::renderer::RenderedToken;
 
 /// The wire form of {new}, sharing every line that {old} already has in the
 /// same place from the top or from the bottom. Only the others are copied.
@@ -125,6 +128,15 @@ fn snapshot_inline(style: &buffer::InlineStyle) -> InlineStyle {
         dim,
         strikethrough,
         reversed,
+    }
+}
+
+pub(in crate::wire) fn rendering(rendered: RenderedToken) -> Rendering {
+    let RenderedToken { text, spans, chip } = rendered;
+    Rendering {
+        text,
+        spans: wire_line(&spans).spans,
+        chip,
     }
 }
 

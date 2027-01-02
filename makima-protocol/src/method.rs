@@ -37,7 +37,9 @@ use crate::plan::{
     ApproveCancel, ApproveParams, Approved, PlanContent, PlanEditParams, PlanParams, PlanReadParams,
 };
 use crate::queue::{QueueRemoveParams, QueueRemoveResult};
-use crate::reference::{ExpandParams, Expansion, ReferenceList, ReferenceListParams};
+use crate::reference::{
+    ExpandParams, Expansion, ReferenceList, ReferenceListParams, RenderParams, Renderings,
+};
 use crate::rewind::{RewindCancel, RewindCommit, RewindOffer, RewindParams, RewindResult};
 use crate::rpc::{CodecError, encode_notification};
 use crate::session::{
@@ -312,6 +314,8 @@ methods! {
 
     "_makima/references/list" => REFERENCES_LIST: ToWorker(ReferenceListParams) -> ReferenceList;
     "_makima/references/expand" => REFERENCES_EXPAND: ToWorker(ExpandParams) -> Expansion;
+    /// How plugins draw the intent tokens that expanders left in messages.
+    "_makima/references/render" => REFERENCES_RENDER: ToWorker(RenderParams) -> Renderings;
 
     /// Asks for more of a walk.
     "_makima/files/list" => FILES_LIST: ToWorker(FilesListParams) -> FilesList;

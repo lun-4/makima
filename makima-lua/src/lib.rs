@@ -129,6 +129,8 @@ pub use api::completion::{
     is_trailing_at_token_punctuation, parse_at_tokens,
 };
 pub use api::net::{fetch_guarded, set_allowed_private_hosts};
+pub use api::renderer::RenderedToken;
+pub use makima_protocol::reference::{InputSurface, intent_tokens};
 
 #[cfg(debug_assertions)]
 pub mod test_support;

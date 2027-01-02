@@ -75,10 +75,13 @@ fn visible(state: &InputState) -> impl Iterator<Item = &PendingEntry> {
     state.queue.iter().filter(|entry| entry.is_listed())
 }
 
-fn panel_entry(entry: &PendingEntry, held: bool) -> QueueEntry {
+fn panel_entry(entry: &PendingEntry, held: bool, outbox: Option<&Outbox>) -> QueueEntry {
     let foreground = theme::current().foreground;
+    let label = entry.label();
     QueueEntry {
-        text: entry.label().into_owned(),
+        text: outbox.map_or(label.as_ref().into(), |outbox| {
+            outbox.plain(&label).into_owned()
+        }),
         color: match &entry.kind {
             QueueEntryKind::Message { .. } => foreground,
             QueueEntryKind::Compact { .. } => theme::current().queue.fg.unwrap_or(foreground),
@@ -192,7 +195,7 @@ impl MessageQueue {
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry> {
         self.target().map_or_else(Vec::new, |state| {
             visible(&state)
-                .map(|entry| panel_entry(entry, state.held))
+                .map(|entry| panel_entry(entry, state.held, self.outbox.as_ref()))
                 .collect()
         })
     }

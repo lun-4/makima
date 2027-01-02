@@ -7,7 +7,7 @@
 //! `Lua`'s lifetime and are dropped with the owning plugin on unload — the same
 //! pattern as commands and keymaps. The UI reads them through blocking
 //! requests on `LuaPort` (see `collect_completion_items` /
-//! `expand_references`), never touching `Lua` directly.
+//! `expand_text`), never touching `Lua` directly.
 
 use makima_domain::LockExt;
 use std::collections::{BTreeMap, HashMap};
@@ -16,9 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use makima_commands::PositionalArgument;
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_protocol::reference::InputSurface;
 use makima_providers::ModelId;
 use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
-use serde::de::IgnoredAny;
+use serde::de::value::Error as NameError;
+use serde::de::{IgnoredAny, IntoDeserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_errors::AgentApiError;
@@ -27,7 +29,9 @@ use crate::api::util::command::{
     ArgumentScalar, ArgumentValues, CommandArgumentItem, CommandCompletionCallbacks,
     CommandHandlerMap,
 };
-use crate::api::util::lua_serde::{from_lua, from_lua_data, table_expected, to_lua};
+use crate::api::util::lua_serde::{
+    error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{
     CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
@@ -65,12 +69,47 @@ pub struct ItemSpec {
 
 /// Context handed to a source's `get_items` at popup-open time. `mode` is the
 /// active mode id ("build"/"plan"/custom); `models` is the available-models
-/// list the caller already loaded. Both are passed in by value so sources stay
-/// synchronous and never wait on the agent.
+/// list the caller already loaded; `surface` is where the user types. All are
+/// passed in by value so sources stay synchronous and never wait on the agent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct CompletionCtx {
     pub mode: String,
     pub models: Vec<ModelId>,
+    pub surface: InputSurface,
+}
+
+/// The input surfaces a registration serves: `None` serves every one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SurfaceSet(Option<Vec<InputSurface>>);
+
+impl SurfaceSet {
+    fn named(names: Option<Vec<String>>) -> Result<Self, String> {
+        let Some(names) = names else {
+            return Ok(Self(None));
+        };
+        let surfaces = names
+            .into_iter()
+            .map(surface_named)
+            .collect::<Result<_, _>>()?;
+        Ok(Self(Some(surfaces)))
+    }
+
+    fn serve(&self, surface: InputSurface) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|surfaces| surfaces.contains(&surface))
+    }
+}
+
+fn surface_named(name: String) -> Result<InputSurface, String> {
+    InputSurface::deserialize(name.into_deserializer())
+        .map_err(|error: NameError| format!("surface: {error}"))
+}
+
+/// A source's `get_items` or an expander, with where it applies.
+pub(crate) struct PrefixFn {
+    f: Function,
+    surfaces: SurfaceSet,
 }
 
 pub(crate) struct Sources;
@@ -79,7 +118,7 @@ pub(crate) struct Expanders;
 /// `plugin -> prefix -> fn`; re-registering a prefix drops the previous
 /// function. {K} gives sources and expanders their own `app_data` slot.
 pub(crate) struct PrefixFns<K>(
-    pub(crate) HashMap<Arc<str>, HashMap<String, Function>>,
+    pub(crate) HashMap<Arc<str>, HashMap<String, PrefixFn>>,
     PhantomData<K>,
 );
 
@@ -93,7 +132,7 @@ impl<K: 'static> PluginRegistry for PrefixFns<K>
 where
     Self: InUnloadOrder,
 {
-    type Released = Option<HashMap<String, Function>>;
+    type Released = Option<HashMap<String, PrefixFn>>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Self::Released {
         self.0.remove(plugin)
@@ -104,11 +143,26 @@ where
 pub(crate) type CompletionStore = PrefixFns<Sources>;
 /// Expanders by prefix; aliases are separate prefix entries.
 pub(crate) type ExpanderStore = PrefixFns<Expanders>;
-pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, Function>>>;
+pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, PrefixFn>>>;
 
-/// `register_completion_source` spec: `{ get_items = function(ctx) }`.
+/// `register_completion_source` spec: `{ get_items = function(ctx), surfaces = {...}? }`.
 struct CompletionSourceSpec {
     get_items: Function,
+    /// Where the source is offered, or what is wrong with the rest of the spec.
+    surfaces: Result<SurfaceSet, String>,
+}
+
+/// The data half of [`CompletionSourceSpec`], and the options of an expander.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurfaceNames {
+    surfaces: Option<Vec<String>>,
+}
+
+impl SurfaceNames {
+    fn into_set(self) -> Result<SurfaceSet, String> {
+        SurfaceSet::named(self.surfaces)
+    }
 }
 
 impl FromLua for CompletionSourceSpec {
@@ -116,10 +170,23 @@ impl FromLua for CompletionSourceSpec {
         let Value::Table(spec) = &value else {
             return Err(table_expected(&value, SOURCE_SPEC_TYPE));
         };
+        let get_items = spec.get(GET_ITEMS_KEY)?;
+        let surfaces = reject_unknown_callbacks(spec.pairs(), &[GET_ITEMS_KEY])
+            .and_then(|()| from_lua_data::<SurfaceNames>(value))
+            .map_err(|error| error_text(&error))
+            .and_then(SurfaceNames::into_set);
         Ok(Self {
-            get_items: spec.get(GET_ITEMS_KEY)?,
+            get_items,
+            surfaces,
         })
     }
+}
+
+/// `makima.api.expand_references` options.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpandOpts {
+    surface: Option<String>,
 }
 
 /// What an expander receives for one `@prefix:value` token.
@@ -135,19 +202,26 @@ fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
 }
 
 /// Register a completion source for `prefix`. The source's `get_items(ctx)` is
-/// called once when the `@` popup opens; `ctx` is `{ mode = "...", models = {...} }`.
+/// called once when the `@` popup opens; `ctx` is
+/// `{ mode = "...", models = {...}, surface = "prompt" | "question" }`.
 /// Returns candidates as `{ label, kind, insertion, description? }`. `insertion`
 /// is a logical `@` reference. The UI adds quotes when its value contains
 /// whitespace or trailing sentence punctuation.
 ///
+/// `surfaces` names the input surfaces where the source is offered: `"prompt"`
+/// (the message field) and `"question"` (an answer of the user's own, or the
+/// feedback, in the question tool's form). Without it the source is offered
+/// in every surface.
+///
 /// @param prefix string The prefix this source owns (e.g. "skill"); labels typically carry the prefix (`skill:review`) so the fuzzy filter narrows by kind as the user types.
-/// @param spec table `{ get_items = function(ctx) -> { {label, kind, insertion, description?} } }`.
-/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+/// @param spec table `{ get_items = function(ctx) -> { {label, kind, insertion, description?} }, surfaces = { string }? }`.
+/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `spec` has a key it does not know or `surfaces` names an unknown surface.
 /// @example
 /// makima.api.register_completion_source("skill", {
 ///   get_items = function(ctx)
 ///     return { { label = "skill:review", kind = "skill", insertion = "@skill:review" } }
 ///   end,
+///   surfaces = { "prompt" },
 /// })
 #[lua_fn]
 fn register_completion_source(
@@ -161,20 +235,34 @@ fn register_completion_source(
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let registered = || -> LuaResult<()> {
-        let get_items = spec.get_items;
-        let mut store = lua
-            .app_data_mut::<CompletionStore>()
-            .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
-        if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().insert(prefix, get_items);
-        } else {
-            store.0.entry(plugin).or_default().insert(prefix, get_items);
-        }
-        Ok(())
+    let source = PrefixFn {
+        f: spec.get_items,
+        surfaces: try_pair!(spec.surfaces),
     };
-    registered()?;
+    register_prefix_fn::<Sources>(lua, plugin, &pending, prefix, source)?;
     Ok((Some(true), None))
+}
+
+fn register_prefix_fn<S: 'static>(
+    lua: &Lua,
+    plugin: Arc<str>,
+    pending: &PendingPrefixFns,
+    prefix: String,
+    registered: PrefixFn,
+) -> LuaResult<()> {
+    let mut store = lua
+        .app_data_mut::<PrefixFns<S>>()
+        .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
+    if crate::runtime::loading_plugin_is(lua, &plugin) {
+        pending.lock_unpoisoned().insert(prefix, registered);
+    } else {
+        store
+            .0
+            .entry(plugin)
+            .or_default()
+            .insert(prefix, registered);
+    }
+    Ok(())
 }
 
 /// Register a submit-time expander for `prefix`. Called with `{ value = "..." }`
@@ -184,16 +272,21 @@ fn register_completion_source(
 /// abort the run. Unknown prefixes pass through verbatim, so register an
 /// expander under every alias you accept (e.g. both `"skill"` and `"s"`).
 ///
+/// `opts.surfaces` names the input surfaces where the expander applies, as on
+/// `register_completion_source`. Without it the expander applies in every
+/// surface; elsewhere its tokens stay as they were typed.
+///
 /// @param prefix string The prefix this expander owns (e.g. "skill" or "s").
 /// @param f function `{ value = string } -> (string, string|nil)`.
-/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
+/// @param opts table? `{ surfaces = { string }? }`.
+/// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler, or when `opts` has a key it does not know or `surfaces` names an unknown surface.
 /// @example
 /// makima.api.register_expander("skill", function(ref)
 ///   return "<skill:" .. ref.value .. ">", nil
 /// end)
 /// makima.api.register_expander("s", function(ref)
 ///   return "<skill:" .. ref.value .. ">", nil
-/// end)
+/// end, { surfaces = { "prompt" } })
 #[lua_fn]
 fn register_expander(
     lua: &Lua,
@@ -201,24 +294,51 @@ fn register_expander(
     #[ctx] pending: PendingPrefixFns,
     prefix: String,
     f: Function,
+    opts: Option<Value>,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let registered = || -> LuaResult<()> {
-        let mut store = lua
-            .app_data_mut::<ExpanderStore>()
-            .ok_or_else(|| mlua::Error::runtime("expander store not available"))?;
-        if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().insert(prefix, f);
-        } else {
-            store.0.entry(plugin).or_default().insert(prefix, f);
-        }
-        Ok(())
+    let surfaces = match opts {
+        Some(opts) => from_lua::<SurfaceNames>(opts)
+            .map_err(|error| error_text(&error))
+            .and_then(SurfaceNames::into_set),
+        None => Ok(SurfaceSet::default()),
     };
-    registered()?;
+    let expander = PrefixFn {
+        f,
+        surfaces: try_pair!(surfaces),
+    };
+    register_prefix_fn::<Expanders>(lua, plugin, &pending, prefix, expander)?;
     Ok((Some(true), None))
+}
+
+/// Rewrites the `@prefix:value` references in `text` with the expanders that
+/// apply in `opts.surface` (`"prompt"` when not given), as a message is
+/// rewritten when it is sent. A plugin that reads text the user typed
+/// somewhere else calls it to give references the same meaning there.
+///
+/// @param text string The text as the user typed it.
+/// @param opts table? `{ surface = string? }`.
+/// @return (string|nil, string|nil) The rewritten text, or nil and the error of the expander that refused it, of an unknown surface, or of a key in `opts` it does not know.
+/// @example
+/// local text, err = makima.api.expand_references(answer, { surface = "question" })
+/// if err then makima.notify(err, "error") end
+#[lua_fn]
+async fn expand_references(lua: Lua, text: String, opts: Option<Value>) -> LuaResult<Pair<String>> {
+    let opts = match opts {
+        Some(opts) => try_pair!(from_lua::<ExpandOpts>(opts).map_err(|error| error_text(&error))),
+        None => ExpandOpts::default(),
+    };
+    let surface = opts
+        .surface
+        .map_or(Ok(InputSurface::default()), surface_named);
+    let surface = try_pair!(surface);
+    Ok(match expand_text(&lua, &text, surface).await {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(error)),
+    })
 }
 
 lua_table! {
@@ -228,6 +348,7 @@ lua_table! {
     /// can add your own kinds the same way.
     extend "makima.api" => pub(crate) fn add_completion_fns(plugin: Arc<str>, pending_sources: PendingPrefixFns, pending_expanders: PendingPrefixFns), DOCS [
         register_completion_source(plugin, pending_sources), register_expander(plugin, pending_expanders),
+        expand_references,
     ]
 }
 
@@ -504,11 +625,20 @@ pub fn parse_at_tokens(text: &str) -> Vec<AtToken> {
         .collect()
 }
 
-/// Look up the expander `Function` for `prefix` across all plugins.
-/// Re-registration by the same plugin replaces in place; a prefix owned by
-/// two different plugins resolves nondeterministically (map iteration order).
-fn expander_for<'a>(store: &'a ExpanderStore, prefix: &str) -> Option<&'a Function> {
-    store.0.values().flat_map(|m| m.get(prefix)).next()
+/// Look up the expander `Function` for `prefix` that applies in `surface`,
+/// across all plugins. Re-registration by the same plugin replaces in place; a
+/// prefix owned by two different plugins resolves nondeterministically (map
+/// iteration order).
+fn expander_for<'a>(
+    store: &'a ExpanderStore,
+    prefix: &str,
+    surface: InputSurface,
+) -> Option<&'a Function> {
+    let expanders = store.0.values().flat_map(|m| m.get(prefix));
+    expanders
+        .filter(|expander| expander.surfaces.serve(surface))
+        .map(|expander| &expander.f)
+        .next()
 }
 
 /// Coerce a Lua `(value, err)` multi-return into the project pair shape.
@@ -527,12 +657,17 @@ fn pair_from_multivalue(mv: MultiValue) -> Pair<String> {
 }
 
 /// Rewrite `text` by dispatching each `@` reference token to the expander
-/// registered for its prefix. Recognized tokens are replaced in place with the
-/// returned string; unknown prefixes and file references (empty prefix) pass
-/// through verbatim. The first expander `Err` aborts and is surfaced to the
-/// user as a flash. Async because expanders may call yield-bridged FFI (e.g.
+/// registered for its prefix in `surface`. Recognized tokens are replaced in
+/// place with the returned string; unknown prefixes, expanders that do not
+/// apply in `surface` and file references (empty prefix) pass through
+/// verbatim. The first expander `Err` aborts and is surfaced to the user as a
+/// flash. Async because expanders may call yield-bridged FFI (e.g.
 /// `makima.fs`); callers must be a Lua task scope.
-pub(crate) async fn expand_references(lua: &Lua, text: &str) -> Result<String, String> {
+pub(crate) async fn expand_text(
+    lua: &Lua,
+    text: &str,
+    surface: InputSurface,
+) -> Result<String, String> {
     let tokens = parse_at_tokens(text);
     if tokens.is_empty() {
         return Ok(text.to_string());
@@ -547,7 +682,7 @@ pub(crate) async fn expand_references(lua: &Lua, text: &str) -> Result<String, S
         let f: Option<Function> = lua
             .app_data_ref::<ExpanderStore>()
             .as_ref()
-            .and_then(|s| expander_for(s, &tok.prefix))
+            .and_then(|s| expander_for(s, &tok.prefix, surface))
             .cloned();
         match f {
             Some(f) => {
@@ -580,8 +715,8 @@ pub(crate) async fn expand_references(lua: &Lua, text: &str) -> Result<String, S
     Ok(out)
 }
 
-/// Gather candidates from every registered source, passing `ctx` to each
-/// `get_items`. A source that errors is skipped with a warning rather than
+/// Gather candidates from every registered source that serves `ctx.surface`,
+/// passing `ctx` to each `get_items`. A source that errors is skipped with a warning rather than
 /// aborting the popup. Async because sources may call yield-bridged FFI
 /// (e.g. `makima.fs`); callers must be a Lua task scope.
 pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> Vec<ItemSpec> {
@@ -590,7 +725,13 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
     // borrow the container.
     let fns: Vec<Function> = lua
         .app_data_ref::<CompletionStore>()
-        .map(|store| store.0.values().flat_map(|m| m.values().cloned()).collect())
+        .map(|store| {
+            let sources = store.0.values().flat_map(HashMap::values);
+            sources
+                .filter(|source| source.surfaces.serve(ctx.surface))
+                .map(|source| source.f.clone())
+                .collect()
+        })
         .unwrap_or_default();
     if fns.is_empty() {
         return Vec::new();
@@ -830,8 +971,19 @@ mod tests {
     use makima_commands::{ArgumentKind, CommandArguments};
     use mlua::Table;
 
+    use test_case::test_case;
+
     use super::*;
     use crate::api::util::pair::Pair;
+
+    const UNKNOWN_SURFACE: &str = "sidebar";
+    const EVERYWHERE: &str = "model:glm";
+    const PROMPT_ONLY: &str = "skill:rev";
+    const TYPED: &str = "@model:glm @skill:rev";
+
+    fn prompt_only() -> SurfaceSet {
+        SurfaceSet(Some(vec![InputSurface::Prompt]))
+    }
 
     fn lua_with_stores() -> Lua {
         let lua = Lua::new();
@@ -895,6 +1047,15 @@ mod tests {
     }
 
     fn register_source(lua: &Lua, prefix: &str, items: &[(&str, &str, &str)]) {
+        register_source_in(lua, prefix, items, SurfaceSet::default());
+    }
+
+    fn register_source_in(
+        lua: &Lua,
+        prefix: &str,
+        items: &[(&str, &str, &str)],
+        surfaces: SurfaceSet,
+    ) {
         let items_lua = lua.create_table().unwrap();
         for (i, (label, kind, insertion)) in items.iter().enumerate() {
             let row = lua.create_table().unwrap();
@@ -911,7 +1072,13 @@ mod tests {
             .0
             .entry(Arc::from("test"))
             .or_default()
-            .insert(prefix.to_string(), get_items);
+            .insert(
+                prefix.to_string(),
+                PrefixFn {
+                    f: get_items,
+                    surfaces,
+                },
+            );
     }
 
     fn register_expander(
@@ -919,7 +1086,16 @@ mod tests {
         prefix: &str,
         f: impl Fn(&str) -> Pair<String> + Send + 'static,
     ) {
-        let f = lua
+        register_expander_in(lua, prefix, f, SurfaceSet::default());
+    }
+
+    fn register_expander_in(
+        lua: &Lua,
+        prefix: &str,
+        f: impl Fn(&str) -> Pair<String> + Send + 'static,
+        surfaces: SurfaceSet,
+    ) {
+        let lua_fn = lua
             .create_function(move |_lua, ctx: Table| {
                 let value: String = ctx.get("value")?;
                 Ok(f(&value))
@@ -930,7 +1106,13 @@ mod tests {
             .0
             .entry(Arc::from("test"))
             .or_default()
-            .insert(prefix.to_string(), f);
+            .insert(
+                prefix.to_string(),
+                PrefixFn {
+                    f: lua_fn,
+                    surfaces,
+                },
+            );
     }
 
     #[test]
@@ -1129,11 +1311,16 @@ mod tests {
         });
         register_expander(&lua, "a", |v| (Some(format!("<subagent:{v}>")), None));
         assert_eq!(
-            smol::block_on(expand_references(&lua, "@subagent:research do x")).unwrap(),
+            smol::block_on(expand_text(
+                &lua,
+                "@subagent:research do x",
+                InputSurface::Prompt
+            ))
+            .unwrap(),
             "<subagent:research> do x"
         );
         assert_eq!(
-            smol::block_on(expand_references(&lua, "@a:general run")).unwrap(),
+            smol::block_on(expand_text(&lua, "@a:general run", InputSurface::Prompt)).unwrap(),
             "<subagent:general> run"
         );
     }
@@ -1143,17 +1330,19 @@ mod tests {
         let lua = lua_with_stores();
         register_expander(&lua, "skill", |v| (Some(format!("<{v}>")), None));
         assert_eq!(
-            smol::block_on(expand_references(
+            smol::block_on(expand_text(
                 &lua,
-                r#"use @skill:"release review" now"#
+                r#"use @skill:"release review" now"#,
+                InputSurface::Prompt
             ))
             .unwrap(),
             "use <release review> now"
         );
         assert_eq!(
-            smol::block_on(expand_references(
+            smol::block_on(expand_text(
                 &lua,
-                r#"use @skill:"release\"review" now"#
+                r#"use @skill:"release\"review" now"#,
+                InputSurface::Prompt
             ))
             .unwrap(),
             "use <release\"review> now"
@@ -1165,7 +1354,12 @@ mod tests {
         let lua = lua_with_stores();
         register_expander(&lua, "skill", |v| (Some(format!("<skill:{v}>")), None));
         assert_eq!(
-            smol::block_on(expand_references(&lua, "foo@bar @nothing:whatever fix it")).unwrap(),
+            smol::block_on(expand_text(
+                &lua,
+                "foo@bar @nothing:whatever fix it",
+                InputSurface::Prompt
+            ))
+            .unwrap(),
             "foo@bar @nothing:whatever fix it"
         );
     }
@@ -1175,11 +1369,21 @@ mod tests {
         let lua = lua_with_stores();
         register_expander(&lua, "skill", |v| (Some(format!("<skill:{v}>")), None));
         assert_eq!(
-            smol::block_on(expand_references(&lua, "@src/main.rs @skill:rev")).unwrap(),
+            smol::block_on(expand_text(
+                &lua,
+                "@src/main.rs @skill:rev",
+                InputSurface::Prompt
+            ))
+            .unwrap(),
             "@src/main.rs <skill:rev>"
         );
         assert_eq!(
-            smol::block_on(expand_references(&lua, r#"@"docs/release notes.md"."#)).unwrap(),
+            smol::block_on(expand_text(
+                &lua,
+                r#"@"docs/release notes.md"."#,
+                InputSurface::Prompt
+            ))
+            .unwrap(),
             r#"@"docs/release notes.md"."#
         );
     }
@@ -1189,7 +1393,7 @@ mod tests {
         let lua = lua_with_stores();
         register_expander(&lua, "skill", |_| (None, Some("unknown skill".to_string())));
         assert_eq!(
-            smol::block_on(expand_references(&lua, "@skill:nope do x")),
+            smol::block_on(expand_text(&lua, "@skill:nope do x", InputSurface::Prompt)),
             Err("unknown skill".to_string())
         );
     }
@@ -1198,7 +1402,12 @@ mod tests {
     fn expand_no_tokens_returns_text_unchanged() {
         let lua = lua_with_stores();
         assert_eq!(
-            smol::block_on(expand_references(&lua, "just a plain prompt")).unwrap(),
+            smol::block_on(expand_text(
+                &lua,
+                "just a plain prompt",
+                InputSurface::Prompt
+            ))
+            .unwrap(),
             "just a plain prompt"
         );
     }
@@ -1217,6 +1426,7 @@ mod tests {
             &CompletionCtx {
                 mode: "build".into(),
                 models: vec![],
+                surface: InputSurface::Prompt,
             },
         ));
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
@@ -1317,8 +1527,62 @@ mod tests {
             smol::block_on(collect_completion_items(&lua, &CompletionCtx::default())).is_empty()
         );
         assert_eq!(
-            smol::block_on(expand_references(&lua, "@skill:rev x")).unwrap(),
+            smol::block_on(expand_text(&lua, "@skill:rev x", InputSurface::Prompt)).unwrap(),
             "@skill:rev x"
         );
+    }
+
+    #[test_case(InputSurface::Prompt, &[EVERYWHERE, PROMPT_ONLY]; "prompt")]
+    #[test_case(InputSurface::Question, &[EVERYWHERE]; "question")]
+    fn sources_are_asked_only_where_they_serve(surface: InputSurface, expected: &[&str]) {
+        let lua = lua_with_stores();
+        register_source(&lua, "model", &[(EVERYWHERE, "model", "@model:glm")]);
+        register_source_in(
+            &lua,
+            "skill",
+            &[(PROMPT_ONLY, "skill", "@skill:rev")],
+            prompt_only(),
+        );
+        let ctx = CompletionCtx {
+            surface,
+            ..CompletionCtx::default()
+        };
+        let items = smol::block_on(collect_completion_items(&lua, &ctx));
+        let mut labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        labels.sort_unstable();
+        assert_eq!(labels, expected);
+    }
+
+    #[test_case(InputSurface::Prompt, "<model:glm> <skill:rev>"; "prompt")]
+    #[test_case(InputSurface::Question, "<model:glm> @skill:rev"; "question")]
+    fn expanders_apply_only_where_they_serve(surface: InputSurface, expected: &str) {
+        let lua = lua_with_stores();
+        register_expander(&lua, "model", |v| (Some(format!("<model:{v}>")), None));
+        register_expander_in(
+            &lua,
+            "skill",
+            |v| (Some(format!("<skill:{v}>")), None),
+            prompt_only(),
+        );
+        assert_eq!(
+            smol::block_on(expand_text(&lua, TYPED, surface)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn an_unknown_surface_names_the_known_ones() {
+        let error = SurfaceSet::named(Some(vec![UNKNOWN_SURFACE.to_owned()])).unwrap_err();
+        assert!(error.contains(UNKNOWN_SURFACE), "{error}");
+        assert!(
+            error.contains("prompt") && error.contains("question"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn no_surfaces_serve_every_surface() {
+        let surfaces = SurfaceSet::named(None).unwrap();
+        assert!(surfaces.serve(InputSurface::Prompt) && surfaces.serve(InputSurface::Question));
     }
 }

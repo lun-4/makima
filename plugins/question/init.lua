@@ -5,6 +5,8 @@ local ToolView = require("makima.tool_view")
 -- that the same questions begin with it when they are asked again.
 local dismissed = makima.state.register("dismissed", { scope = "agent", version = 1 })
 
+local SURFACE = { surface = "question" }
+
 local DESCRIPTION = [[Use this tool when you need to ask the user questions during execution. This allows you to:
 - Gather user preferences or requirements
 - Clarify ambiguous instructions
@@ -39,6 +41,19 @@ local function key_of(questions)
   return assert(makima.json.encode(parts))
 end
 
+-- The questions for the form, each beginning with what was entered.
+local function drafted(questions, answers, feedback)
+  local asked = {}
+  for i, q in ipairs(questions) do
+    local copy = { draft = answers and answers[i], draft_feedback = i == 1 and feedback or nil }
+    for field, value in pairs(q) do
+      copy[field] = value
+    end
+    asked[i] = copy
+  end
+  return asked
+end
+
 -- The questions for the form, each with what was entered when the same ones
 -- were dismissed last, and whether there was such a draft. A session without
 -- state has none.
@@ -47,15 +62,41 @@ local function with_draft(questions, key, ctx)
   if type(last) ~= "table" or last.key ~= key then
     return questions, false
   end
-  local asked = {}
-  for i, q in ipairs(questions) do
-    local copy = { draft = last.answers and last.answers[i], draft_feedback = i == 1 and last.feedback or nil }
-    for field, value in pairs(q) do
-      copy[field] = value
+  return drafted(questions, last.answers, last.feedback), true
+end
+
+-- What the user typed, the answers of their own and the feedback, with the
+-- `@` references replaced as in a message, for the model. An offered label
+-- stays as it is. The error is that of an expander that refused.
+local function expanded(questions, answers, feedback)
+  local for_model = {}
+  for i, answer in ipairs(answers) do
+    local offered = {}
+    for _, option in ipairs(questions[i] and questions[i].options or {}) do
+      offered[option.label] = true
     end
-    asked[i] = copy
+    local picks = {}
+    for j, pick in ipairs(answer) do
+      if offered[pick] then
+        picks[j] = pick
+      else
+        local text, err = makima.api.expand_references(pick, SURFACE)
+        if err then
+          return nil, nil, err
+        end
+        picks[j] = text
+      end
+    end
+    for_model[i] = picks
   end
-  return asked, true
+  if feedback then
+    local text, err = makima.api.expand_references(feedback, SURFACE)
+    if err then
+      return nil, nil, err
+    end
+    feedback = text
+  end
+  return for_model, feedback
 end
 
 -- The answer counts without a draft, so a draft that cannot be kept is only logged.
@@ -71,9 +112,9 @@ local function keep_draft(ctx, draft)
   end
 end
 
-local function answered(questions, answers, feedback, opts)
+local function answered(questions, answers, feedback, opts, for_model)
   return {
-    llm_output = QuestionHelpers.format_answers(questions, answers, feedback),
+    llm_output = QuestionHelpers.format_answers(questions, for_model.answers, for_model.feedback),
     state = { answers = answers, feedback = feedback },
     body = QuestionHelpers.render_card(questions, answers, opts, feedback),
   }
@@ -142,9 +183,24 @@ makima.api.register_tool({
     end
     local key = key_of(questions)
     local asked, had_draft = with_draft(questions, key, ctx)
-    local payload, ask_err = ctx:ask(asked)
-    if ask_err then
-      return { llm_output = "error: " .. ask_err, is_error = true }
+    local payload, ask_err, for_model
+    while not for_model do
+      payload, ask_err = ctx:ask(asked)
+      if ask_err then
+        return { llm_output = "error: " .. ask_err, is_error = true }
+      end
+      if payload.dismissed then
+        break
+      end
+      -- A reference that an expander refuses is asked again with what was
+      -- typed, as a message that is refused stays in the input.
+      local answers, feedback, refused = expanded(questions, payload.answers or {}, payload.feedback)
+      if refused then
+        makima.notify(refused, "error")
+        asked = drafted(questions, payload.answers, payload.feedback)
+      else
+        for_model = { answers = answers, feedback = feedback }
+      end
     end
     if payload.dismissed then
       -- What was entered stays on the card and in the journal, but the model
@@ -168,7 +224,7 @@ makima.api.register_tool({
     if had_draft then
       keep_draft(ctx, nil)
     end
-    return answered(questions, payload.answers or {}, payload.feedback, opts)
+    return answered(questions, payload.answers or {}, payload.feedback, opts, for_model)
   end,
   -- No state means a session older than the card: its output is the markdown
   -- list the tool used to return.

@@ -85,6 +85,8 @@ pub enum UiAction {
     MessageLabelChanged {
         label: MessageLabel,
     },
+    /// What the client knows of how plugins draw intent tokens is stale.
+    RenderersChanged,
     Builtin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asker: Option<Asker>,

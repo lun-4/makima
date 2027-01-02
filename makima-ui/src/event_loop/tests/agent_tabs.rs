@@ -1538,3 +1538,65 @@ fn a_session_ends_before_its_last_tool_call_is_forgotten() {
         },
     );
 }
+
+const RENDERERS_PLUGIN: &str = "renders_references";
+const RENDERERS: &str = r#"
+makima.api.register_expander("t", function(ref) return "<t:" .. ref.value .. ">" end)
+makima.api.register_reference_renderer("t", function(ref)
+    return { text = "@t:" .. ref.value, spans = { { "T" }, { ref.value } }, chip = true }
+end)
+makima.api.register_reference_renderer("boom", function() error("boom") end)
+"#;
+const TYPED_WITH_REFERENCES: &str = "@t:x and <nope:y> <boom:z>";
+const EXPANDED_TOKEN: &str = "<t:x>";
+const AFTER_THE_CHIP: &str = " and <nope:y> <boom:z>";
+const CHIP_PARTS: [&str; 2] = [" T ", " x "];
+
+/// A prompt typed with a reference goes through the real worker: the transcript draws the chip that
+/// the plugin renders for its token, a token without a renderer and one whose renderer throws stay
+/// as they are, and the tab's title has the typed form.
+#[test]
+fn rendered_references_reach_transcript_and_title_through_the_worker() {
+    let (requests, _requested) = flume::unbounded();
+    with_tabs(
+        1,
+        &[],
+        |harness| {
+            harness
+                ._host
+                .load_source(RENDERERS_PLUGIN, RENDERERS)
+                .unwrap();
+            harness.change_host(|ctx| {
+                let provider = Arc::new(AnsweringProvider {
+                    requests,
+                    usage: TokenUsage::default(),
+                });
+                let model = ctx.model_slot.load().model.clone();
+                ctx.model_slot = ProviderSlot::new(model, provider).0;
+            });
+        },
+        |event_loop, _, actions| {
+            event_loop.handle_input(Event::Paste(TYPED_WITH_REFERENCES.into()));
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            let said_row = |app: &mut App| {
+                let screen = draw_sized(app, SCREEN.0, SCREEN.1);
+                (0..SCREEN.1)
+                    .map(|y| row(&screen, y))
+                    .find(|row| row.contains(AFTER_THE_CHIP))
+            };
+            serve_until(event_loop, actions, |event_loop| {
+                let app = &mut event_loop.sessions[0].app;
+                shows(app, PREPARED_ANSWER)
+                    && app.title() == TYPED_WITH_REFERENCES
+                    && said_row(app)
+                        .is_some_and(|row| CHIP_PARTS.iter().all(|part| row.contains(part)))
+            });
+
+            let app = &mut event_loop.sessions[0].app;
+            let said = said_row(app).unwrap();
+            assert!(!said.contains(EXPANDED_TOKEN), "{said}");
+            assert!(!shows(app, EXPANDED_TOKEN));
+            assert_eq!(app.title(), TYPED_WITH_REFERENCES);
+        },
+    );
+}

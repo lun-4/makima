@@ -382,6 +382,22 @@ impl Talk {
                     let label = label_of(&self.items[place]);
                     self.panel.set_label(self.place_of(place), label);
                 }
+                (
+                    Item::User {
+                        text,
+                        pictures,
+                        references,
+                    },
+                    Item::User {
+                        text: old_text,
+                        pictures: old_pictures,
+                        ..
+                    },
+                ) if text == old_text && pictures == old_pictures => {
+                    let references = references.clone();
+                    *known = item;
+                    self.panel.set_references(self.place_of(place), references);
+                }
                 _ => {
                     // What is behind them stays as it is.
                     let end = self.items.len().min(place + 1 + items.len());
@@ -724,7 +740,7 @@ fn status_of(state: ToolState) -> ToolStatus {
 
 fn text_of(item: &Item) -> String {
     match item {
-        Item::User { text, pictures } | Item::Agent { text, pictures, .. }
+        Item::User { text, pictures, .. } | Item::Agent { text, pictures, .. }
             if text.is_empty() && *pictures > 0 =>
         {
             IMAGE_PLACEHOLDER.to_owned()
@@ -873,7 +889,8 @@ fn message_of(item: &Item) -> DisplayMessage {
                 message.tool_input = Some(Arc::new(input));
             }
         }
-        Item::User { .. } | Item::Note { .. } | Item::Milestone(_) => {}
+        Item::User { references, .. } => message.references.clone_from(references),
+        Item::Note { .. } | Item::Milestone(_) => {}
     }
     message
 }
@@ -958,6 +975,7 @@ mod tests {
         Item::User {
             text: text.to_owned(),
             pictures: 0,
+            references: Vec::new(),
         }
     }
 
