@@ -150,8 +150,7 @@ end
 
 function M.encode(body, request, model)
   if model.supports_thinking then
-    body.reasoning_effort =
-      thinking.effort(request.thinking, DIALECT, thinking.max_budget(request.model))
+    body.reasoning_effort = thinking.effort(request.thinking, DIALECT, thinking.max_budget(request.model))
   end
   body.prompt_cache_key = request.session_id
 end
@@ -228,10 +227,8 @@ function M.fetch_usage(ctx, client)
   end
   account = account:gsub("^accounts/", "")
   local filter = http.urlencode(string.format('email="%s"', email))
-  local users, users_err = client.get_json(
-    ctx,
-    string.format("%s/v1/accounts/%s/users?filter=%s&pageSize=2", base, account, filter)
-  )
+  local users, users_err =
+    client.get_json(ctx, string.format("%s/v1/accounts/%s/users?filter=%s&pageSize=2", base, account, filter))
   if users_err then
     return nil, users_err
   end

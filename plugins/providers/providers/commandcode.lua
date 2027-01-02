@@ -89,12 +89,7 @@ function M.parse_model(row)
   local p = type(row.pricing) == "table" and row.pricing or {}
   local input, output = number(p.inputCost), number(p.outputCost)
   if input and output then
-    model.pricing = pricing(
-      input,
-      output,
-      number(p.cacheWriteCost) or 0,
-      number(p.cacheReadCost) or 0
-    )
+    model.pricing = pricing(input, output, number(p.cacheWriteCost) or 0, number(p.cacheReadCost) or 0)
     model.free = input == 0 and output == 0
   end
   if #levels > 0 or off then

@@ -195,7 +195,8 @@ t.case("fetch_usage_reads_whoami_and_credits", function()
         .. '"windowLimits":{"fiveHour":{"used":1,"cap":14},"weekly":{"used":2,"cap":35}}}',
     }),
   })
-  local instance = assert(commandcode.provider().prepare(ctx, { id = "deepseek/deepseek-v4.1-flash" }, { api_key = "k" }))
+  local instance =
+    assert(commandcode.provider().prepare(ctx, { id = "deepseek/deepseek-v4.1-flash" }, { api_key = "k" }))
   local report = assert(instance.fetch_usage(ctx))
   t.eq(ctx.requests[1].url, WHOAMI_URL)
   t.eq(ctx.requests[2].url, CREDITS_URL .. "?orgId=o1")

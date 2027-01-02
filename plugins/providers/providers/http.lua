@@ -129,7 +129,8 @@ function M.api_keys(ctx, config, env_var)
   if err then
     return nil, err
   end
-  local missing = #names > 0 and table.concat(names, ", ") .. " not set and no saved credentials" or "no saved credentials"
+  local missing = #names > 0 and table.concat(names, ", ") .. " not set and no saved credentials"
+    or "no saved credentials"
   return nil, M.config_error(string.format("%s for '%s'; run `makima auth login %s`", missing, ctx.id, ctx.id))
 end
 
