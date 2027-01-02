@@ -51,7 +51,7 @@ local function with_draft(questions, key, ctx)
   end
   local asked = {}
   for i, q in ipairs(questions) do
-    local copy = { draft = last.answers[i] }
+    local copy = { draft = last.answers and last.answers[i], draft_feedback = i == 1 and last.feedback or nil }
     for field, value in pairs(q) do
       copy[field] = value
     end
@@ -150,9 +150,10 @@ makima.api.register_tool({
     end
     if payload.dismissed then
       -- What was entered stays on the card and in the journal, but the model
-      -- gets no answers the user did not send.
-      if payload.answers or had_draft then
-        keep_draft(ctx, payload.answers and { key = key, answers = payload.answers })
+      -- gets no answers the user did not send. A client that sends none may
+      -- not have shown the draft, so it stays.
+      if payload.answers or payload.feedback then
+        keep_draft(ctx, { key = key, answers = payload.answers, feedback = payload.feedback })
       end
       return {
         llm_output = "(question dismissed by user)",

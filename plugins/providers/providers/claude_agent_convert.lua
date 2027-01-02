@@ -350,7 +350,7 @@ function Translator:stream_event(event)
     local thought = self.thinking_blocks[event.index]
     self.thinking_blocks[event.index] = nil
     thought.stopped = true
-    return thought.held and {} or { { type = "thinking_block_end" } }
+    return (thought.held or thought.is_text) and {} or { { type = "thinking_block_end" } }
   end
   return {}
 end
@@ -388,8 +388,9 @@ function Translator:assistant(message)
       local thought = not unstreamed and table.remove(self.thoughts, 1) or nil
       if narration[position - 1] then
         -- Also when it streamed as thinking already: this is what the user reads.
-        if thought then
-          thought.held = nil
+        -- The frame may come before the block's stop, which then ends nothing.
+        if thought and thought.held then
+          thought.held, thought.is_text = nil, true
         end
         self.content[#self.content + 1] = { type = "text", text = block.thinking }
         if block.thinking ~= "" then

@@ -2393,10 +2393,8 @@ impl App {
         ) {
             self.wrote();
         }
-        if let InputAction::Recalled(text) = &action {
-            self.look_up_at_ref_labels(text);
-        }
-        match action {
+        let recalled = matches!(action, InputAction::Recalled(_));
+        let actions = match action {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
                 self.handle_submit(sub)
@@ -2465,7 +2463,12 @@ impl App {
                 }
             }
             InputAction::None => vec![],
+        };
+        if recalled {
+            let text = self.input_box.buffer.value();
+            self.look_up_at_ref_labels(&text);
         }
+        actions
     }
 
     /// Store the labels the completion sources currently offer in the input,
@@ -2502,13 +2505,14 @@ impl App {
     }
 
     /// As [`Self::refresh_at_ref_labels`] without waiting, for text that came at once: a paste or a
-    /// recall may be a step of many, and the labels go in once they are there. An answer to an
-    /// earlier question is dropped.
+    /// recall may be a step of many, and the labels go in once they are there. The popup collects
+    /// them itself, and one question is enough for one context.
     fn look_up_at_ref_labels(&mut self, text: &str) {
-        if !has_tagged_at_token(text) {
+        let ctx = self.completion_ctx();
+        let is_asked = matches!(&self.asked_at_ref_labels, Some((asked, _)) if *asked == ctx);
+        if is_asked || self.file_completion.is_active() || !has_tagged_at_token(text) {
             return;
         }
-        let ctx = self.completion_ctx();
         self.asked_at_ref_labels = self
             .lua_event_handle
             .ask_completion_items(&ctx)
@@ -2522,14 +2526,23 @@ impl App {
         let items = match answer.try_recv() {
             Err(flume::TryRecvError::Empty) => return Dirty::NO,
             Err(flume::TryRecvError::Disconnected) => None,
-            Ok(items) => Some(items).filter(|_| *ctx == self.completion_ctx()),
+            Ok(items) => Some(items),
         };
+        let is_current = *ctx == self.completion_ctx();
         self.asked_at_ref_labels = None;
-        let Some(items) = items else {
-            return Dirty::NO;
-        };
-        self.store_at_ref_labels(&items);
-        Dirty::YES
+        match items {
+            Some(items) if is_current => {
+                self.store_at_ref_labels(&items);
+                Dirty::YES
+            }
+            Some(_) => {
+                // The mode or the models changed meanwhile.
+                let text = self.input_box.buffer.value();
+                self.look_up_at_ref_labels(&text);
+                Dirty::NO
+            }
+            None => Dirty::NO,
+        }
     }
 
     fn typed_path_completion_context(
@@ -3867,10 +3880,10 @@ impl App {
             return;
         }
         if let InputAction::PaletteSync(val) = self.input_box.handle_paste(text) {
-            self.look_up_at_ref_labels(&val);
             self.pending_dirty |= self.command_palette.sync(&val);
             self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
             self.sync_file_completion();
+            self.look_up_at_ref_labels(&val);
         }
     }
 

@@ -253,6 +253,7 @@ end
 load_plugin()
 
 local FEEDBACK = "Do not start yet.\nShow me the plan first."
+local DISMISSED_OUTPUT = "(question dismissed by user)"
 
 -- Runs the tool with {reply}, the JSON that a client answers the form with, and
 -- restores its card from the saved state. Returns the output for the model, the
@@ -324,14 +325,17 @@ end)
 
 case("a_dismissed_form_keeps_what_was_entered_and_offers_it_again", function()
   kept.draft = nil
-  local dismissal = { dismissed = true, answers = { { "a2" }, {} } }
+  local dismissal = { dismissed = true, answers = { { "a2" }, {} }, feedback = FEEDBACK }
   local output, live, restored = run_question_tool(dismissal)
-  eq(output, "(question dismissed by user)", "the model gets no answers the user did not send")
+  eq(output, DISMISSED_OUTPUT, "the model gets no answers the user did not send")
   assert(live:find("Dismissed by user", 1, true) and live:find("✓ a2", 1, true), live)
   eq(restored, live, "a restored card must look like the live one")
 
-  local _, _, _, asked = run_question_tool({ answers = { { "a1" }, { "b1" } } })
+  local _, _, _, asked = run_question_tool({ dismissed = true })
   eq(makima.json.encode(asked[1].draft), '["a2"]', "the same questions begin with the draft")
+  eq(asked[1].draft_feedback, FEEDBACK, "and with its feedback")
+  local _, _, _, still = run_question_tool({ answers = { { "a1" }, { "b1" } } })
+  eq(makima.json.encode(still[1].draft), '["a2"]', "a client that sends no answers keeps the draft")
   local _, _, _, again = run_question_tool({ answers = { { "a1" }, { "b1" } } })
   eq(again[1].draft, nil, "an answer uses the draft up")
 end)

@@ -66,7 +66,7 @@ class TranscriptTest {
 
     @Test
     fun live_text_grows_until_it_is_void() {
-        fun live(isAnew: Boolean, text: String) = Live(isAnew, text, "", null, emptyList(), null)
+        fun live(isAnew: Boolean, text: String) = Live(isAnew, text, "", null, null, emptyList(), null)
         assertEquals("one two", live(false, "one ").with(live(false, "two")).text)
         assertEquals("two", live(false, "one ").with(live(true, "two")).text)
     }

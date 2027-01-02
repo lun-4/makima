@@ -41,7 +41,7 @@ private const val ANSWER_MS = 350L
 private const val LETTERS_AT_ONCE = 7
 private const val FRAME_MS = 33L
 private const val COPY_BYTES = 1_288_490_188UL
-private val NOTHING_LIVE = Live(true, "", "", null, emptyList(), null)
+private val NOTHING_LIVE = Live(true, "", "", null, null, emptyList(), null)
 
 /** A core without machines behind it, for work on the screens. A message with "refuse" in it comes back. */
 class FakeCore(private val listener: Listener, private val scene: String) : CoreInterface {

@@ -35,6 +35,8 @@ const DEFER_DESC: &str = "defer";
 
 /// What a question was answered with when it was dismissed the last time, to begin with.
 const DRAFT: &str = "draft";
+/// On the first question: the feedback of that time.
+const DRAFT_FEEDBACK: &str = "draft_feedback";
 const NOT_AN_ARRAY: &str = "questions must be an array";
 const NO_QUESTIONS: &str = "at least one question is required";
 
@@ -327,6 +329,8 @@ pub struct QuestionForm {
     tab: usize,
     cursor: usize,
     editor: TextBuffer,
+    /// The question whose own answer Esc left unsent. Its text stays in the editor.
+    left_own: Option<usize>,
     feedback: TextBuffer,
     takes_feedback: bool,
     viewport: Viewport,
@@ -346,6 +350,10 @@ impl QuestionForm {
             draft.map(str::to_owned).collect()
         });
         let answers = answers.collect();
+        let feedback = questions
+            .first()
+            .and_then(|first| first.get(DRAFT_FEEDBACK));
+        let feedback = feedback.and_then(Value::as_str).unwrap_or_default();
         let questions: Vec<Question> = questions.iter().map(Question::parse).collect();
         if questions.is_empty() {
             return Err(NO_QUESTIONS.to_owned());
@@ -361,7 +369,8 @@ impl QuestionForm {
             tab: 0,
             cursor: 0,
             editor: TextBuffer::new(String::new()),
-            feedback: TextBuffer::new(String::new()),
+            left_own: None,
+            feedback: TextBuffer::new(feedback.to_owned()),
             takes_feedback: true,
             viewport: Viewport::default(),
             targets: Vec::new(),
@@ -638,9 +647,13 @@ impl QuestionForm {
         let mut answers = self.answers.clone();
         let typed = self.editor.value();
         let typed = typed.trim_matches(is_space);
-        if self.mode == Mode::Editing && !typed.is_empty() {
-            let question = &self.questions[self.tab];
-            let own = &mut answers[self.tab];
+        let typed_for = match self.mode {
+            Mode::Editing => Some(self.tab),
+            _ => self.left_own,
+        };
+        if let Some(tab) = typed_for.filter(|_| !typed.is_empty()) {
+            let question = &self.questions[tab];
+            let own = &mut answers[tab];
             match question.custom_index(own) {
                 Some(index) => own[index] = typed.to_owned(),
                 None if question.multiple => own.push(typed.to_owned()),
@@ -710,6 +723,7 @@ impl QuestionForm {
         let answers = &mut self.answers[self.tab];
         let Some(choice) = question.choices.get(self.cursor) else {
             self.editor = TextBuffer::new(String::new());
+            self.left_own = None;
             if let Some(index) = question.custom_index(answers) {
                 self.editor.insert_text(&answers[index]);
             }
@@ -748,7 +762,10 @@ impl QuestionForm {
                 self.mode = Mode::Reviewing;
             }
             Some(Nav::Enter) => return self.submit_custom(),
-            Some(Nav::Esc) => self.mode = Mode::Selecting,
+            Some(Nav::Esc) => {
+                self.left_own = Some(self.tab);
+                self.mode = Mode::Selecting;
+            }
             Some(Nav::Interrupt) => return QuestionAction::Dismissed,
             Some(Nav::Up | Nav::Down | Nav::Next | Nav::Back) | None => return self.edit(event),
         }
@@ -779,6 +796,7 @@ impl QuestionForm {
 
     fn submit_custom(&mut self) -> QuestionAction {
         self.mode = Mode::Selecting;
+        self.left_own = None;
         let text = self.editor.value().trim_matches(is_space).to_owned();
         let question = &self.questions[self.tab];
         let answers = &mut self.answers[self.tab];

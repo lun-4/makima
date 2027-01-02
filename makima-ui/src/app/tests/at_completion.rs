@@ -42,6 +42,21 @@ fn a_reference_that_came_at_once_is_known(put: fn(&mut App)) {
     put(&mut app);
     assert_eq!(app.input_box.buffer.value(), TEXT_WITH_SKILL);
     assert!(!app.file_completion.is_active());
+    wait_for_label(&mut app);
+}
+
+/// An answer for the mode that was is no answer, so the labels are asked for again.
+#[test]
+fn labels_asked_before_a_mode_change_are_asked_again() {
+    let (_tmp, mut app, backend) = completion_app();
+    bind_root(&mut app, parked_root());
+    seed_skill(&backend, "review");
+    app.update(Msg::Paste(TEXT_WITH_SKILL.into()));
+    set_root_mode(&mut app, Mode::from_key("plan"));
+    wait_for_label(&mut app);
+}
+
+fn wait_for_label(app: &mut App) {
     wait_for(
         || {
             app.hear_lines();

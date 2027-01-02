@@ -1122,6 +1122,24 @@ mod tests {
         }
     }
 
+    /// Live thoughts carry the name that they keep once they are saved.
+    #[test]
+    fn live_text_and_thoughts_have_their_own_names() {
+        const ANSWERS: &str = "m-1";
+        const THOUGHTS: &str = "m-1[thinking]";
+        let mut talk = talk();
+        talk.live(&Live {
+            writer: Some(ANSWERS.to_owned()),
+            thinker: Some(THOUGHTS.to_owned()),
+            ..writes("so", "hm", false)
+        });
+        assert_eq!(talk.panel.streaming_text.prefix(), &chip_prefix(ANSWERS));
+        assert_eq!(
+            talk.panel.streaming_thinking.prefix(),
+            &label_prefix(THOUGHTS)
+        );
+    }
+
     #[test]
     fn what_was_written_until_the_worker_went_is_a_row() {
         let mut talk = talk().with_coming_rows();

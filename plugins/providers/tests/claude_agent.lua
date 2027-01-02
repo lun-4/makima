@@ -488,9 +488,11 @@ t.case("stream_deltas_require_nonempty_strings", function()
 end)
 
 -- A step of one streamed response with a thinking block {thought}, whose
--- deltas come at the times in {at}. {frame} is what the `assistant` frame
--- adds beside `message`. Returns the events and the stored reply.
-local function narrated(thought, at, frame)
+-- deltas come at the times in {at}. {frame} is what the `assistant` frame adds
+-- beside `message`, and it comes after the block's stop unless {frame_first}.
+-- Returns the events, with STOP where the block stops, and the stored reply.
+local STOP = { type = "block_stop" }
+local function narrated(thought, at, frame, frame_first)
   local original = convert.clock
   local now = 0
   convert.clock = function()
@@ -507,17 +509,26 @@ local function narrated(thought, at, frame)
   local function stream(event)
     feed({ type = "stream_event", event = event })
   end
+  local function stop()
+    events[#events + 1] = STOP
+    stream({ type = "content_block_stop", index = 0 })
+  end
+  local message = { id = "m1", content = { { type = "thinking", thinking = table.concat(thought), signature = "s" } } }
+  frame = frame or {}
+  frame.type, frame.message = "assistant", message
   stream({ type = "message_start", message = { id = "m1" } })
   stream({ type = "content_block_start", index = 0, content_block = { type = "thinking", thinking = "" } })
   for index, piece in ipairs(thought) do
     now = at[index]
     stream({ type = "content_block_delta", index = 0, delta = { type = "thinking_delta", thinking = piece } })
   end
-  stream({ type = "content_block_stop", index = 0 })
-  local message = { id = "m1", content = { { type = "thinking", thinking = table.concat(thought), signature = "s" } } }
-  frame = frame or {}
-  frame.type, frame.message = "assistant", message
-  feed(frame)
+  if frame_first then
+    feed(frame)
+    stop()
+  else
+    stop()
+    feed(frame)
+  end
   stream({ type = "message_stop" })
   convert.clock = original
   return events, translator:result("tool_use").message.content
@@ -526,32 +537,38 @@ end
 local NARRATION = "Reading the file now."
 local REASONING = { "First I weigh", " both options." }
 local SLOW = convert.NARRATION_LIMIT_SECS * 2
+local NARRATED = { narration_block_indexes = { 0 } }
 
 t.case("narration_is_emitted_and_stored_as_text", function()
-  local events, content = narrated({ NARRATION }, { 0 }, { narration_block_indexes = { 0 } })
-  t.same(events, { { type = "text_delta", text = NARRATION } })
+  local text = { type = "text_delta", text = NARRATION }
+  local events, content = narrated({ NARRATION }, { 0 }, NARRATED)
+  t.same(events, { STOP, text })
   t.same(content, { { type = "text", text = NARRATION } })
+  t.same(narrated({ NARRATION }, { 0 }, NARRATED, true), { text, STOP })
 end)
 
 t.case("a_thinking_block_that_is_not_narration_stays_thinking", function()
+  local thinking, block_end = { type = "thinking_delta", text = NARRATION }, { type = "thinking_block_end" }
   for _, frame in ipairs({ { narration_block_indexes = { 1 } }, {} }) do
     local events, content = narrated({ NARRATION }, { 0 }, frame)
-    t.same(events, { { type = "thinking_delta", text = NARRATION }, { type = "thinking_block_end" } })
+    t.same(events, { STOP, thinking, block_end })
     t.same(content, { { type = "thinking", thinking = NARRATION, signature = "s" } })
+    t.same(narrated({ NARRATION }, { 0 }, frame, true), { thinking, STOP, block_end })
   end
 end)
 
 t.case("reasoning_that_takes_long_streams_before_its_block_ends", function()
   local events = narrated(REASONING, { 0, SLOW })
   local reasoning = table.concat(REASONING)
-  t.same(events, { { type = "thinking_delta", text = reasoning }, { type = "thinking_block_end" } })
+  t.same(events, { { type = "thinking_delta", text = reasoning }, STOP, { type = "thinking_block_end" } })
 end)
 
 t.case("narration_that_took_long_is_written_again_as_text", function()
-  local events, content = narrated(REASONING, { 0, SLOW }, { narration_block_indexes = { 0 } })
   local text = table.concat(REASONING)
+  local events, content = narrated(REASONING, { 0, SLOW }, NARRATED)
   t.same(events, {
     { type = "thinking_delta", text = text },
+    STOP,
     { type = "thinking_block_end" },
     { type = "text_delta", text = text },
   })
