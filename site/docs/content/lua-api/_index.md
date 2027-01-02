@@ -4102,7 +4102,8 @@ makima.fs.metadata({path})
 Get metadata for the file or directory at {path}.
 Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 `is_symlink` (boolean, whether {path} itself is a symbolic link; the other
-fields describe its target), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
+fields describe its target), `executable` (boolean, a file that may be run;
+always false where files have no such bit), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
 filesystem does not report a modification time).
 If {path} does not exist, returns nil with no error.
 
@@ -4396,7 +4397,7 @@ if err then print("write failed: " .. err) end
 ### `makima.fs.atomic_write()` {#makima-fs-atomic_write}
 
 ```lua
-makima.fs.atomic_write({path}, {content})
+makima.fs.atomic_write({path}, {content}, {opts?})
 ```
 
 Atomically replace {path} with {content}. The parent directory must exist.
@@ -4409,6 +4410,7 @@ Requires the `fs_write` [plugin permission](#plugin-permissions).
 
 - `{path}` (`string`) Destination file path. `~/` is expanded.
 - `{content}` (`string|buffer`) Bytes to write.
+- `{opts?}` (`table?`) `executable` (boolean, default false): afterwards, whoever may read the file may also run it. Ignored where files have no such bit.
 
 **Returns:** (`true?`, `string?`) `true` on success, or nil plus an error message.
 

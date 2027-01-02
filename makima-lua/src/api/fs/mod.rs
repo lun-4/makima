@@ -69,6 +69,9 @@ pub struct FsMeta {
     pub is_dir: bool,
     /// The path itself is a symbolic link; the other fields are of its target.
     pub is_symlink: bool,
+    /// A file that its owner, group or others may run. Always false where
+    /// files have no such bit.
+    pub executable: bool,
     pub mtime: Option<std::time::SystemTime>,
 }
 
@@ -98,7 +101,12 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     ) -> BoxFuture<'_, std::io::Result<Vec<u8>>>;
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>>;
     fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>>;
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>>;
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        executable: bool,
+    ) -> BoxFuture<'_, std::io::Result<()>>;
     fn rm(&self, path: PathBuf, recursive: bool, force: bool)
     -> BoxFuture<'_, std::io::Result<()>>;
     fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>>;
@@ -128,6 +136,7 @@ struct Metadata {
     is_file: bool,
     is_dir: bool,
     is_symlink: bool,
+    executable: bool,
     mtime: Option<f64>,
 }
 
@@ -140,6 +149,7 @@ impl From<FsMeta> for Metadata {
             is_file: meta.is_file,
             is_dir: meta.is_dir,
             is_symlink: meta.is_symlink,
+            executable: meta.executable,
             mtime: meta
                 .mtime
                 .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
@@ -196,6 +206,12 @@ struct RmOpts {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct AtomicWriteOpts {
+    executable: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct MkdirOpts {
     parents: bool,
 }
@@ -225,6 +241,7 @@ from_lua_serde!(
     ReadBytesOpts,
     DirOpts,
     RmOpts,
+    AtomicWriteOpts,
     MkdirOpts,
     GlobOpts,
     GrepOpts
@@ -355,7 +372,8 @@ async fn read_bytes(
 /// Get metadata for the file or directory at {path}.
 /// Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 /// `is_symlink` (boolean, whether {path} itself is a symbolic link; the other
-/// fields describe its target), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
+/// fields describe its target), `executable` (boolean, a file that may be run;
+/// always false where files have no such bit), and `mtime` (number, fractional seconds since the Unix epoch; absent when the
 /// filesystem does not report a modification time).
 /// If {path} does not exist, returns nil with no error.
 ///
@@ -608,16 +626,23 @@ async fn write(lua: Lua, path: String, content: Value) -> LuaResult<Pair<bool>> 
 ///
 /// @param path string Destination file path. `~/` is expanded.
 /// @param content string|buffer Bytes to write.
+/// @param opts table? `executable` (boolean, default false): afterwards, whoever may read the file may also run it. Ignored where files have no such bit.
 /// @return (true?, string?) `true` on success, or nil plus an error message.
 /// @example
 /// local ok, err = makima.fs.atomic_write("state.json", encoded)
 /// if err then print("atomic write failed: " .. err) end
 #[lua_fn(guard = FsWrite)]
-async fn atomic_write(lua: Lua, path: String, content: Value) -> LuaResult<Pair<bool>> {
+async fn atomic_write(
+    lua: Lua,
+    path: String,
+    content: Value,
+    opts: Option<AtomicWriteOpts>,
+) -> LuaResult<Pair<bool>> {
     let content = bytes_arg(&content, "fs.atomic_write")?;
     let abs = make_absolute(&path)?;
     try_pair!(validate_fs_mutation(&lua));
-    let result = backend(&lua)?.atomic_write(abs, content).await;
+    let executable = opts.unwrap_or_default().executable;
+    let result = backend(&lua)?.atomic_write(abs, content, executable).await;
     Ok(pair(result.map(|()| true)))
 }
 
@@ -1216,6 +1241,28 @@ mod tests {
             assert_eq!(err, Value::Nil);
             assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
         }
+    }
+
+    #[cfg(unix)]
+    #[test_case(false ; "plain")]
+    #[test_case(true ; "executable")]
+    fn atomic_write_makes_a_file_executable_when_asked(executable: bool) {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("run.sh");
+        let path = file.to_str().unwrap();
+        let lua = Lua::new();
+        let table = real_fs_table(&lua);
+        let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
+        let metadata: mlua::Function = table.get("metadata").unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("executable", executable).unwrap();
+
+        let (ok, _): (Value, Value) =
+            smol::block_on(atomic_write.call_async((path, FIRST_CONTENT, opts))).unwrap();
+        let (meta, _): (Table, Value) = smol::block_on(metadata.call_async(path)).unwrap();
+
+        assert_eq!(ok, Value::Boolean(true));
+        assert_eq!(meta.get::<bool>("executable").unwrap(), executable);
     }
 
     #[test]

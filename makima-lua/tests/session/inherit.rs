@@ -63,6 +63,20 @@ const SET_VARIABLE: &str = "${PATH}";
 const PROJECT_RULE: &str = "only in this repository";
 const LOCAL_RULE_FILE: &str = "AGENTS.local.md";
 const SKILL_FILE: &str = "SKILL.md";
+/// A skill as Claude Code also takes it: no frontmatter, a heading first.
+const BARE_SKILL: &str = "bare";
+const BARE_SKILL_TEXT: &str = "# Bare: does the bare thing\n\nSteps.\n";
+const BARE_DESCRIPTION: &str = "Bare: does the bare thing";
+/// One name in makima's folders and in those of every other agent.
+const SHARED_NAME: &str = "shared";
+const OWN_DESCRIPTION: &str = "makima's own";
+const FOREIGN_DESCRIPTION: &str = "another agent's";
+#[cfg(unix)]
+const SCRIPT: &str = "scripts/run.sh";
+#[cfg(unix)]
+const EXECUTABLE_MODE: u32 = 0o755;
+#[cfg(unix)]
+const EXECUTE_BITS: u32 = 0o111;
 /// What a skill keeps beside its `SKILL.md`.
 const SKILL_EXTRAS: &[&str] = &["scripts/run.sh", "references/notes.md"];
 #[cfg(unix)]
@@ -360,6 +374,18 @@ fn offered_skills(host: &PluginHost) -> Vec<String> {
         .into_iter()
         .filter_map(|item| item.label.strip_prefix("skill:").map(str::to_owned))
         .collect()
+}
+
+fn skill_description(host: &PluginHost, name: &str) -> Option<String> {
+    host.event_handle()
+        .collect_completion_items(&CompletionCtx::default())
+        .into_iter()
+        .find(|item| item.label.strip_prefix("skill:") == Some(name))
+        .and_then(|item| item.description)
+}
+
+fn skill_markdown(name: &str, description: &str) -> Vec<u8> {
+    format!("---\nname: {name}\ndescription: {description}\n---\nbody").into_bytes()
 }
 
 fn without_skills() -> Value {
@@ -853,6 +879,96 @@ fn a_skill_is_copied_with_its_folder() {
         assert!(copied.is_some(), "{file} was not copied");
         assert_eq!(copied, machine.file(&source.join(file)), "{file}");
     }
+}
+
+/// Copied, a skill without frontmatter gets one that the skill plugin takes,
+/// and makima still starts in that project.
+#[test]
+fn a_skill_without_frontmatter_is_copied_so_that_it_loads() {
+    let machine = Machine::new();
+    machine.fs.seed(
+        &home()
+            .join(".codex/skills")
+            .join(BARE_SKILL)
+            .join(SKILL_FILE),
+        BARE_SKILL_TEXT.as_bytes().to_vec(),
+    );
+    inherit(&machine.boot(without_skills()), "all");
+    let host = machine.boot(without_skills());
+    assert_eq!(
+        skill_description(&host, BARE_SKILL).as_deref(),
+        Some(BARE_DESCRIPTION)
+    );
+}
+
+/// Skills of other agents never take the place of makima's own, wherever
+/// either of them is.
+#[test_case(|| config_dir().join("skills") ; "config")]
+#[test_case(|| home().join(".agents/skills") ; "home_agents")]
+#[test_case(|| Path::new(&cwd()).join(".makima/skills") ; "project_makima")]
+#[test_case(|| Path::new(&cwd()).join(".agents/skills") ; "project_agents")]
+fn makimas_own_skill_wins_over_another_agents(own: fn() -> PathBuf) {
+    let machine = Machine::new();
+    let own = own();
+    let (global, project) = INHERITED_SKILL_DIRS;
+    let foreign = global
+        .iter()
+        .map(|dir| home().join(dir))
+        .chain(project.iter().map(|dir| Path::new(&cwd()).join(dir)));
+    for dir in foreign {
+        machine.fs.seed(
+            &dir.join(SHARED_NAME).join(SKILL_FILE),
+            skill_markdown(SHARED_NAME, FOREIGN_DESCRIPTION),
+        );
+    }
+    machine.fs.seed(
+        &own.join(SHARED_NAME).join(SKILL_FILE),
+        skill_markdown(SHARED_NAME, OWN_DESCRIPTION),
+    );
+    let host = machine.boot(json!({}));
+    assert_eq!(
+        skill_description(&host, SHARED_NAME).as_deref(),
+        Some(OWN_DESCRIPTION)
+    );
+}
+
+/// A `SKILL.md` may say to run a script beside it, so the copy runs too.
+#[cfg(unix)]
+#[test]
+fn a_copied_script_stays_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let others = tempfile::tempdir().unwrap();
+    let skill = others.path().join(SKILL);
+    std::fs::create_dir_all(skill.join(SCRIPT).parent().unwrap()).unwrap();
+    std::fs::write(skill.join(SKILL_FILE), SKILL_BODY).unwrap();
+    std::fs::write(skill.join(SCRIPT), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        skill.join(SCRIPT),
+        std::fs::Permissions::from_mode(EXECUTABLE_MODE),
+    )
+    .unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let script = format!(
+        r#"local H = require("inherit_helpers")
+local skill = {{ name = "{SKILL}", location = {location:?}, text = "", has_frontmatter = true }}
+assert(H.copy_skill(skill, {project:?}))"#,
+        location = skill.join(SKILL_FILE).to_str().unwrap(),
+        project = project.path().to_str().unwrap(),
+    );
+    host.load_source("copy_check", &script).unwrap();
+    let copy = project.path().join(".makima/skills").join(SKILL);
+    let mode = std::fs::metadata(copy.join(SCRIPT))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & EXECUTE_BITS, 0, "{mode:o}");
+    let mode = std::fs::metadata(copy.join(SKILL_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & EXECUTE_BITS, 0, "{mode:o}");
 }
 
 #[test]

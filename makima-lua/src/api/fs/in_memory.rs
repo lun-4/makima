@@ -303,6 +303,7 @@ impl FsBackend for InMemoryFs {
                     is_file: true,
                     is_dir: false,
                     is_symlink: false,
+                    executable: false,
                     mtime: Some(UNIX_EPOCH + Duration::from_secs(*seq)),
                 }),
                 Some(Entry::Dir) => Ok(FsMeta {
@@ -310,6 +311,7 @@ impl FsBackend for InMemoryFs {
                     is_file: false,
                     is_dir: true,
                     is_symlink: false,
+                    executable: false,
                     mtime: None,
                 }),
                 None => Err(IoError::from(ErrorKind::NotFound)),
@@ -335,7 +337,12 @@ impl FsBackend for InMemoryFs {
     }
 
     /// Same contract as `write` here: no temp file, no rename.
-    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, IoResult<()>> {
+    fn atomic_write(
+        &self,
+        path: PathBuf,
+        content: Vec<u8>,
+        _executable: bool,
+    ) -> BoxFuture<'_, IoResult<()>> {
         Box::pin(async move { self.write(path, content).await })
     }
 

@@ -25,7 +25,7 @@ local UNTITLED = "(untitled)"
 local IMPORTED_TITLE = "Imported session"
 local NO_PROJECT = "project not recorded"
 local ALREADY_IMPORTED = "already imported"
-local ALREADY_EXISTS = "already exists"
+local ALREADY_EXISTS = H.ALREADY_EXISTS
 local LEDGER_FILE = "inherit.json"
 local MAX_NAMED_SESSIONS = 3
 
@@ -42,14 +42,14 @@ local options = makima.api.register_options({
   sessions = { default = false, desc = "At launch, import this project's conversations from other coding agents." },
   skills = {
     default = true,
-    desc = "Offer the skills and Claude Code commands in the folders of other coding agents.",
+    desc = "Offer the skills of other coding agents (oh-my-pi, Codex, Copilot, Cursor, opencode, Claude Code) and Claude Code's commands. Makima's own skills are read either way and win on a name.",
   },
 })
 
 if options.skills then
   makima.api.set_slot("skill.dirs", function(prev)
     local dirs = prev()
-    -- First, so makima's own folders win on a name.
+    -- The skill plugin reads makima's own after these, so those win on a name.
     for kind, rels in pairs(H.SKILL_DIRS) do
       for i, rel in ipairs(rels) do
         table.insert(dirs[kind], i, rel)
@@ -118,44 +118,6 @@ local function import_rule(rule)
     existing = existing .. (existing == "" and "" or "\n") .. block
   end
   return H.write_own(rule.base, path, existing)
-end
-
--- Skills go to `<project>/.makima/skills/<name>/`, a tree makima's own skill
--- tool already scans. The folder is copied whole, as its `SKILL.md` may point
--- at scripts and notes beside it, and the file as it is, so its frontmatter
--- (a description, whether the model may call it) says the same here.
-local function import_skill(skill, cwd)
-  local target, target_err = H.skill_target(cwd, skill.name)
-  if not target then
-    return nil, target_err
-  end
-  if makima.fs.metadata(target) then
-    return nil, ALREADY_EXISTS
-  end
-  local source = makima.fs.dirname(skill.location)
-  local files, files_err = H.skill_files(source)
-  if not files then
-    return nil, files_err
-  end
-  for _, rel in ipairs(files) do
-    local content, err
-    if rel == H.SKILL_FILE then
-      content = skill.has_frontmatter and skill.text
-        or ("---\nname: " .. skill.name .. "\ndescription: \n---\n" .. skill.text)
-    else
-      content, err = makima.fs.read_bytes(makima.fs.joinpath(source, rel))
-    end
-    local ok
-    if content then
-      ok, err = H.write_own(cwd, makima.fs.joinpath(target, rel), content)
-    end
-    if not ok then
-      -- Half a skill would win over the whole one on its name.
-      makima.fs.rm(target, { recursive = true, force = true })
-      return nil, tostring(err)
-    end
-  end
-  return true
 end
 
 -- Memories reuse makima's own on-disk format, so `/memory` and the memory tool
@@ -609,7 +571,7 @@ local function inherit_all(cwd)
   local tally = {
     tally_line("rules", plan.rules, import_rule),
     tally_line("skills", plan.skills, function(skill)
-      return import_skill(skill, cwd)
+      return H.copy_skill(skill, cwd)
     end),
     tally_line("memories", plan.memories, function(memory)
       local ok, err = import_memory(memory, cwd)
@@ -719,7 +681,7 @@ local function run_picker(cwd)
     end)
   elseif event.index == 2 then
     pick_and_apply(cwd, plan.skills, function(skill)
-      return import_skill(skill, cwd)
+      return H.copy_skill(skill, cwd)
     end, function(skill)
       return skill.description ~= "" and skill.description or skill.location
     end)

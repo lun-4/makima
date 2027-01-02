@@ -17,6 +17,7 @@ M.RULE_FILE = "AGENTS.md"
 M.LOCAL_RULE_FILE = "AGENTS.local.md"
 M.MCP_FILE = "mcp.toml"
 M.SKILL_FILE = "SKILL.md"
+M.ALREADY_EXISTS = "already exists"
 -- The longest name Agent Skills allows.
 local MAX_SKILL_NAME = 64
 -- How much of a skill folder `/inherit` copies. A larger one is refused whole:
@@ -240,15 +241,15 @@ function M.read_own(base, path)
 end
 
 -- Writes {content} to {path}, a file of makima's own below {base}, and the
--- folders on the way.
-function M.write_own(base, path, content)
+-- folders on the way. {opts} goes to `makima.fs.atomic_write`.
+function M.write_own(base, path, content, opts)
   local own, link_err = M.own_path(base, path)
   if not own then
     return nil, link_err
   end
   local ok, err = makima.fs.mkdir(makima.fs.dirname(own), { parents = true })
   if ok then
-    ok, err = makima.fs.atomic_write(own, content)
+    ok, err = makima.fs.atomic_write(own, content, opts)
   end
   if not ok then
     return nil, "write error: " .. tostring(err)
@@ -295,6 +296,58 @@ function M.skill_files(dir)
   end
   table.sort(files)
   return files
+end
+
+-- The frontmatter that a skill without one gets when it is copied. The skill
+-- plugin takes only a skill with a description, and the first line of its
+-- text is the nearest it has to one.
+local function frontmatter_for(name, text)
+  local first = text:match("[^\r\n]*%S[^\r\n]*") or ""
+  local description = trim((first:gsub("^%s*#+", "")))
+  if description == "" then
+    description = name
+  end
+  return "---\nname: " .. name .. "\ndescription: " .. makima.json.encode(description) .. "\n---\n"
+end
+
+-- Copies the folder of {skill} to `<cwd>/.makima/skills/<name>/`, a tree
+-- makima's own skill tool already scans. The folder is copied whole, as its
+-- `SKILL.md` may point at scripts and notes beside it, and each file as it
+-- is, so its frontmatter (a description, whether the model may call it) says
+-- the same here and a script still runs.
+function M.copy_skill(skill, cwd)
+  local target, target_err = M.skill_target(cwd, skill.name)
+  if not target then
+    return nil, target_err
+  end
+  if makima.fs.metadata(target) then
+    return nil, M.ALREADY_EXISTS
+  end
+  local source = makima.fs.dirname(skill.location)
+  local files, files_err = M.skill_files(source)
+  if not files then
+    return nil, files_err
+  end
+  for _, rel in ipairs(files) do
+    local content, err, meta
+    if rel == M.SKILL_FILE then
+      content = skill.has_frontmatter and skill.text or (frontmatter_for(skill.name, skill.text) .. skill.text)
+    else
+      local path = join(source, rel)
+      content, err = makima.fs.read_bytes(path)
+      meta = makima.fs.metadata(path)
+    end
+    local ok
+    if content then
+      ok, err = M.write_own(cwd, join(target, rel), content, { executable = meta ~= nil and meta.executable })
+    end
+    if not ok then
+      -- Half a skill would win over the whole one on its name.
+      makima.fs.rm(target, { recursive = true, force = true })
+      return nil, tostring(err)
+    end
+  end
+  return true
 end
 
 -- Where makima reads a project's own files: the root of its checkout, or
