@@ -60,7 +60,7 @@ use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_serde, into_lua_se
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
 use crate::hook::{AgentHookEntry, AgentHooks};
-use crate::orchestration;
+use crate::orchestration::{self, save_choice};
 use crate::runtime::{
     current_managed_turn, current_plugin, in_delegated_tool, register_defer_close_while,
     validate_plugin_effect,
@@ -1233,13 +1233,13 @@ async fn agent_set_model(
     )
     .await;
     let commit = try_pair!(commit);
-    if let Some(choice) = choice {
-        choice.save(
-            &commit.config,
-            selection.model_id().is_some(),
-            selection.settings.thinking.is_some(),
-        );
-    }
+    save_choice(
+        services.model_catalog().filter(|_| defaults.is_some()),
+        choice,
+        &commit.config,
+        &selection,
+        false,
+    );
     Ok((Some(to_lua(&lua, &model_report(&commit.config))?), None))
 }
 

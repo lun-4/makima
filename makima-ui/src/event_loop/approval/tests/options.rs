@@ -20,8 +20,8 @@ use super::{
     APPROVAL_CHANGED, ActorStatus, AppSession, EventLoop, HISTORY, Mode, PLAN, RecordingProvider,
     RootCheckpoint, SOURCE_MODEL, Status, TARGET_MODEL, WAIT, approve, assert_preserved,
     capable_model, checkpoint, hold_preparation, hook_root_checkpoint, implementation_options,
-    implementation_selection, preparer, pump_until, read_recents, saved_defaults, set_preparer,
-    settle, setup, sync_preparer, with_event_loop,
+    implementation_selection, preparer, pump_until, saved_defaults, set_preparer, settle, setup,
+    stored_recents, sync_preparer, with_event_loop,
 };
 
 const CHECKPOINT_FAILURE: &str = "approval checkpoint failed";
@@ -254,7 +254,7 @@ fn approval_option_only_change_makes_request_stale() {
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
         let history = actor.committed_history();
-        let recents = read_recents(&event_loop.ctx.storage);
+        let recents = stored_recents(&event_loop.ctx.storage).unwrap();
         let defaults = saved_defaults(event_loop);
         let preparation = hold_preparation(event_loop);
         approve(event_loop, index, false);
@@ -284,7 +284,7 @@ fn approval_option_only_change_makes_request_stale() {
             event_loop.sessions[index].app.state.plan.path(),
             Some(path.as_path())
         );
-        assert_eq!(read_recents(&event_loop.ctx.storage), recents);
+        assert_eq!(stored_recents(&event_loop.ctx.storage).unwrap(), recents);
         assert_eq!(saved_defaults(event_loop), defaults);
         assert!(requests.is_empty());
     });
@@ -301,7 +301,7 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
         let history = actor.committed_history();
-        let recents = read_recents(&event_loop.ctx.storage);
+        let recents = stored_recents(&event_loop.ctx.storage).unwrap();
         let defaults = saved_defaults(event_loop);
         let mut selection = implementation_selection();
         if fast {
@@ -358,7 +358,7 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
             event_loop.sessions[index].app.state.plan.path(),
             Some(path.as_path())
         );
-        assert_eq!(read_recents(&event_loop.ctx.storage), recents);
+        assert_eq!(stored_recents(&event_loop.ctx.storage).unwrap(), recents);
         assert_eq!(saved_defaults(event_loop), defaults);
         assert!(requests.is_empty());
     });

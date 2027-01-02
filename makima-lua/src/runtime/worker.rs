@@ -850,6 +850,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 hooks.set(&rt.lua, agent.id(), None);
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
+                            if event == crate::loader::PLUGINS_LOADED_EVENT {
+                                crate::api::keymap::warn_unresolved(&rt.lua);
+                            }
                             let root = agent.as_ref().is_none_or(|agent| {
                                 agent.snapshot().is_ok_and(|node| node.parent_id.is_none())
                             });
@@ -912,11 +915,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             };
                             let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
                             let lua = rt.lua.clone();
-                            let g = Rc::clone(&gate);
+                            // Counted but never waited for: restores of a whole session may hold
+                            // every slot, and a message would show nobody's name until they are done.
+                            let slot = GateGuard::new(&gate);
                             ex.spawn(async move {
-                                let slot = Some(g.acquire().await);
                                 let call = covered(
-                                    slot,
+                                    Some(slot),
                                     ScopedFuture::new(
                                         lua.clone(),
                                         handle,

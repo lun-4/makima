@@ -653,7 +653,7 @@ makima.api.create_autocmd({ "SessionPickerRequested", OPEN_PICKER }, {
 })
 makima.keymap.set("n", "<C-p>", function()
   request()
-end, { desc = "Browse sessions" })
+end, { desc = "Browse sessions", name = "sessions" })
 
 makima.api.register_command({
   name = "/rename",

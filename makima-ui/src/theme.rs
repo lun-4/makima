@@ -121,10 +121,7 @@ const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
         "namespace",
         "entity.name.namespace, entity.name.module, meta.path",
     ),
-    (
-        "markup.raw",
-        "markup.raw, markup.raw.inline, markup.raw.block",
-    ),
+    ("markup.raw", "markup.raw, markup.raw.block"),
     // Helix means the list marker, but TextMate's `markup.list` spans the whole
     // item, which would leave inline code as the only uncoloured text in it.
     // The trailing `.markdown` lets the numbered key outrank the plain one.
@@ -141,8 +138,30 @@ const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
         "markup.list.unnumbered punctuation.definition.list_item",
     ),
     ("markup.link.url", "markup.underline.link"),
+    (
+        "markup.link.text",
+        "string.other.link.title, string.other.link.description, meta.link.inline.description, meta.link.reference.description",
+    ),
+    (
+        "diff.plus",
+        "markup.inserted, markup.inserted punctuation.definition.inserted",
+    ),
+    (
+        "diff.minus",
+        "markup.deleted, markup.deleted punctuation.definition.deleted",
+    ),
+    (
+        "diff.delta",
+        "markup.changed, markup.changed punctuation.definition.changed, meta.diff.range",
+    ),
     ("operator", "keyword.operator"),
 ];
+/// Inline code in Markdown source. It takes the colour of `inline_code`, and the font
+/// style of what is around it. Code blocks keep `markup.raw`.
+const INLINE_CODE_SCOPE: &str = "markup.raw.inline";
+/// Code in Markdown source, whose rule also reaches inline code. Without modifiers of its
+/// own it keeps the font style around it, as bold or italics hold inline code.
+const RAW_SCOPE: &str = "markup.raw";
 
 pub struct ThemeEntry {
     pub name: &'static str,
@@ -474,7 +493,7 @@ impl Theme {
             "link" => t.link,
             "link_target" => t.tool_dim,
             "horizontal_rule" => t.horizontal_rule,
-            "code_gutter" => t.code_gutter,
+            "code_gutter" => t.code_bar(),
             "quote_bar" => t.quote_bar(),
             "table_border" => t.table_border,
             "keyword" | "index_keyword" => t.index_keyword,
@@ -735,9 +754,24 @@ fn style_def_to_syn(def: &StyleDef, raw_palette: &HashMap<String, String>) -> St
     }
 }
 
+fn inline_code_item(inline_code: Style) -> Option<ThemeItem> {
+    let Some(Color::Rgb(r, g, b)) = inline_code.fg else {
+        return None;
+    };
+    Some(ThemeItem {
+        scope: INLINE_CODE_SCOPE.parse().ok()?,
+        style: StyleModifier {
+            foreground: Some(SynColor { r, g, b, a: 0xFF }),
+            background: None,
+            font_style: None,
+        },
+    })
+}
+
 fn build_syntax_theme(
     toml_table: &toml::Table,
     raw_palette: &HashMap<String, String>,
+    inline_code: Style,
 ) -> syntect::highlighting::Theme {
     let fg = parse_syn_color("foreground", raw_palette);
     let bg = parse_syn_color("background", raw_palette);
@@ -753,10 +787,12 @@ fn build_syntax_theme(
         ..Default::default()
     };
 
+    let inline_code = inline_code_item(inline_code);
     let mut scopes = Vec::new();
 
     for (key, value) in toml_table {
-        if RESERVED_KEYS.contains(&key.as_str()) || key.starts_with("ui.") {
+        let replaced = inline_code.is_some() && key == INLINE_CODE_SCOPE;
+        if replaced || RESERVED_KEYS.contains(&key.as_str()) || key.starts_with("ui.") {
             continue;
         }
 
@@ -775,11 +811,13 @@ fn build_syntax_theme(
             continue;
         };
 
-        scopes.push(ThemeItem {
-            scope,
-            style: style_def_to_syn(&def, raw_palette),
-        });
+        let mut style = style_def_to_syn(&def, raw_palette);
+        if key == RAW_SCOPE {
+            style.font_style = style.font_style.filter(|font| !font.is_empty());
+        }
+        scopes.push(ThemeItem { scope, style });
     }
+    scopes.extend(inline_code);
 
     syntect::highlighting::Theme {
         name: None,
@@ -875,7 +913,12 @@ impl Theme {
             Style::default()
         };
 
-        let syntax = build_syntax_theme(&full_table, &raw_palette);
+        let inline_code = derived_style(
+            "inline_code",
+            &["function.call", "function"],
+            Modifier::empty(),
+        );
+        let syntax = build_syntax_theme(&full_table, &raw_palette, inline_code);
 
         let color = |key: &str| -> Color { palette.get(key).copied().unwrap_or(Color::Reset) };
 
@@ -927,11 +970,7 @@ impl Theme {
             bold: bold_style,
             italic: italic_style,
             bold_italic: bold_italic_style,
-            inline_code: derived_style(
-                "inline_code",
-                &["function.call", "function"],
-                Modifier::empty(),
-            ),
+            inline_code,
             code_block: style("code_block"),
             code_gutter: derived_style(
                 "code_gutter",
@@ -1074,6 +1113,12 @@ impl Theme {
     /// copying strips it.
     pub(crate) fn quote_bar(&self) -> Style {
         self.tool_dim.add_modifier(Modifier::BOLD)
+    }
+
+    /// The bar of code. Bold tells it apart from code drawn in the gutter's colour when
+    /// copying strips it.
+    pub fn code_bar(&self) -> Style {
+        self.code_gutter.add_modifier(Modifier::BOLD)
     }
 }
 
@@ -1356,6 +1401,129 @@ cyan = "#8be9fd"
             .map(|(_, text)| text)
             .collect();
         assert_eq!(coloured, marker);
+    }
+
+    const SCOPED_TOML: &str = r##"
+"diff.plus" = { fg = "green" }
+"diff.minus" = { fg = "red" }
+"diff.delta" = { fg = "yellow" }
+"markup.link.text" = { fg = "cyan" }
+"markup.bold" = { fg = "red", modifiers = ["bold"] }
+"markup.heading" = { fg = "red", modifiers = ["bold"] }
+"markup.raw" = { fg = "foreground" }
+"punctuation" = { fg = "foreground" }
+[palette]
+foreground = "#f8f8f2"
+green = "#50fa7b"
+red = "#ff5555"
+yellow = "#f1fa8c"
+cyan = "#8be9fd"
+[ui]
+inline_code = { fg = "yellow" }
+"##;
+    const GREEN: SynColor = SynColor {
+        r: 0x50,
+        g: 0xfa,
+        b: 0x7b,
+        a: 0xFF,
+    };
+    const RED: SynColor = SynColor {
+        r: 0xff,
+        g: 0x55,
+        b: 0x55,
+        a: 0xFF,
+    };
+    const YELLOW: SynColor = SynColor {
+        r: 0xf1,
+        g: 0xfa,
+        b: 0x8c,
+        a: 0xFF,
+    };
+
+    /// The text of `line` that `theme` draws in `colour`, and its font styles.
+    fn drawn_in(
+        theme: &Theme,
+        language: &str,
+        line: &str,
+        colour: SynColor,
+    ) -> (String, Vec<FontStyle>) {
+        let syntax = makima_highlight::syntax_for_token(language);
+        let segments = HighlightLines::new(syntax, &theme.syntax)
+            .highlight_line(line, makima_highlight::syntax_set())
+            .unwrap();
+        let coloured = segments
+            .into_iter()
+            .filter(|(style, _)| style.foreground == colour);
+        coloured
+            .map(|(style, text)| (text, style.font_style))
+            .unzip()
+    }
+
+    #[test_case("+added\n", "+added", GREEN; "plus")]
+    #[test_case("-removed\n", "-removed", RED; "minus")]
+    #[test_case("!changed\n", "!changed", YELLOW; "delta")]
+    fn diff_lines_take_their_colours(line: &str, expected: &str, colour: SynColor) {
+        let theme = Theme::from_toml(SCOPED_TOML).unwrap();
+        let (text, _) = drawn_in(&theme, "diff", line, colour);
+        assert_eq!(text.trim_end(), expected);
+    }
+
+    #[test]
+    fn markdown_link_text_takes_its_colour() {
+        const CYAN: SynColor = SynColor {
+            r: 0x8b,
+            g: 0xe9,
+            b: 0xfd,
+            a: 0xFF,
+        };
+        let theme = Theme::from_toml(SCOPED_TOML).unwrap();
+        let (text, _) = drawn_in(&theme, "markdown", "see [the docs](https://a.b)\n", CYAN);
+        assert!(text.contains("the docs"), "{text:?}");
+    }
+
+    #[test_case("a `b` c\n", FontStyle::empty(); "in_text")]
+    #[test_case("**a `b` c**\n", FontStyle::BOLD; "in_bold")]
+    #[test_case("# a `b` c\n", FontStyle::BOLD; "in_a_heading")]
+    fn markdown_inline_code_takes_the_inline_code_colour(line: &str, font: FontStyle) {
+        let theme = Theme::from_toml(SCOPED_TOML).unwrap();
+        let (text, fonts) = drawn_in(&theme, "markdown", line, YELLOW);
+        assert_eq!(text, "b");
+        assert_eq!(fonts, [font]);
+    }
+
+    /// Code blocks in Markdown source keep the colour of `markup.raw`.
+    #[test_case(&["```", "plain", "```"]; "untagged_fence")]
+    #[test_case(&["```rs", "plain", "```"]; "tagged_fence")]
+    #[test_case(&["", "    plain"]; "indented")]
+    fn markdown_code_blocks_keep_their_colour(lines: &[&str]) {
+        let theme = Theme::from_toml(SCOPED_TOML).unwrap();
+        let syntax = makima_highlight::syntax_for_token("markdown");
+        let mut highlighter = HighlightLines::new(syntax, &theme.syntax);
+        for line in lines {
+            let line = format!("{line}\n");
+            let segments = highlighter
+                .highlight_line(&line, makima_highlight::syntax_set())
+                .unwrap();
+            let inline: String = segments
+                .into_iter()
+                .filter(|(style, _)| style.foreground == YELLOW)
+                .map(|(_, text)| text)
+                .collect();
+            assert_eq!(inline, "", "{line:?}");
+        }
+    }
+
+    #[test]
+    fn makima_draws_added_lines_in_sage() {
+        const SAGE: SynColor = SynColor {
+            r: 0x9d,
+            g: 0xb8,
+            b: 0x70,
+            a: 0xFF,
+        };
+        let theme = Theme::bundled_default().unwrap();
+        let (text, _) = drawn_in(&theme, "diff", "+added\n", SAGE);
+        assert_eq!(text.trim_end(), "+added");
     }
 
     #[test]

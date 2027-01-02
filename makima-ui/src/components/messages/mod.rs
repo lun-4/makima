@@ -23,7 +23,7 @@ use super::{
 };
 use crate::animation::spinner_str;
 use crate::call_rows::is_drawn_by_tool;
-use crate::components::keybindings::key;
+use crate::components::{event_rows, keybindings};
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
 use crate::selection::Selection;
@@ -56,8 +56,8 @@ use makima_agent::{
 };
 use makima_lua::SplashLines;
 use makima_lua::{
-    BodySink, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest, WARM_TOOL_CAP,
-    WinView,
+    BodySink, BuiltinAction, KeymapSnapshot, LuaPort, RestoreBatch, SplashFeed, ToolBodyRequest,
+    ToolClickRequest, WARM_TOOL_CAP, WinView,
 };
 
 use ratatui::Frame;
@@ -144,6 +144,8 @@ pub struct MessagesPanel {
     image_generation: u64,
     provider: Arc<dyn ThemesProvider>,
     theme_generation: u64,
+    /// The keymap that hints in the rows were drawn with.
+    keymap: Arc<KeymapSnapshot>,
     highlight_row: Option<RowName>,
     idle_splash: Splash,
     accent: ColorTransition,
@@ -243,6 +245,7 @@ impl MessagesPanel {
             image_generation: terminal_image::generation(),
             provider,
             theme_generation,
+            keymap: keybindings::live(),
             highlight_row: None,
             idle_splash: Splash::new(ui_config.splash_animation),
             accent: ColorTransition::new(theme::current().mode_build),
@@ -1477,7 +1480,10 @@ impl MessagesPanel {
         let width = viewport.width;
         let theme_gen = self.provider.generation();
         let theme_changed = self.theme_generation != theme_gen;
-        let width_changed = self.viewport_width != width || theme_changed;
+        let keymap = keybindings::live();
+        let keys_changed = !Arc::ptr_eq(&self.keymap, &keymap);
+        self.keymap = keymap;
+        let width_changed = self.viewport_width != width || theme_changed || keys_changed;
         if width_changed {
             self.viewport_width = width;
             self.theme_generation = theme_gen;
@@ -2712,9 +2718,11 @@ fn visible_message_text(msg: &DisplayMessage) -> &str {
     }
 }
 
-fn child_result_lines(text: &str) -> Vec<Line<'static>> {
+/// The stored line of the action is drawn anew, as the key it names may
+/// have moved since.
+fn child_result_lines(text: &str, agent: Option<AgentId>) -> Vec<Line<'static>> {
     let theme = theme::current();
-    let Some((content, action)) = text.rsplit_once('\n') else {
+    let Some((content, _)) = text.rsplit_once('\n') else {
         return plain_lines(text, "", theme.tool, theme.tool_dim);
     };
     let Some((content, hint)) = content.rsplit_once('\n') else {
@@ -2749,12 +2757,13 @@ fn child_result_lines(text: &str) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(Span::styled(hint.to_owned(), theme.tool_dim)));
     lines.push(Line::from(""));
-    let action_style = if action == "[View child transcript]" {
+    let action = event_rows::child_action(agent);
+    let action_style = if action == event_rows::VIEW_CHILD {
         theme.accent.add_modifier(Modifier::UNDERLINED)
     } else {
         theme.tool_dim
     };
-    lines.push(Line::from(Span::styled(action.to_owned(), action_style)));
+    lines.push(Line::from(Span::styled(action, action_style)));
     lines
 }
 
@@ -2775,7 +2784,7 @@ fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
     let prefix = message_prefix(msg, &style);
     let text = visible_message_text(msg);
     let mut lines = if msg.result_preview.is_some() {
-        child_result_lines(text)
+        child_result_lines(text, msg.result_agent)
     } else if style.use_markdown {
         text_to_lines(
             text,
@@ -2816,13 +2825,12 @@ fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
             pp.to_owned(),
             theme::current().plan_path,
         )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} to open in editor ($VISUAL / $EDITOR)",
-                key::OPEN_EDITOR.label
-            ),
-            theme::current().tool_dim,
-        )));
+        if let Some(key) = keybindings::key_of(BuiltinAction::PlanEditor) {
+            lines.push(Line::from(Span::styled(
+                format!("{key} to open in editor ($VISUAL / $EDITOR)"),
+                theme::current().tool_dim,
+            )));
+        }
     }
     lines
 }

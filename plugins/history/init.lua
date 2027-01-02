@@ -95,12 +95,12 @@ makima.api.register_command({
   handler = open,
 })
 
-makima.keymap.set("n", "<C-r>", open, { desc = "Browse prompt history" })
+makima.keymap.set("n", "<C-r>", open, { desc = "Browse prompt history", name = "prompt_history" })
 
 makima.keymap.set("n", "<M-p>", function()
   makima.ui.action("history_prev")
-end, { desc = "Previous prompt" })
+end, { desc = "Previous prompt", name = "previous_prompt" })
 
 makima.keymap.set("n", "<M-n>", function()
   makima.ui.action("history_next")
-end, { desc = "Next prompt" })
+end, { desc = "Next prompt", name = "next_prompt" })

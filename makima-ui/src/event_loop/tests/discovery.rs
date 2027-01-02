@@ -214,11 +214,8 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
     run_event_loop(harness, runtime, |event_loop| {
         limit_models(event_loop, 0, Arc::clone(&policy));
         event_loop.sync_orchestration();
+        event_loop.ctx.catalog.record(&model_id(RECENT));
         show_models(event_loop);
-        event_loop.sessions[0]
-            .app
-            .model_picker
-            .set_recents(vec![model_id(RECENT)]);
         assert_picker_usable(event_loop);
         open(event_loop, RECENT);
 

@@ -181,6 +181,10 @@ impl AgentOrchestration {
         };
     }
 
+    pub(crate) fn catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
     pub(crate) fn complete_models(&self, agent: Option<PinnedCommandTarget>) -> ModelArgSource {
         ModelArgSource::new(self.catalog.clone()).for_agent(agent)
     }
@@ -247,6 +251,10 @@ impl AgentOrchestration {
 }
 
 impl OrchestrationServices for AgentOrchestration {
+    fn model_catalog(&self) -> Option<&ModelCatalog> {
+        Some(&self.catalog)
+    }
+
     fn roots_for_lifecycle(&self) -> Vec<AgentRef> {
         self.roots().into_iter().map(|root| root.target).collect()
     }

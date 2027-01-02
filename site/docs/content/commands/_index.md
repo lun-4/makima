@@ -46,6 +46,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
 | `/context` | Show what fills the context window | none |  | TUI only |
+| `/diagram` | Draw the Mermaid diagrams of the latest reply that has some | none |  | TUI only |
 | `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
 | `/history` | Browse and reuse earlier prompts | none |  | TUI only |
 | `/inherit` | Import rules, skills, MCP servers, memories and conversations left by other coding harnesses | typed | [subcommand] | TUI only |
@@ -92,7 +93,7 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 - **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{thinking=high,fast=true}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports.
 - **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate.
 
-With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties.
+With no model typed yet, `/model` lists the models you switched to before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties. `@model:`, the model option of an editor over ACP, the web client and the Android app list the models in the same order. A model that `@model:` asks for does not count as a switch. A switch made in another makima, or in another thread of ukai, shows up after that session's next model refresh or login check, and in the new-thread form of ukai within a minute.
 
 ## Sessions
 

@@ -116,7 +116,6 @@ pub struct ModelPicker {
     picker: ListPicker<PickerEntry>,
     models: ModelFacts,
     available: Watch<ModelListing>,
-    recents: Vec<ModelId>,
     draft: Option<Draft>,
     needs_rebuild: bool,
     /// Who would use the model.
@@ -160,7 +159,6 @@ impl ModelPicker {
                 .with_footer_room((ModelOption::ALL.len() + HINT_ROWS) as u16),
             models,
             available: Watch::default(),
-            recents: Vec::new(),
             draft: None,
             needs_rebuild: false,
             agent: None,
@@ -171,15 +169,6 @@ impl ModelPicker {
     pub(crate) fn set_agent(&mut self, agent: Option<AgentId>) {
         self.needs_rebuild |= self.agent != agent;
         self.agent = agent;
-    }
-
-    pub fn recents(&self) -> &[ModelId] {
-        &self.recents
-    }
-
-    pub fn set_recents(&mut self, recents: Vec<ModelId>) {
-        self.recents = recents;
-        self.needs_rebuild = true;
     }
 
     /// Opens on `draft`'s model, or the current one, with `draft`'s option
@@ -244,25 +233,24 @@ impl ModelPicker {
 
     fn load_entries(&self) -> Vec<PickerEntry> {
         let models = self.available.get();
-        let mut entries = Vec::new();
-        let recents = self.recents.iter().filter_map(|model| match models {
-            Some(_) => self.model_entry(model),
-            None => Some(self.unlisted_model_entry(model)),
-        });
-        for mut entry in recents.take(RECENT_ROWS) {
-            entry.suffix = Some(std::mem::take(&mut entry.provider_display));
-            entry.provider_display = RECENT_SECTION.to_string();
-            entries.push(entry);
-        }
-        let mut full: Vec<PickerEntry> = models
-            .map(|list| {
-                list.models
-                    .iter()
-                    .filter(|listed| self.models.allows(self.agent, &listed.id))
-                    .map(|listed| self.listed(listed))
-                    .collect()
+        let allowed: Vec<&ListedModel> = models
+            .into_iter()
+            .flat_map(|list| &list.models)
+            .filter(|listed| self.models.allows(self.agent, &listed.id))
+            .collect();
+        let recents = allowed.iter().filter(|listed| listed.recent);
+        let mut entries: Vec<PickerEntry> = recents
+            .take(RECENT_ROWS)
+            .map(|listed| {
+                let mut entry = self.listed(listed);
+                entry.suffix = Some(std::mem::replace(
+                    &mut entry.provider_display,
+                    RECENT_SECTION.to_string(),
+                ));
+                entry
             })
-            .unwrap_or_default();
+            .collect();
+        let mut full: Vec<PickerEntry> = allowed.iter().map(|listed| self.listed(listed)).collect();
         let draft = self.draft.as_ref();
         let in_use = [
             draft.map(|draft| &draft.current.model),
@@ -284,13 +272,6 @@ impl ModelPicker {
         });
         entries.extend(full);
         entries
-    }
-
-    fn model_entry(&self, model: &ModelId) -> Option<PickerEntry> {
-        self.models
-            .find(model)
-            .filter(|listed| self.models.allows(self.agent, &listed.id))
-            .map(|listed| self.listed(&listed))
     }
 
     fn listed(&self, listed: &ListedModel) -> PickerEntry {
@@ -736,7 +717,9 @@ fn format_tier_label(tier: &str, override_tiers: &[ModelTier], free: bool) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::{CONFIRM_HINTS, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_SECTION};
+    use super::{
+        CONFIRM_HINTS, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_ROWS, RECENT_SECTION,
+    };
     use crate::click::ClickTarget;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
@@ -1330,6 +1313,7 @@ mod tests {
             tier: None,
             free: false,
             vision: false,
+            recent: false,
         }]);
         let mut picker = picker(facts);
         open(&mut picker, OTHER);
@@ -1389,8 +1373,8 @@ mod tests {
     #[test_case(true; "recent_anchor")]
     fn refresh_preserves_recent_and_provider_anchors(recent: bool) {
         let models = test_models();
+        models.rank_for_test(&[model_id(THIRD), model_id(CURRENT)]);
         let mut picker = picker(models.clone());
-        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
         open(&mut picker, CURRENT);
         picker.track_anchor(|picker| {
             picker.picker.select_item_by(|entry| {
@@ -1404,34 +1388,37 @@ mod tests {
         assert_eq!(entry.suffix.is_some(), recent);
     }
 
+    /// The worker ranks the recent models first; the picker shows the
+    /// newest of them above the providers.
     #[test]
-    fn refresh_after_collapse_anchors_to_provider_entry() {
-        let models = test_models();
-        let mut picker = picker(models.clone());
-        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
+    fn the_recent_section_holds_the_newest_recent_models() {
+        let all = [CURRENT, OTHER, THIRD, UNRESOLVED, FALLBACK];
+        let recents = [FALLBACK, THIRD, UNRESOLVED, CURRENT, OTHER];
+        let models = models(&all);
+        models.rank_for_test(&recents.map(model_id));
+        let mut picker = picker(models);
         open(&mut picker, CURRENT);
-        models.store(None);
-        let _ = picker.refresh();
-        assert_eq!(
-            picker.picker.selected_item().unwrap().provider_display,
-            RECENT_SECTION
-        );
-        models.store(Some(Arc::new(vec![
-            model_id(CURRENT),
-            model_id(OTHER),
-            model_id(THIRD),
-        ])));
-        let _ = picker.refresh();
-        assert_eq!(
-            picker.picker.selected_item().unwrap().provider_display,
-            ANTHROPIC
-        );
+
+        let entries = picker.load_entries();
+        let recent: Vec<ModelId> = entries
+            .iter()
+            .filter(|entry| entry.provider_display == RECENT_SECTION)
+            .map(|entry| entry.model.clone())
+            .collect();
+
+        let newest: Vec<ModelId> = recents[..RECENT_ROWS]
+            .iter()
+            .map(|spec| model_id(spec))
+            .collect();
+        assert_eq!(recent, newest);
+        assert_eq!(entries.len(), RECENT_ROWS + all.len());
     }
 
     #[test]
     fn reopen_preselects_current_model_in_provider_section() {
-        let mut picker = picker(test_models());
-        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
+        let models = test_models();
+        models.rank_for_test(&[model_id(THIRD), model_id(CURRENT)]);
+        let mut picker = picker(models);
         open(&mut picker, CURRENT);
         picker.picker.select(0);
         assert_eq!(confirm(&mut picker).model_id(), Some(model_id(THIRD)));
@@ -1448,6 +1435,7 @@ mod tests {
             tier: Some(ModelTier::Weak),
             free,
             vision: false,
+            recent: false,
         });
         assert_eq!(entry.model, model_id(CURRENT));
         assert_eq!(entry.provider_display, ANTHROPIC);

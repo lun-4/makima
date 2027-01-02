@@ -830,6 +830,37 @@ pub(crate) mod tests {
         assert_eq!(session.items.ask_writers(&session.journal).len(), 1);
     }
 
+    /// What was written while the names were known keeps them once it is saved.
+    #[test]
+    fn what_was_written_keeps_its_names_once_it_is_saved() {
+        const NAME: &str = "slow";
+        const THOUGHTS: &str = "slow[thinking]";
+        let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
+            "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
+        let config =
+            json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
+        let mut session = Session::new([config, of(AGENT, "a")]);
+        session.step();
+        session.items.live_writers(&session.journal);
+        for (writer, _) in session.items.ask_writers(&session.journal) {
+            let name = if writer.is_thinking { THOUGHTS } else { NAME };
+            session.items.named(writer, Some(name.to_owned()));
+        }
+        let thought = json!({ "type": "thinking", "thinking": "hm" });
+        let answer = json!({ "type": "text", "text": "b" });
+        session.record([json!({ "t": "msg", "id": "m", "agent": AGENT,
+            "d": { "role": "assistant", "content": [thought, answer] } })]);
+        session.step();
+        let writers = session.screen.0.iter().map(|item| match item {
+            Some(Item::Thinking { writer, .. } | Item::Agent { writer, .. }) => writer.as_deref(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(
+            writers.collect::<Vec<_>>(),
+            [Some(NAME), Some(THOUGHTS), Some(NAME)]
+        );
+    }
+
     #[test]
     fn calls_that_come_on_screen_are_asked_for_their_headers() {
         let mut session = Session::new([call("c1")]);

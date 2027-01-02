@@ -212,6 +212,86 @@ case("builtin_skill_creator_is_model_visible", function()
   assert(result:find("Create, update, or review makima skills", 1, true), "description should be listed")
 end)
 
+-- ── the view ──
+
+local th = require("makima.test_helpers")
+local SKILL_BODY = "**Steps**"
+
+local skill_tool
+do
+  local register_tool = makima.api.register_tool
+  makima.api.register_tool = function(spec)
+    skill_tool = spec
+  end
+  load_plugin()
+  makima.api.register_tool = register_tool
+end
+
+-- How often {fn} draws Markdown, with its tasks run at once.
+local function markdown_draws(fn)
+  local original = { buf = makima.ui.buf, markdown = makima.ui.markdown, run = makima.async.run }
+  local calls = 0
+  makima.ui.buf = function()
+    return { set_lines = function() end, on = function() end, line = function() end }
+  end
+  makima.ui.markdown = function()
+    calls = calls + 1
+    return {}
+  end
+  makima.async.run = function(task)
+    task()
+  end
+  local ok, err = pcall(fn)
+  makima.ui.buf, makima.ui.markdown, makima.async.run = original.buf, original.markdown, original.run
+  assert(ok, tostring(err))
+  return calls
+end
+
+local function view_ctx(cwd, state)
+  return {
+    resolve_path = function()
+      return cwd
+    end,
+    state = function()
+      return state
+    end,
+    tool_output_lines = function()
+      return {}
+    end,
+  }
+end
+
+case("handler_draws_the_skill_as_markdown", function()
+  local dir = th.mktmpdir("skill_view")
+  local ok, err = pcall(function()
+    local skill_dir = makima.fs.joinpath(dir, ".makima", "skills", "demo")
+    makima.fs.mkdir(skill_dir, { parents = true })
+    makima.fs.write(
+      makima.fs.joinpath(skill_dir, "SKILL.md"),
+      "---\nname: demo\ndescription: A demo\n---\n" .. SKILL_BODY
+    )
+    local result
+    local calls = markdown_draws(function()
+      result = skill_tool.handler({ name = "demo" }, view_ctx(dir))
+    end)
+    eq(result.is_error, nil, result.llm_output)
+    eq(calls, 1)
+  end)
+  th.rmtree(dir)
+  assert(ok, tostring(err))
+end)
+
+for _, c in ipairs({ { "SKILL.md", 1 }, { "skill.lua", 0 } }) do
+  local file, want = c[1], c[2]
+  case("restore_draws_" .. file, function()
+    local state = { content = SKILL_BODY, location = "/skills/demo/" .. file }
+    local calls = markdown_draws(function()
+      skill_tool.restore({ name = "demo" }, "", false, view_ctx("/", state))
+    end)
+    eq(calls, want)
+  end)
+end
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

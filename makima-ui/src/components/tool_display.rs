@@ -1,4 +1,4 @@
-use super::keybindings::key;
+use super::keybindings;
 use super::{AGENT_LINK, DisplayMessage, ToolStatus};
 
 use super::code_view;
@@ -8,6 +8,7 @@ use code_view::RenderLimits;
 use code_view::SectionFlags;
 use makima_config::DEFAULT_IDENTITY_NAME;
 use makima_config::{ClockFormat, ToolOutputLines};
+use makima_lua::BuiltinAction;
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -304,12 +305,14 @@ pub fn format_timestamp_now(format: ClockFormat) -> String {
     zoned.strftime(crate::clock::hms(format)).to_string()
 }
 
-/// Names the key that moves a running call off its turn.
+/// Names the key that moves a running call off its turn, if one does.
 pub fn append_background_hint(line: &mut Line<'static>) {
-    line.spans.push(Span::styled(
-        format!(" ({} to background)", key::BACKGROUND.label),
-        theme::current().tool_dim,
-    ));
+    if let Some(key) = keybindings::key_of(BuiltinAction::MoveToBackground) {
+        line.spans.push(Span::styled(
+            format!(" ({key} to background)"),
+            theme::current().tool_dim,
+        ));
+    }
 }
 
 pub fn append_right_info(

@@ -111,4 +111,83 @@ for _, c in ipairs(ERROR_CASES) do
   end)
 end
 
+local MARKDOWN_BODY = "# Title\n\nSome **text**"
+local CONVERTED = "converted"
+
+-- Runs {fn} with Markdown counted, tasks run at once, and HTML converted to
+-- {converted}. Returns what {fn} returns and how often Markdown was drawn.
+local function drawing_markdown(converted, fn)
+  local original = {
+    buf = makima.ui.buf,
+    markdown = makima.ui.markdown,
+    run = makima.async.run,
+    html_to_markdown = makima.text.html_to_markdown,
+  }
+  local calls = 0
+  makima.ui.buf = function()
+    return { set_lines = function() end, on = function() end }
+  end
+  makima.ui.markdown = function()
+    calls = calls + 1
+    return {}
+  end
+  makima.async.run = function(task)
+    task()
+  end
+  makima.text.html_to_markdown = function()
+    return converted
+  end
+  local ok, result = pcall(fn)
+  makima.ui.buf, makima.ui.markdown, makima.async.run = original.buf, original.markdown, original.run
+  makima.text.html_to_markdown = original.html_to_markdown
+  assert(ok, tostring(result))
+  return result, calls
+end
+
+local MARKDOWN_VIEW_CASES = {
+  { name = "markdown", content_type = "text/markdown; charset=utf-8", want = 1 },
+  { name = "x_markdown", content_type = "text/X-Markdown", format = "markdown", want = 1 },
+  { name = "json", content_type = "application/json", want = 0 },
+  { name = "plain_text", content_type = "text/plain", want = 0 },
+  { name = "markdown_as_text", content_type = "text/markdown", format = "text", want = 0 },
+  { name = "html", content_type = HTML, want = 1, output = CONVERTED },
+  { name = "upper_case_html", content_type = "Text/HTML", want = 1, output = CONVERTED },
+  { name = "html_that_did_not_convert", content_type = HTML, converted = false, want = 0 },
+  { name = "html_as_html", content_type = HTML, format = "html", want = 0 },
+}
+
+for _, c in ipairs(MARKDOWN_VIEW_CASES) do
+  case("markdown_view_for_" .. c.name, function()
+    local converted = c.converted ~= false and CONVERTED or nil
+    local result, calls = drawing_markdown(converted, function()
+      local page = { status = 200, content_type = c.content_type, body = MARKDOWN_BODY }
+      return fetch({ url = URL, format = c.format }, page)
+    end)
+    eq(calls, c.want)
+    eq(result.llm_output, c.output or MARKDOWN_BODY)
+    eq(result.state ~= nil, c.want > 0, "restore hears whether it was Markdown")
+  end)
+end
+
+for _, c in ipairs({
+  { name = "markdown", state = { markdown = true }, want = 1 },
+  { name = "plain", state = nil, want = 0 },
+  { name = "error", state = { markdown = true }, is_error = true, want = 0 },
+}) do
+  case("restore_draws_" .. c.name, function()
+    local ctx = {
+      state = function()
+        return c.state
+      end,
+      tool_output_lines = function()
+        return {}
+      end,
+    }
+    local _, calls = drawing_markdown(nil, function()
+      return webfetch.restore({ url = URL }, MARKDOWN_BODY, c.is_error or false, ctx)
+    end)
+    eq(calls, c.want)
+  end)
+end
+
 th.report()
