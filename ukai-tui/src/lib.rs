@@ -35,9 +35,9 @@ use makima_lua::as_json;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
 
+use makima_agent::stop::StopRequest;
 use makima_ui::color_compat;
 use makima_ui::input::InputReader;
-use makima_ui::stop::StopRequest;
 use makima_ui::terminal::{self, TerminalGuard};
 use makima_ui::theme::{self, ThemesProvider};
 use makima_ui::ui_config_elsewhere;

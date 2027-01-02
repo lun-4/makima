@@ -47,10 +47,7 @@ pub use workers::{Launcher, TabWorker, WorkerSetup, ui_config_elsewhere};
 mod agent;
 mod event_loop;
 pub mod input;
-pub mod stop;
-#[cfg(unix)]
-pub use stop::is_ignored;
-pub use stop::{Deferral, StopRequest};
+pub use makima_agent::stop::{Deferral, StopRequest};
 pub mod terminal;
 mod terminal_da;
 

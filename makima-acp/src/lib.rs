@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::permissions::PluginRuleStore;
+use makima_agent::stop::StopRequest;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
 use makima_config::{SessionDefaults, TrustConfig, project::TrustMode};
@@ -42,6 +43,8 @@ pub struct AcpParams {
     pub inherit_mcp: bool,
     /// May have a session that cannot be opened here.
     pub elsewhere: Option<Arc<dyn SessionsElsewhere>>,
+    /// Cancels what runs and closes the session.
+    pub stop: StopRequest,
 }
 
 pub fn run(params: AcpParams) -> color_eyre::Result<()> {

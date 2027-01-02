@@ -7,8 +7,8 @@ description = "What every command line on makima's state needs: the store, a ser
 license.workspace = true
 
 [dependencies]
-async-signal = { workspace = true }
 color-eyre = { workspace = true }
+makima-agent = { workspace = true }
 libc = { workspace = true }
 makima-config = { workspace = true }
 makima-domain = { workspace = true }
