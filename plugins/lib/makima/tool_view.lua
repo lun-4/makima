@@ -15,6 +15,14 @@ ToolView.__index = ToolView
 
 -- How often a streaming view redraws, in seconds: often enough to look live.
 local STREAM_FLUSH_INTERVAL = 0.05
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
+-- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
+ToolView.BODY_CHROME_COLS = 6
+-- The narrowest a body is drawn, however small the terminal.
+ToolView.MIN_BODY_COLS = 20
+local MARKDOWN_EXTENSIONS = { md = true, markdown = true }
+-- What a file without an extension is taken for.
+local DEFAULT_EXTENSION = "md"
 
 local function format_line_nr(fmt, idx)
   return { string.format(fmt, idx), "line_nr" }
@@ -256,6 +264,59 @@ function ToolView:set_highlight(content, ext)
   end)
 
   return true
+end
+
+-- Shows {text} as plain lines at once and swaps in its Markdown rendering
+-- from a background task, then calls {opts.on_rendered} so a caller that
+-- draws the view into a buf of its own redraws. Rendering hops to the
+-- highlight thread, which a busy machine can make slow, so a tool call must
+-- never wait on it. An {opts.prefix} span starts every line, narrowing the
+-- wrap width to fit it. Returns false when {text} is empty.
+function ToolView:set_markdown(text, opts)
+  opts = opts or {}
+  if type(text) ~= "string" or text == "" then
+    return false
+  end
+  local prefix = opts.prefix
+  local function append_lines(lines)
+    for _, line in ipairs(lines) do
+      if prefix then
+        table.insert(line, 1, { prefix, "dim" })
+      end
+      self:append(line)
+    end
+  end
+  local plain = {}
+  for _, line in ipairs(makima.split(text, "\n")) do
+    plain[#plain + 1] = { { line } }
+  end
+  append_lines(plain)
+  local prefix_cols = prefix and utf8.len(prefix) or 0
+  local width =
+    math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS - prefix_cols, ToolView.MIN_BODY_COLS)
+  makima.async.run(function()
+    local lines = tool_text.markdown(text, width)
+    if not lines then
+      return
+    end
+    self:clear()
+    append_lines(lines)
+    self:finish()
+    if opts.on_rendered then
+      opts.on_rendered()
+    end
+  end)
+  return true
+end
+
+-- Shows {content} of the file at {path}: Markdown rendered, anything else
+-- highlighted with line numbers. Returns false when {content} is empty.
+function ToolView:set_document(content, path)
+  local ext = path:match("%.([^%.]+)$") or DEFAULT_EXTENSION
+  if MARKDOWN_EXTENSIONS[ext:lower()] then
+    return self:set_markdown(content)
+  end
+  return self:set_highlight(content, ext)
 end
 
 -- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})

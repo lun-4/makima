@@ -649,6 +649,50 @@ case("handler_reports_an_unknown_command_without_a_directory", function()
   eq(memory.handler({ command = "list" }, ctx).llm_output, "error: " .. cwd_err)
 end)
 
+for _, c in ipairs({ { "notes.md", 1 }, { "notes", 1 }, { "notes.toml", 0 } }) do
+  local path, expected = c[1], c[2]
+  case("restore_draws_markdown_of_" .. path, function()
+    local memory
+    local register_tool = makima.api.register_tool
+    makima.api.register_tool = function(spec)
+      memory = spec
+    end
+    load_plugin()
+    makima.api.register_tool = register_tool
+
+    local original = {
+      buf = makima.ui.buf,
+      markdown = makima.ui.markdown,
+      highlight = makima.ui.highlight,
+      run = makima.async.run,
+    }
+    local calls = 0
+    makima.ui.buf = function()
+      return { set_lines = function() end, on = function() end }
+    end
+    makima.ui.markdown = function()
+      calls = calls + 1
+      return {}
+    end
+    makima.ui.highlight = function()
+      return {}
+    end
+    makima.async.run = function(task)
+      task()
+    end
+    local ctx = {
+      tool_output_lines = function()
+        return nil
+      end,
+    }
+    local ok, err = pcall(memory.restore, { command = "write", path = path, content = "**a**" }, "", false, ctx)
+    makima.ui.buf, makima.ui.markdown = original.buf, original.markdown
+    makima.ui.highlight, makima.async.run = original.highlight, original.run
+    assert(ok, tostring(err))
+    eq(calls, expected)
+  end)
+end
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

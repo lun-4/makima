@@ -56,8 +56,7 @@ local function render_content(content, path, ctx)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
 
-  local ext = path:match("%.([^%.]+)$") or "md"
-  if not view:set_highlight(content, ext) then
+  if not view:set_document(content, path) then
     view:append_text(content)
   end
   view:finish()

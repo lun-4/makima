@@ -111,4 +111,43 @@ for _, c in ipairs(ERROR_CASES) do
   end)
 end
 
+local MARKDOWN_BODY = "# Title\n\nSome **text**"
+
+-- How many times a page with {content_type}, fetched as {format}, is drawn
+-- through Markdown.
+local function markdown_renders(content_type, format)
+  local original = { buf = makima.ui.buf, markdown = makima.ui.markdown, run = makima.async.run }
+  local calls = 0
+  makima.ui.buf = function()
+    return { set_lines = function() end, on = function() end }
+  end
+  makima.ui.markdown = function()
+    calls = calls + 1
+    return {}
+  end
+  makima.async.run = function(task)
+    task()
+  end
+  local page = { status = 200, content_type = content_type, body = MARKDOWN_BODY }
+  local ok, result = pcall(fetch, { url = URL, format = format }, page)
+  makima.ui.buf, makima.ui.markdown, makima.async.run = original.buf, original.markdown, original.run
+  assert(ok, tostring(result))
+  eq(result.llm_output, MARKDOWN_BODY, "the model gets the page as it came")
+  return calls
+end
+
+local MARKDOWN_VIEW_CASES = {
+  { name = "markdown", content_type = "text/markdown; charset=utf-8", want = 1 },
+  { name = "x_markdown", content_type = "text/X-Markdown", format = "markdown", want = 1 },
+  { name = "json", content_type = "application/json", want = 0 },
+  { name = "plain_text", content_type = "text/plain", want = 0 },
+  { name = "markdown_as_text", content_type = "text/markdown", format = "text", want = 0 },
+}
+
+for _, c in ipairs(MARKDOWN_VIEW_CASES) do
+  case("markdown_view_for_" .. c.name, function()
+    eq(markdown_renders(c.content_type, c.format), c.want)
+  end)
+end
+
 th.report()

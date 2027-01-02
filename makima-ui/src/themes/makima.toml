@@ -28,7 +28,7 @@
 
 "diff.delta"                      = { fg = "amber" }
 "diff.minus"                      = { fg = "red" }
-"diff.plus"                       = { fg = "rose" }
+"diff.plus"                       = { fg = "sage" }
 
 "function"                        = { fg = "rose" }
 "function.builtin"                = { fg = "rose" }

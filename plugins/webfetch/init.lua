@@ -11,6 +11,10 @@ local ACCEPT_HEADERS = {
   markdown = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5",
 }
 
+-- What a server sends as Markdown. JSON and plain text stay as they are, in
+-- whatever format they were asked for.
+local MARKDOWN_TYPES = { "text/markdown", "text/x-markdown" }
+
 local LT, GT, SLASH, SPACE, TAB, CR, LF = 60, 62, 47, 32, 9, 13, 10
 local function is_ws(b)
   return b == SPACE or b == TAB or b == CR or b == LF
@@ -64,6 +68,36 @@ local function strip_html(html)
   return trim(result)
 end
 
+-- Whether a body fetched as {fmt}, with the content type {ct}, is Markdown.
+local function is_markdown(fmt, ct, is_html)
+  if fmt ~= "markdown" then
+    return false
+  end
+  if is_html then
+    return true
+  end
+  for _, markdown in ipairs(MARKDOWN_TYPES) do
+    if ct:find(markdown, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function body_view(text, markdown, ctx)
+  local view_opts = ToolView.tool_opts(ctx, "web")
+  if not markdown then
+    return ToolView.restore(text, view_opts)
+  end
+  local buf = makima.ui.buf()
+  local view = ToolView.new(buf, view_opts)
+  if not view:set_markdown(text) then
+    view:append_text(text)
+  end
+  view:finish()
+  return buf
+end
+
 local opts = makima.api.register_options(output_limits.extend({
   max_response_bytes = {
     default = 5 * 1024 * 1024,
@@ -101,6 +135,8 @@ makima.api.register_tool({
     return input.url
   end,
 
+  -- Plain: the content type is not saved, as `state` cannot go with
+  -- `output_limits`, and JSON or plain text must not be read as Markdown.
   restore = function(_input, output, _is_error, ctx)
     return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
   end,
@@ -154,12 +190,10 @@ makima.api.register_tool({
       body = strip_html(body)
     end
 
-    local llm_output = body
-
     return {
-      llm_output = llm_output,
+      llm_output = body,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(body, ToolView.tool_opts(ctx, "web")),
+      body = body_view(body, is_markdown(fmt, ct:lower(), is_html), ctx),
     }
   end,
 })

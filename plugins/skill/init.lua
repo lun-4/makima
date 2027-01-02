@@ -162,8 +162,7 @@ local function build_skill_view(content, location, ctx)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
 
-  local ext = location:match("%.([^%.]+)$") or "md"
-  if not view:set_highlight(content, ext) then
+  if not view:set_document(content, location) then
     for line in format_skill(content, location):gmatch("([^\n]*)\n?") do
       view:append(line)
     end

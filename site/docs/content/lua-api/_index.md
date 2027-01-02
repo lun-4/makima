@@ -10279,6 +10279,13 @@ return M
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
+-- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
+ToolView.BODY_CHROME_COLS = 6
+
+-- The narrowest a body is drawn, however small the terminal.
+ToolView.MIN_BODY_COLS = 20
+
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.
 function ToolView.line_nr_fmt(max_line_nr)
@@ -10307,6 +10314,18 @@ function ToolView:append_text(text)
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
+
+-- Shows {text} as plain lines at once and swaps in its Markdown rendering
+-- from a background task, then calls {opts.on_rendered} so a caller that
+-- draws the view into a buf of its own redraws. Rendering hops to the
+-- highlight thread, which a busy machine can make slow, so a tool call must
+-- never wait on it. An {opts.prefix} span starts every line, narrowing the
+-- wrap width to fit it. Returns false when {text} is empty.
+function ToolView:set_markdown(text, opts)
+
+-- Shows {content} of the file at {path}: Markdown rendered, anything else
+-- highlighted with line numbers. Returns false when {content} is empty.
+function ToolView:set_document(content, path)
 
 -- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
 -- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`

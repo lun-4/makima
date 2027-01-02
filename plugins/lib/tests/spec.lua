@@ -1373,6 +1373,87 @@ case("set_highlight_toggle_keeps_lines_and_collapses_back", function()
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)
 
+-- Runs {fn} with Markdown rendered as one line `RENDERED_MARKDOWN`, and the
+-- tasks it starts held back. Returns how often Markdown was rendered and a
+-- function that runs the held tasks.
+local RENDERED_MARKDOWN = "rendered"
+local function with_markdown(fn)
+  local original = { markdown = makima.ui.markdown, run = makima.async.run }
+  local calls, tasks = 0, {}
+  makima.ui.markdown = function()
+    calls = calls + 1
+    return { { { RENDERED_MARKDOWN, "md" } } }
+  end
+  makima.async.run = function(task)
+    tasks[#tasks + 1] = task
+  end
+  local ok, err = pcall(fn, function()
+    for _, task in ipairs(tasks) do
+      task()
+    end
+  end)
+  makima.ui.markdown, makima.async.run = original.markdown, original.run
+  assert(ok, tostring(err))
+  return calls
+end
+
+case("set_markdown_shows_plain_lines_until_rendered", function()
+  local prefix = "> "
+  with_markdown(function(run_tasks)
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 10 })
+    local rendered = 0
+    eq(
+      view:set_markdown("a\nb", {
+        prefix = prefix,
+        on_rendered = function()
+          rendered = rendered + 1
+        end,
+      }),
+      true
+    )
+    eq(#buf.lines, 2, "plain lines at once")
+    eq(buf.lines[1][1][1], prefix)
+    eq(buf.lines[2][2][1], "b")
+    run_tasks()
+    eq(#buf.lines, 1, "the rendering replaces them")
+    eq(buf.lines[1][1][1], prefix)
+    eq(buf.lines[1][2][1], RENDERED_MARKDOWN)
+    eq(rendered, 1, "the caller hears of it")
+  end)
+end)
+
+case("set_markdown_empty_text_returns_false", function()
+  local calls = with_markdown(function(run_tasks)
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 3 })
+    eq(view:set_markdown(""), false)
+    eq(view:set_markdown(nil), false)
+    run_tasks()
+    eq(buf.lines, nil, "nothing flushed for empty text")
+  end)
+  eq(calls, 0)
+end)
+
+for _, c in ipairs({
+  { "/skills/review/SKILL.md", 1 },
+  { "notes.MARKDOWN", 1 },
+  { "gotchas", 1 },
+  { "plugin.lua", 0 },
+}) do
+  local path, expected = c[1], c[2]
+  case("set_document_renders_markdown_of_" .. path, function()
+    local calls = with_markdown(function(run_tasks)
+      local view = ToolView.new(mock_buf(), { max_lines = 10 })
+      eq(view:set_document("**a**", path), true)
+      if expected > 0 then
+        run_tasks()
+      end
+    end)
+    eq(calls, expected)
+  end)
+end
+
 local Spans = require("makima.spans")
 
 case("match_spans_ascii", function()

@@ -425,6 +425,11 @@ mod tests {
     #[test_case("> - a\n>   ```\n>   bcdefghijklmn\n>   ```", "• a\n\nbcdefghijklmn"; "code_block_in_quoted_list")]
     #[test_case("- a\n  │\n  └ b", "• a\n  │\n  └ b"; "drawing_in_list")]
     #[test_case("> a\n> │\n> └ b", "a\n│\n└ b"; "drawing_in_quote")]
+    #[test_case("```\nabcdefghij klm\n```", "abcdefghij klm"; "code_wrapped_before_a_space")]
+    #[test_case("```md\none two three four\n```", "one two three four"; "nested_document")]
+    #[test_case("```md\nabcdefghijklmn\n```", "abcdefghijklmn"; "nested_document_cut_through_word")]
+    #[test_case("```md\n- one two three\n```", "• one two three"; "list_in_nested_document")]
+    #[test_case("```md\n```\nabcdefghij k\n```\n```", "abcdefghij k"; "code_in_nested_document")]
     fn copying_drops_bars(text: &str, expected: &str) {
         const WIDTH: u16 = 12;
         let _guard = theme::theme_test_guard();
