@@ -224,7 +224,7 @@ impl HostCtx {
                     skip_startup_if_children_continue: true,
                 },
                 options: self.events.session_option_catalog(),
-                model_options: self.catalog.listed(),
+                model_options: self.catalog.ranked(),
                 prepare,
                 services: &mut NoFrontend,
             },

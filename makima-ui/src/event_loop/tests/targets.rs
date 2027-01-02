@@ -545,8 +545,10 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
             selection.model = model_id(model);
             selection
         };
+        event_loop.ctx.catalog.record(&model_id(EXCLUDED));
+        event_loop.hear_unshown();
+        let _ = event_loop.sessions[0].app.poll_models();
         let picker = &mut event_loop.sessions[0].app.model_picker;
-        picker.set_recents(vec![model_id(EXCLUDED)]);
         picker.open(
             current(EXCLUDED),
             ModelCapabilities::NONE,

@@ -161,28 +161,44 @@ pub(crate) mod test_support {
             facts
         }
 
-        /// Lists {models} as their providers describe them offline.
+        /// Lists {models} as their providers describe them offline, those
+        /// that were recent in the list before first, as the worker ranks.
         pub(crate) fn store(&self, models: Option<Arc<Vec<ModelId>>>) {
-            let list = models.map(|models| {
-                let models = models.iter().map(|id| {
-                    let model = offline_ids(&[&*id.provider]).model(id).ok();
-                    ListedModel {
-                        id: id.clone(),
-                        provider_name: Arc::clone(&id.provider),
-                        tier: model.as_ref().map(|model| model.tier),
-                        free: model.as_ref().is_some_and(|model| model.free),
-                        vision: model.is_some_and(|model| model.supports_vision()),
-                    }
-                });
-                Arc::new(ModelListing {
-                    models: models.collect(),
-                    limits: Vec::new(),
-                    assigned: self
-                        .list()
-                        .map_or_else(Vec::new, |list| list.assigned.clone()),
-                })
+            let recents: Vec<ModelId> = self.list().map_or_else(Vec::new, |list| {
+                let recent = list.models.iter().filter(|listed| listed.recent);
+                recent.map(|listed| listed.id.clone()).collect()
             });
+            let list = models.map(|models| self.ranked(&models, &recents));
             self.0.lock_unpoisoned().list = list;
+        }
+
+        /// Has the worker rank {recents}, newest first, above the others.
+        pub(crate) fn rank_for_test(&self, recents: &[ModelId]) {
+            let list = self.ranked(&self.ids(), recents);
+            self.0.lock_unpoisoned().list = Some(list);
+        }
+
+        fn ranked(&self, models: &[ModelId], recents: &[ModelId]) -> Arc<ModelListing> {
+            let recent = recents.iter().filter(|recent| models.contains(recent));
+            let others = models.iter().filter(|model| !recents.contains(model));
+            let models = recent.chain(others).map(|id| {
+                let model = offline_ids(&[&*id.provider]).model(id).ok();
+                ListedModel {
+                    id: id.clone(),
+                    provider_name: Arc::clone(&id.provider),
+                    tier: model.as_ref().map(|model| model.tier),
+                    free: model.as_ref().is_some_and(|model| model.free),
+                    vision: model.is_some_and(|model| model.supports_vision()),
+                    recent: recents.contains(id),
+                }
+            });
+            Arc::new(ModelListing {
+                models: models.collect(),
+                limits: Vec::new(),
+                assigned: self
+                    .list()
+                    .map_or_else(Vec::new, |list| list.assigned.clone()),
+            })
         }
 
         pub(crate) fn list_for_test(&self, models: Vec<ListedModel>) {
