@@ -1,4 +1,4 @@
-        you  look
+        you  [Image 1]look
         [image]
 done    view_image  pixel.png (pixel.png 1KB 1x1)                                                  1↑ 1↓
         slow  that is all of it
