@@ -2278,11 +2278,12 @@ impl App {
             return self.run_builtin(BuiltinAction::ResumeAutoScroll);
         }
 
-        let stops = is_streaming_stop_key(key) && self.focused_can_cancel();
+        // A key that stops a turn does that, whatever it is bound to.
+        let bound = bound.filter(|_| !(is_streaming_stop_key(key) && self.focused_can_cancel()));
         match bound {
-            Some(Bound::Callback(id)) if !stops => return vec![Action::RunKeybind(id)],
+            Some(Bound::Callback(id)) => return vec![Action::RunKeybind(id)],
             // Before what the key does when it is not an action.
-            Some(Bound::Action(action)) if !stops && key::QUIT.matches(key) => {
+            Some(Bound::Action(action)) if key::QUIT.matches(key) => {
                 return self.run_builtin(action);
             }
             _ => {}
@@ -2317,7 +2318,7 @@ impl App {
         }
         let released = keybindings::live().is_released_default(key.code, key.modifiers);
         // On Tab the mode waits for the palette and the completion.
-        let on_tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+        let on_tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !is_ctrl(&key);
         match bound {
             Some(Bound::Action(BuiltinAction::ToggleMode)) if on_tab => {}
             Some(Bound::Action(action)) => return self.run_builtin(action),

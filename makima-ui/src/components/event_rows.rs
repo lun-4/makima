@@ -12,6 +12,7 @@ use super::messages::COMPACTION_TOOL;
 use super::{DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 
 pub const CANCELLED_TEXT: &str = "Cancelled";
+pub(crate) const VIEW_CHILD: &str = "[View child transcript]";
 pub(crate) const COMPACTING_TEXT: &str = "Compacting context";
 pub(crate) const COMPACTED_TEXT: &str = "Context compacted";
 pub(crate) const COMPACTION_CANCELLED: &str = "Compaction cancelled";
@@ -41,6 +42,16 @@ pub fn post_message(post: &Post) -> DisplayMessage {
     }
 }
 
+/// The last line of a child result notice, with the key of the tasks as it
+/// is bound when the line is drawn.
+pub(crate) fn child_action(agent_id: Option<AgentId>) -> String {
+    match (agent_id, keybindings::key_of(BuiltinAction::Tasks)) {
+        (Some(_), _) => VIEW_CHILD.to_owned(),
+        (None, Some(key)) => format!("[Child transcript unavailable; {key} for Tasks]"),
+        (None, None) => "[Child transcript unavailable]".to_owned(),
+    }
+}
+
 /// What an agent in the background came to.
 pub fn format_child_result_notice(
     source: &str,
@@ -57,11 +68,7 @@ pub fn format_child_result_notice(
     let lookup = reference.map_or_else(String::new, |value| {
         format!("\n[Full result lookup: {value}]")
     });
-    let action = match (agent_id, keybindings::key_of(BuiltinAction::Tasks)) {
-        (Some(_), _) => "[View child transcript]".to_owned(),
-        (None, Some(key)) => format!("[Child transcript unavailable; {key} for Tasks]"),
-        (None, None) => "[Child transcript unavailable]".to_owned(),
-    };
+    let action = child_action(agent_id);
     let full_marker = if reference.is_some() {
         COMPLETION_TRUNCATED
     } else {

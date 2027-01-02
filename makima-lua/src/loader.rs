@@ -54,9 +54,9 @@ use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const PLUGIN_INIT: &str = "init.lua";
-const PLUGINS_LOADED_EVENT: &str = "PluginsLoaded";
+pub(crate) const PLUGINS_LOADED_EVENT: &str = "PluginsLoaded";
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
-const PROJECT_INIT_OWNER: &str = "makima_init.project";
+pub(crate) const PROJECT_INIT_OWNER: &str = "makima_init.project";
 const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
      tool of the same name, together with any \"always allow\" you saved";
 const TRUST_SCOPE_WARNING: &str =

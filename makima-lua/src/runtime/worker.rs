@@ -850,6 +850,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 hooks.set(&rt.lua, agent.id(), None);
                             }
                             dispatch_host_autocmd(&rt.lua, &event, &data, agent.as_ref());
+                            if event == crate::loader::PLUGINS_LOADED_EVENT {
+                                crate::api::keymap::warn_unresolved(&rt.lua);
+                            }
                             let root = agent.as_ref().is_none_or(|agent| {
                                 agent.snapshot().is_ok_and(|node| node.parent_id.is_none())
                             });

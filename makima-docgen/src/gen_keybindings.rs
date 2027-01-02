@@ -20,12 +20,22 @@ const LUA_CONTEXT_BINDS: &[(&str, &str, &str)] = &[
 ];
 
 // Built-in plugins own these globally, so they never reach `KEYBINDS`.
-const PLUGIN_BINDS: &[(&str, &str)] = &[
-    ("`Ctrl+P`", "Browse sessions"),
-    ("`Ctrl+R`", "Browse prompt history"),
-    ("`Alt+P`", "Previous prompt, however many lines it has"),
-    ("`Alt+N`", "Next prompt, or back to your draft"),
-    ("`Alt+R`", "Send the last request again"),
+const PLUGIN_BINDS: &[(&str, &str, &str)] = &[
+    ("`Ctrl+P`", "`sessions`", "Browse sessions"),
+    ("`Ctrl+R`", "`prompt_history`", "Browse prompt history"),
+    (
+        "`Alt+P`",
+        "`previous_prompt`",
+        "Previous prompt, however many lines it has",
+    ),
+    (
+        "`Alt+N`",
+        "`next_prompt`",
+        "Next prompt, or back to your draft",
+    ),
+    ("`Alt+R`", "`resend`", "Send the last request again"),
+    ("`Alt+T`", "`thinking_effort`", "Thinking effort"),
+    ("`Ctrl+T`", "`todo_toggle`", "Show or hide the todo panel"),
 ];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.
@@ -150,10 +160,10 @@ fn write_mouse_binds(out: &mut String) {
 
 fn write_plugin_binds(out: &mut String) {
     out.push_str("\n## Plugins\n\n");
-    out.push_str("Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`:\n\n");
-    out.push_str("| Key | Action |\n|-----|--------|\n");
-    for (key, desc) in PLUGIN_BINDS {
-        out.push_str(&format!("| {key} | {desc} |\n"));
+    out.push_str("Built-in plugins register these themselves, and your own plugins can add more with `makima.keymap.set`. Move one by its name, as `makima.keymap.set(\"n\", \"<M-j>\", \"todo_toggle\")` does:\n\n");
+    out.push_str("| Key | Name | Action |\n|-----|------|--------|\n");
+    for (key, name, desc) in PLUGIN_BINDS {
+        out.push_str(&format!("| {key} | {name} | {desc} |\n"));
     }
 }
 
@@ -231,6 +241,12 @@ fn write_overrides(out: &mut String) {
          help window, the hints and `makima.keymap.chord` show the keys as they \
          are bound now, and a hint whose action has no key is left out.\n\n",
     );
+    out.push_str(
+        "What `init.lua` binds, moves or deletes stays so, although the \
+         bundled plugins load after it and bind keys of their own. A name \
+         that no plugin defined once all plugins loaded is most likely \
+         mistyped, and Makima warns of it.\n\n",
+    );
     out.push_str("Precedence, high to low:\n\n");
     out.push_str(
         "1. **Suspend** (`Ctrl+Z`, Unix). Always wins, non-remappable.\n\
@@ -245,8 +261,10 @@ fn write_overrides(out: &mut String) {
     out.push_str(
         "Only single-key bindings can be overridden. Multi-key combinations \
          and non-key rows (like `Type` to filter) cannot. The keys inside \
-         pickers, lists and forms stay as they are. A thread in `makima ukai` \
-         and the web page keep the default keys of the actions.\n\n",
+         pickers, lists, forms and the windows of plugins stay as they are, \
+         and so do the keys that their footers name. A thread in \
+         `makima ukai` and the web page keep the default keys of the \
+         actions.\n\n",
     );
     write_actions(out);
     out.push_str("### Recovering from a bad keymap\n\n");

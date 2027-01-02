@@ -1,6 +1,8 @@
 use super::*;
 use crate::clipboard::ClipboardState;
-use makima_lua::KeymapRhs;
+use crate::components::event_rows::format_child_result_notice;
+use makima_lua::test_support::keymap_reader_with;
+use makima_lua::{KeymapEntry, KeymapRhs};
 use test_case::test_case;
 
 const PROMPT: &str = "fix the flaky test";
@@ -10,6 +12,14 @@ const MODE_MOVED_TO: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers
 const CTRL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
 const PLAN_MODE: &str = "plan";
 const CTRL_G: (KeyCode, KeyModifiers) = (KeyCode::Char('g'), KeyModifiers::CONTROL);
+const CTRL_TAB: (KeyCode, KeyModifiers) = (KeyCode::Tab, KeyModifiers::CONTROL);
+const ESC: (KeyCode, KeyModifiers) = (KeyCode::Esc, KeyModifiers::NONE);
+const WAITS_FOR_SECOND_ESC_MS: u64 = 3_600_000;
+const PLAN_TEXT: &str = "the plan";
+const PLAN_FILE: &str = "plan.md";
+const EDITOR_HINT: &str = "to open in editor";
+const TASKS_HINT: &str = "for Tasks";
+const CHILD: &str = "reviewer";
 const CTRL_C: (KeyCode, KeyModifiers) = (KeyCode::Char('c'), KeyModifiers::CONTROL);
 const CUT_KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('y'), CTRL_SHIFT);
 const PLUGIN_DESC: &str = "Say hello";
@@ -34,12 +44,8 @@ fn press(app: &mut App, (code, modifiers): (KeyCode, KeyModifiers)) -> Vec<Actio
     app.update(Msg::Key(KeyEvent::new(code, modifiers)))
 }
 
-fn entry(
-    (key, modifiers): (KeyCode, KeyModifiers),
-    rhs: KeymapRhs,
-    desc: &str,
-) -> makima_lua::KeymapEntry {
-    makima_lua::KeymapEntry {
+fn entry((key, modifiers): (KeyCode, KeyModifiers), rhs: KeymapRhs, desc: &str) -> KeymapEntry {
+    KeymapEntry {
         key,
         modifiers,
         desc: desc.to_owned(),
@@ -50,8 +56,8 @@ fn entry(
     }
 }
 
-fn bind_all(app: &mut App, entries: Vec<makima_lua::KeymapEntry>) {
-    app.keymap_reader = makima_lua::test_support::keymap_reader_with(entries);
+fn bind_all(app: &mut App, entries: Vec<KeymapEntry>) {
+    app.keymap_reader = keymap_reader_with(entries);
 }
 
 fn bind(app: &mut App, key: (KeyCode, KeyModifiers), rhs: KeymapRhs) {
@@ -177,6 +183,7 @@ fn an_editing_action_edits_the_prompt() {
 
 #[test_case(CTRL_G ; "a_ctrl_key")]
 #[test_case(MODE_MOVED_TO ; "an_alt_key")]
+#[test_case(CTRL_TAB ; "ctrl_tab")]
 fn the_mode_toggle_runs_on_any_key_it_moves_to(moved_to: (KeyCode, KeyModifiers)) {
     let mut app = test_app();
     bind(
@@ -286,4 +293,50 @@ fn the_help_window_shows_the_keys_as_they_are_bound() {
     assert!(row_of(PLUGIN_DESC).is_some_and(|row| row.contains(PLUGIN_LABEL)));
     assert!(row_of(COPY_ROW).is_some_and(|row| row.contains(MOVED_LABEL)));
     assert!(row_of(CUT_ROW).is_none(), "a released action has no row");
+}
+
+#[test]
+fn esc_stops_a_turn_whatever_it_is_bound_to() {
+    let mut app = streaming_app();
+    app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
+    app.last_esc = Some(Instant::now());
+    bind(&mut app, ESC, KeymapRhs::Action(BuiltinAction::Help));
+
+    let actions = press(&mut app, ESC);
+
+    assert!(matches!(actions.first(), Some(Action::CancelAgent)));
+    assert!(!app.help_modal.is_open());
+}
+
+#[test]
+fn transcript_hints_follow_a_key_that_moved_after_they_were_drawn() {
+    let mut app = test_app();
+    app.main_chat()
+        .push(DisplayMessage::plan(PLAN_TEXT.into(), PLAN_FILE.into()));
+    app.main_chat()
+        .push(format_child_result_notice(CHILD, PROMPT, &[], None));
+    let before = rendered(&mut app);
+    assert!(
+        before.contains(&format!("{} {EDITOR_HINT}", kb::OPEN_EDITOR.label)),
+        "{before}"
+    );
+    assert!(
+        before.contains(&format!("{} {TASKS_HINT}", kb::TASKS.label)),
+        "{before}"
+    );
+
+    bind_all(
+        &mut app,
+        vec![
+            entry(MOVED_TO, KeymapRhs::Action(BuiltinAction::PlanEditor), ""),
+            entry(MODE_MOVED_TO, KeymapRhs::Action(BuiltinAction::Tasks), ""),
+        ],
+    );
+    let after = rendered(&mut app);
+
+    assert!(
+        after.contains(&format!("{MOVED_LABEL} {EDITOR_HINT}")),
+        "{after}"
+    );
+    assert!(after.contains(&format!("Alt+G {TASKS_HINT}")), "{after}");
 }

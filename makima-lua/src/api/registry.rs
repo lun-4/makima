@@ -204,13 +204,8 @@ impl PluginRegistrations {
             lua,
             commands.into_values().flat_map(CommandEntry::into_keys),
         );
-        let (bindings, _) = self.keymaps.lock_unpoisoned().drain();
-        release_keys(
-            lua,
-            bindings
-                .into_iter()
-                .filter_map(|binding| binding.rhs.into_callback()),
-        );
+        let (keymaps, _) = self.keymaps.lock_unpoisoned().drain();
+        release_keys(lua, keymaps.into_callbacks());
         release_keys(lua, self.timers.lock_unpoisoned().discard_candidate());
         let prompts = std::mem::take(&mut *self.prompts.lock_unpoisoned());
         release_keys(
@@ -279,7 +274,11 @@ impl PluginRegistrations {
             for chord in deletions {
                 old_callbacks.extend(live.del(chord, plugin));
             }
-            for binding in candidate {
+            let (bindings, functions) = candidate.into_parts();
+            for function in functions {
+                old_callbacks.extend(live.define(function));
+            }
+            for binding in bindings {
                 old_callbacks.extend(live.set(binding));
             }
         }
