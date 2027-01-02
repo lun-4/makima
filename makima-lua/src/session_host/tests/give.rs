@@ -66,7 +66,8 @@ fn a_session_that_cannot_be_saved_stays_open() {
         journal.set_title(BROKEN.to_owned());
     });
 
-    assert!(give(&fixture, id, true).is_err());
+    let refusal = give(&fixture, id, true).unwrap_err();
+    assert!(refusal.message.contains(BROKEN), "{}", refusal.message);
 
     fixture.live(id, |_| {});
     broken.fail_writes(None);
