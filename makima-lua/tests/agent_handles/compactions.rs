@@ -106,6 +106,8 @@ const HELD_PROMPT: &str = "held prompt";
 const THIRD_REPLY: &str = "reply after the in-turn compaction";
 
 const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
+/// What `contract_strategies` registers as `compaction_continue`.
+const CONTRACT_CONTINUE: &str = "go on after the contract compaction";
 
 /// Strategies covering the contract: one replacement applies, a caught
 /// second one (malformed or not), a raise after recording and returning
@@ -122,6 +124,7 @@ fn contract_strategies() -> String {
             return {{ {{ role = "user", content = {{ {{ type = "text", text = text }} }} }} }}
         end
         pr_seen = {{}}
+        makima.api.register_prompt_text({{ name = "compaction_continue", text = "{CONTRACT_CONTINUE}" }})
         makima.compaction.register("{ONCE_STRATEGY}", function(agent, ctx, opts)
             local history = assert(agent:history(ctx))
             for _, call in ipairs({{
@@ -242,7 +245,7 @@ fn compaction_strategy_contract_and_handles() {
         let continued =
             request_with_command_diagnostics(&fixture.requests, &command, "continued turn").await;
         assert!(continued.mentions(ONCE_CHECKPOINT));
-        assert!(continued.mentions(CONTINUE_AFTER_COMPACT_PREFIX));
+        assert!(continued.mentions(CONTRACT_CONTINUE));
         assert!(!continued.mentions(BUSY_PROMPT));
         continued
             .reply

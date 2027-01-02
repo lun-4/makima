@@ -128,6 +128,18 @@ local ENVIRONMENT = "\n\nEnvironment:\n- Working directory: {cwd}\n- Platform: {
 
 local MODEL_IDENTITY = "# Model identity\n- Model: {model}\n- Provider: {provider}"
 
+local EMPTY_RESPONSE =
+  "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task."
+
+local OUTPUT_LIMIT = "Your previous response was cut off at the output token limit. Continue from where it stopped."
+
+local INTERRUPT = "The user sent a new message while you were working. Address it and continue."
+
+local LATE_REPORTS =
+  "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]"
+
+local SAVED_OUTPUT = "inspect with read or grep; use bash for long lines"
+
 local function many(name)
   return { name = name, kind = "many" }
 end
@@ -164,3 +176,8 @@ makima.api.register_prompt_template({
 
 makima.api.register_prompt_text({ name = "environment", text = ENVIRONMENT })
 makima.api.register_prompt_text({ name = "model_identity", text = MODEL_IDENTITY })
+makima.api.register_prompt_text({ name = "empty_response", text = EMPTY_RESPONSE })
+makima.api.register_prompt_text({ name = "output_limit", text = OUTPUT_LIMIT })
+makima.api.register_prompt_text({ name = "interrupt", text = INTERRUPT })
+makima.api.register_prompt_text({ name = "late_reports", text = LATE_REPORTS })
+makima.api.register_prompt_text({ name = "saved_output", text = SAVED_OUTPUT })

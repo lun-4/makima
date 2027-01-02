@@ -2037,7 +2037,7 @@ fn assert_task_input(message: &Message, original: &str, interrupted: bool) {
     if interrupted {
         assert!(text.starts_with(USER_INTERRUPT_PREFIX), "{text}");
         assert!(
-            text.ends_with(&format!("\n\n{original}\n</user-interrupt>")),
+            text.ends_with(&format!("\n{original}\n</user-interrupt>")),
             "{text}"
         );
         assert_eq!(message.display_text.as_deref(), Some(original));

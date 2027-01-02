@@ -36,6 +36,7 @@ use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
 use crate::mcp::{MCP_SERVERS_NOT_READY, McpSession};
 use crate::permissions::PermissionManager;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::AnswerRouter;
 use crate::tools::offload::OffloadStore;
 use crate::tools::{
@@ -65,15 +66,11 @@ const MIN_DOLLAR_DECIMALS: i32 = 4;
 const DOLLAR_SIGNIFICANT_DIGITS: i32 = 3;
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
-const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
 const RESEND_TOO_LARGE: &str = "This conversation has too much text to save a new answer in place of the old one. Send a message instead.";
 /// Room for the first message of a new answer in the record of a resend.
 const RESEND_ANSWER_BYTES: usize = 1 << 20;
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
-const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
-const CONTINUE_PROMPT: &str =
-    "Your previous response was cut off at the output token limit. Continue from where it stopped.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -83,8 +80,8 @@ const RECENT_TOOL_WINDOW: usize = 5;
 /// turn, and a model resuming its own cut-off text can wedge the session
 /// (seen with llama.cpp stuck on an unterminated tool call).
 const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
-const INTERRUPT_NOTE: &str =
-    "The user sent a new message while you were working. Address it and continue.";
+const INTERRUPT_OPEN: &str = "<user-interrupt>";
+const INTERRUPT_CLOSE: &str = "</user-interrupt>";
 
 enum TurnProgress {
     Continue,
@@ -126,7 +123,7 @@ pub struct Agent<'h> {
     mailbox: Option<SessionMailbox>,
     timeouts: makima_domain::Timeouts,
     file_tracker: Arc<FileReadTracker>,
-    prompt_slots: Arc<crate::prompt::ResolvedSlots>,
+    prompt_slots: Arc<ResolvedSlots>,
     root_context: Option<Arc<RootContext>>,
     modes: Arc<crate::ModeRegistry>,
     subagent_cancels: Arc<crate::cancel::CancelMap<String>>,
@@ -744,7 +741,7 @@ impl<'h> Agent<'h> {
             "compacting before the turn"
         );
         let mode = if self.repeat_request {
-            CompactionMode::InTurn
+            self.in_turn()
         } else {
             CompactionMode::Standalone
         };
@@ -1021,9 +1018,9 @@ impl<'h> Agent<'h> {
                             if inbox.is_managed_child() && !inbox.has_unsubmitted_instructions() {
                                 self.invalidate_reports();
                                 self.compact_if_pending().await?;
-                                self.history
-                                    .push(Message::user(LATE_REPORTS_NOTE.into()))
-                                    .await?;
+                                if let Some(note) = self.prompt_slots.text(TextId::LateReports) {
+                                    self.history.push(Message::user(note.into())).await?;
+                                }
                             }
                             continue;
                         }
@@ -1290,12 +1287,16 @@ impl<'h> Agent<'h> {
             if stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns
                 && !self.serves_compaction()
+                && let Some(prompt) = self
+                    .prompt_slots
+                    .text(TextId::OutputLimit)
+                    .map(str::to_owned)
             {
                 warn!(
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
-                self.push_unfinished_reply(reply, CONTINUE_PROMPT).await;
+                self.push_unfinished_reply(reply, prompt).await;
                 return Ok(TurnProgress::Continue);
             }
             self.history.push_observation(reply)?;
@@ -1394,8 +1395,8 @@ impl<'h> Agent<'h> {
         }
     }
 
-    async fn push_unfinished_reply(&mut self, reply: Message, prompt: &str) {
-        let prompt = Message::synthetic(prompt.into());
+    async fn push_unfinished_reply(&mut self, reply: Message, prompt: String) {
+        let prompt = Message::synthetic(prompt);
         let mut history = self.history.input_batch().await;
         history.push_unfinished_reply(reply, prompt);
     }
@@ -1410,12 +1411,19 @@ impl<'h> Agent<'h> {
         {
             return Ok(false);
         }
+        let Some(prompt) = self
+            .prompt_slots
+            .text(TextId::EmptyResponse)
+            .map(str::to_owned)
+        else {
+            return Ok(false);
+        };
 
         warn!(
             nudges = nudges + 1,
             "empty response after tool calls, nudging model to continue"
         );
-        self.push_unfinished_reply(Message::empty_marker(), NUDGE_PROMPT)
+        self.push_unfinished_reply(Message::empty_marker(), prompt)
             .await;
         self.event_tx.send(AgentEvent::Nudge)?;
         Ok(true)
@@ -1542,8 +1550,7 @@ impl<'h> Agent<'h> {
             return Ok(false);
         }
         info!(context_size = self.context_size, "auto-compacting");
-        self.do_compact(None, None, None, CompactionMode::InTurn)
-            .await?;
+        self.do_compact(None, None, None, self.in_turn()).await?;
         Ok(true)
     }
 
@@ -1617,6 +1624,15 @@ impl<'h> Agent<'h> {
             }
         }
         Ok(())
+    }
+
+    /// A compaction inside the turn, which goes on with the plugin's text.
+    fn in_turn(&self) -> CompactionMode {
+        CompactionMode::InTurn(
+            self.prompt_slots
+                .text(TextId::CompactionContinue)
+                .map(str::to_owned),
+        )
     }
 
     /// Runs a compaction for this agent and settles it: {op} is the queued
@@ -1746,6 +1762,7 @@ impl<'h> Agent<'h> {
             &mut history,
             &self.event_tx,
             self.mailbox.as_ref(),
+            self.prompt_slots.text(TextId::Interrupt),
             instructions.into_iter().map(|(presentation, input)| {
                 (
                     crate::PresentedInput {
@@ -1836,6 +1853,7 @@ impl<'h> Agent<'h> {
                     &mut history,
                     &self.event_tx,
                     self.mailbox.as_ref(),
+                    self.prompt_slots.text(TextId::Interrupt),
                     inputs.into_iter().map(|input| {
                         (
                             crate::PresentedInput {
@@ -1861,6 +1879,7 @@ impl<'h> Agent<'h> {
                     &mut history,
                     &self.event_tx,
                     self.mailbox.as_ref(),
+                    self.prompt_slots.text(TextId::Interrupt),
                     inputs.into_iter().map(|input| (input, None)),
                     || {
                         self.pending_instruction_request = true;
@@ -1882,7 +1901,7 @@ impl<'h> Agent<'h> {
                 // A compaction cancelled on its own changed nothing: the turn
                 // goes on as it was, without another request for it.
                 if !self
-                    .do_compact(instructions.as_deref(), op, cancel, CompactionMode::InTurn)
+                    .do_compact(instructions.as_deref(), op, cancel, self.in_turn())
                     .await?
                 {
                     return Ok(false);
@@ -1903,10 +1922,19 @@ fn append_mcp_notice(message: &mut Message, count: usize) {
     message.content.push(ContentBlock::Text { text: notice });
 }
 
+/// {message} in its interrupt tags, after the plugin's {note} when there is one.
+fn wrap_interrupt(note: Option<&str>, message: &str) -> String {
+    match note {
+        Some(note) => format!("{INTERRUPT_OPEN}\n{note}\n\n{message}\n{INTERRUPT_CLOSE}"),
+        None => format!("{INTERRUPT_OPEN}\n{message}\n{INTERRUPT_CLOSE}"),
+    }
+}
+
 fn consume_presented_inputs(
     history: &mut HistoryBatch<'_>,
     event_tx: &EventSender,
     mailbox: Option<&SessionMailbox>,
+    interrupt: Option<&str>,
     inputs: impl IntoIterator<Item = (crate::PresentedInput, Option<(TurnId, MakimaId)>)>,
     mut consumed: impl FnMut(),
 ) -> Result<(), AgentError> {
@@ -1926,10 +1954,7 @@ fn consume_presented_inputs(
         if let Some(mailbox) = mailbox {
             messages.extend(mailbox.drain());
         }
-        let wrapped = format!(
-            "<user-interrupt>\n{INTERRUPT_NOTE}\n\n{}\n</user-interrupt>",
-            input.message
-        );
+        let wrapped = wrap_interrupt(interrupt, &input.message);
         messages.push(Message {
             display_text: Some(if input.message.is_empty() && !input.images.is_empty() {
                 IMAGE_PLACEHOLDER.into()

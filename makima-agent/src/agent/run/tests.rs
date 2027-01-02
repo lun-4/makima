@@ -32,6 +32,10 @@ use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
 use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
+use crate::prompt::test_support::{
+    COMPACTION_CONTINUE_TEXT, HOST_TEXTS, INTERRUPT_TEXT, LATE_REPORTS_TEXT, OUTPUT_LIMIT_TEXT,
+    with_test_texts,
+};
 use crate::prompt::{ResolvedSlots, SlotEntry, TextId};
 use crate::session::AnswerRouter;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
@@ -776,9 +780,10 @@ fn late_report_at_turn_budget_keeps_done_reason() {
 /// A subagent's single report is its last answer, so late child reports
 /// invalidate earlier captures and ask for the complete answer again.
 /// Roots consume them without restating.
-#[test_case(true; "managed_child_restates")]
-#[test_case(false; "root_does_not_restate")]
-fn late_reports_after_final_answer(managed_child: bool) {
+#[test_case(true, true; "managed_child_restates")]
+#[test_case(true, false; "managed_child_without_its_text_gets_no_note")]
+#[test_case(false, true; "root_does_not_restate")]
+fn late_reports_after_final_answer(managed_child: bool, with_text: bool) {
     smol::block_on(async {
         let capture = Arc::new(Mutex::new(Some(serde_json::json!({"stale": true}))));
         let invalidations = Arc::new(Mutex::new(0));
@@ -796,6 +801,9 @@ fn late_reports_after_final_answer(managed_child: bool) {
             .with_instruction_consumed_callback(Arc::new(move || {
                 *called.lock().unwrap() += 1;
             }));
+        if !with_text {
+            agent.prompt_slots = texts_without(TextId::LateReports);
+        }
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         let requests = sent_messages(&requests);
@@ -805,7 +813,10 @@ fn late_reports_after_final_answer(managed_child: bool) {
             .filter_map(Message::first_text_content)
             .collect();
         assert!(texts.contains(&LATE_REPORT));
-        assert_eq!(texts.contains(&LATE_REPORTS_NOTE), managed_child);
+        assert_eq!(
+            texts.contains(&LATE_REPORTS_TEXT),
+            managed_child && with_text
+        );
         assert_eq!(*invalidations.lock().unwrap(), usize::from(managed_child));
         assert_eq!(capture.lock().unwrap().is_none(), managed_child);
     });
@@ -1418,7 +1429,7 @@ fn test_params(provider: Arc<dyn Provider>) -> AgentParams {
         mailbox: None,
         timeouts: makima_domain::Timeouts::default(),
         file_tracker: FileReadTracker::fresh(),
-        prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
+        prompt_slots: Arc::new(with_test_texts()),
         root_context: None,
         modes: crate::ModeRegistry::builtin().into(),
         subagent_cancels: Arc::new(crate::cancel::CancelMap::new()),
@@ -2475,7 +2486,9 @@ fn truncated_reply_is_continued_by_a_user_message() {
         let last = captured[1].last().unwrap();
         assert!(matches!(last.role, Role::User));
         assert!(last.is_synthetic());
-        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CONTINUE_PROMPT));
+        assert!(
+            matches!(&last.content[0], ContentBlock::Text { text } if text == OUTPUT_LIMIT_TEXT)
+        );
     });
 }
 
@@ -2647,7 +2660,7 @@ fn do_compact_appends_post_instructions_to_continue_message() {
         ScriptedStrategy::install(&agent.registry);
         agent.config.post_compaction_instructions = Some(POST.into());
         agent
-            .do_compact(None, None, None, CompactionMode::InTurn)
+            .do_compact(None, None, None, agent.in_turn())
             .await
             .unwrap();
         drop(agent);
@@ -2665,7 +2678,6 @@ const POST_COMPACTION: &str = "post compaction instructions";
 const NEXT_INPUT: &str = "next input";
 const RESTATE: &str = "restate the answer";
 const COMPACTION_RAISED: &str = "strategy gave up";
-const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
 /// Over the threshold of `compacting_model` as message bytes on their own.
 const OVER_THRESHOLD_CHARS: usize = 76_000;
 /// Under that threshold alone, over it with as much system prompt.
@@ -3027,7 +3039,7 @@ fn continued_turn_compacts_in_turn(continuation: Continuation, appended: &str) {
         let continued = texts(&requests[1]);
         assert_eq!(continued.len(), 3);
         assert_eq!(continued[0], SCRIPTED_CHECKPOINT);
-        assert!(continued[1].starts_with(CONTINUE_AFTER_COMPACT_PREFIX));
+        assert!(continued[1].starts_with(COMPACTION_CONTINUE_TEXT));
         assert!(continued[2].contains(appended));
     });
 }
@@ -3783,6 +3795,84 @@ fn nudge_behavior(responses: Vec<StreamResponse>, expected_turns: u32, expected_
             history.as_slice()
         );
     });
+}
+
+/// [`HOST_TEXTS`] but the text of {missing}, as when no plugin gives it.
+fn texts_without(missing: TextId) -> Arc<ResolvedSlots> {
+    let mut slots = ResolvedSlots::default();
+    for (id, text) in HOST_TEXTS.into_iter().filter(|(id, _)| *id != missing) {
+        slots.set_text(id, Arc::from(text));
+    }
+    Arc::new(slots)
+}
+
+/// Without its text the host neither nudges nor asks to go on: the turn
+/// ends as when those chances are spent.
+#[test_case(
+    TextId::EmptyResponse,
+    vec![tool_call_response("glob", "t1"), empty_response()],
+    2
+    ; "no_nudge_without_its_text"
+)]
+#[test_case(
+    TextId::OutputLimit,
+    vec![text_response(StopReason::MaxTokens)],
+    1
+    ; "no_continuation_without_its_text"
+)]
+fn recovery_needs_its_text(
+    missing: TextId,
+    responses: Vec<StreamResponse>,
+    expected_requests: usize,
+) {
+    smol::block_on(async {
+        let provider = MockProvider::replying(responses);
+        let requests = provider.requests.clone();
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(provider, &mut history);
+        agent.prompt_slots = texts_without(missing);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(requests.len(), expected_requests);
+        assert!(!has_event(&drain_events(&event_rx), |e| matches!(
+            e,
+            AgentEvent::Nudge
+        )));
+        assert!(
+            history
+                .as_slice()
+                .iter()
+                .all(|message| !message.is_synthetic())
+        );
+    });
+}
+
+const INTERRUPT_MESSAGE: &str = "stop and fix the test";
+const WRAPPED_WITH_NOTE: &str = "<user-interrupt>\nThe user sent a new message while you were working. Address it and continue.\n\nstop and fix the test\n</user-interrupt>";
+const WRAPPED_BARE: &str = "<user-interrupt>\nstop and fix the test\n</user-interrupt>";
+
+#[test_case(Some(INTERRUPT_TEXT), WRAPPED_WITH_NOTE ; "with_note")]
+#[test_case(None, WRAPPED_BARE ; "without_note")]
+fn interrupt_is_wrapped_with_the_plugin_note(note: Option<&str>, expected: &str) {
+    assert_eq!(wrap_interrupt(note, INTERRUPT_MESSAGE), expected);
+}
+
+#[test_case(true, Some(COMPACTION_CONTINUE_TEXT) ; "with_text")]
+#[test_case(false, None ; "without_text")]
+fn in_turn_compaction_carries_the_plugin_text(with_text: bool, expected: Option<&str>) {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
+    if !with_text {
+        agent.prompt_slots = texts_without(TextId::CompactionContinue);
+    }
+    assert_eq!(
+        agent.in_turn(),
+        CompactionMode::InTurn(expected.map(String::from))
+    );
 }
 
 /// Pins the regression where a stale nudge counter made a follow-up
@@ -4622,7 +4712,7 @@ fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
         assert!(
             go_on
                 .first_text_content()
-                .is_some_and(|text| text.starts_with(CONTINUE_AFTER_COMPACT_PREFIX))
+                .is_some_and(|text| text.starts_with(COMPACTION_CONTINUE_TEXT))
         );
         assert_eq!(rest, unanswered);
         assert_eq!(

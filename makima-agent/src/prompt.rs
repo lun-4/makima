@@ -44,6 +44,22 @@ pub enum TextId {
     Environment,
     /// After the system prompt of each request: `{model}`, `{provider}`.
     ModelIdentity,
+    /// After a reply without text that followed tool results. No variables.
+    EmptyResponse,
+    /// After a reply that the output token limit cut off. No variables.
+    OutputLimit,
+    /// Inside `<user-interrupt>`, before a message the user sent while the
+    /// agent worked. No variables.
+    Interrupt,
+    /// Before the reports of work that finished after the agent's last
+    /// answer. No variables.
+    LateReports,
+    /// In the footer of a tool output that was cut, after the path where the
+    /// whole output was saved. No variables.
+    SavedOutput,
+    /// After the history a compaction inside a turn installed, before the
+    /// user's `post_compaction_instructions`. No variables.
+    CompactionContinue,
 }
 
 impl TextId {
@@ -338,6 +354,23 @@ pub(crate) mod test_support {
     pub(crate) const TEST_TEMPLATE: &str = "system";
     pub(crate) const TEST_PLUGIN: &str = "prompts";
     const MODEL_IDENTITY_TEXT: &str = "# Model identity\n- Model: {model}\n- Provider: {provider}";
+    pub(crate) const EMPTY_RESPONSE_TEXT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+    pub(crate) const OUTPUT_LIMIT_TEXT: &str = "Your previous response was cut off at the output token limit. Continue from where it stopped.";
+    pub(crate) const INTERRUPT_TEXT: &str =
+        "The user sent a new message while you were working. Address it and continue.";
+    pub(crate) const LATE_REPORTS_TEXT: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
+    pub(crate) const SAVED_OUTPUT_TEXT: &str = "inspect with read or grep; use bash for long lines";
+    pub(crate) const COMPACTION_CONTINUE_TEXT: &str = "Continue with the next step; do not stop just because the turn ended, and only ask for clarification if you are genuinely blocked. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+    /// The texts that the host sends at moments of its own, as the bundled
+    /// plugins word them.
+    pub(crate) const HOST_TEXTS: [(TextId, &str); 6] = [
+        (TextId::EmptyResponse, EMPTY_RESPONSE_TEXT),
+        (TextId::OutputLimit, OUTPUT_LIMIT_TEXT),
+        (TextId::Interrupt, INTERRUPT_TEXT),
+        (TextId::LateReports, LATE_REPORTS_TEXT),
+        (TextId::SavedOutput, SAVED_OUTPUT_TEXT),
+        (TextId::CompactionContinue, COMPACTION_CONTINUE_TEXT),
+    ];
     const TEXT: &str = "{{identity}}\n\n# Tone\n{{tone}}\n\n# Tools\n{{tool_usage}}\n\nMost efficient tools: {{efficient_tools}}.\n\n# Conventions\n{{conventions}}\n{{instructions}}\n\n{{after_instructions}}";
 
     fn slot(name: &str, kind: SlotKind, default: Option<&str>) -> TemplateSlot {
@@ -370,12 +403,26 @@ pub(crate) mod test_support {
         }
     }
 
-    /// {with_test_template}, and the model identity as the bundled plugin
-    /// words it.
+    /// {with_test_template}, and the model identity and [`HOST_TEXTS`] as
+    /// the bundled plugins word them.
     pub(crate) fn with_test_prompts() -> ResolvedSlots {
         let mut slots = with_test_template();
         slots.set_text(TextId::ModelIdentity, Arc::from(MODEL_IDENTITY_TEXT));
+        set_host_texts(&mut slots);
         slots
+    }
+
+    /// No template, only [`HOST_TEXTS`].
+    pub(crate) fn with_test_texts() -> ResolvedSlots {
+        let mut slots = ResolvedSlots::default();
+        set_host_texts(&mut slots);
+        slots
+    }
+
+    fn set_host_texts(slots: &mut ResolvedSlots) {
+        for (id, text) in HOST_TEXTS {
+            slots.set_text(id, Arc::from(text));
+        }
     }
 
     /// Slots with {TEST_TEMPLATE} as the default template.

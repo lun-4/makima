@@ -2,6 +2,8 @@ mod acp;
 mod host;
 #[cfg(test)]
 mod prompt_fixtures;
+#[cfg(test)]
+mod prompt_texts;
 mod stack;
 pub mod stats;
 mod storage;

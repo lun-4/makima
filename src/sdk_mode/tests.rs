@@ -10,8 +10,10 @@ use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus, AgentActorHandle};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
+use makima_agent::agent::PromptSlotSource;
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
 use makima_agent::memory::LONG_SESSION_BYTES;
+use makima_agent::prompt::{ResolvedSlots, TextId};
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
 use makima_agent::session::options::{
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner,
@@ -1407,6 +1409,8 @@ impl Provider for CutOffProvider {
     }
 }
 
+const CONTINUE_CUT_OFF_REPLY: &str = "go on";
+
 /// The cap that stops the continuation of a cut off reply is the result, not
 /// the reply, which the assistant event already carried.
 #[test]
@@ -1415,6 +1419,13 @@ fn spending_cap_is_the_result_of_a_cut_off_reply() {
     let mut params = idle_params();
     params.model.pricing.input = SPENDING_CAP;
     params.config.max_budget_usd = Some(SPENDING_CAP);
+    params.prompt_slots = PromptSlotSource::new(|| {
+        let (sender, receiver) = flume::bounded(1);
+        let mut slots = ResolvedSlots::default();
+        slots.set_text(TextId::OutputLimit, Arc::from(CONTINUE_CUT_OFF_REPLY));
+        sender.send(slots).unwrap();
+        receiver
+    });
     let session = sdk_session(
         params,
         Arc::new(CutOffProvider { entered }),

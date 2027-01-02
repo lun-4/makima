@@ -62,6 +62,7 @@ use crate::mcp::{
 };
 use crate::paths;
 use crate::permissions::PermissionManager;
+use crate::prompt::{ResolvedSlots, TextId};
 use crate::session::AnswerRouter;
 use crate::{AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, TurnId};
 use makima_config::ToolOutputLines;
@@ -610,7 +611,7 @@ pub struct ToolContext {
     pub permissions: Arc<PermissionManager>,
     pub timeouts: makima_domain::Timeouts,
     pub file_tracker: Arc<FileReadTracker>,
-    pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
+    pub prompt_slots: Arc<ResolvedSlots>,
     pub root_context: Option<Arc<RootContext>>,
     pub modes: Arc<crate::ModeRegistry>,
     pub opts: ModelSettings,
@@ -647,6 +648,12 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// How to look into an output that was saved because it was too long, as
+    /// a plugin words it.
+    pub fn saved_output_advice(&self) -> Option<&str> {
+        self.prompt_slots.text(TextId::SavedOutput)
+    }
+
     /// What {call}, made from this context, runs in.
     pub fn for_child(&self, call: Arc<CallScope>) -> Self {
         Self {
@@ -845,7 +852,7 @@ fn modelless_ctx(
         permissions,
         timeouts: makima_domain::Timeouts::default(),
         file_tracker: Arc::new(FileReadTracker::new()),
-        prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
+        prompt_slots: Arc::new(ResolvedSlots::default()),
         root_context: None,
         modes,
         opts: ModelSettings::default(),

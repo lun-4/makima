@@ -949,7 +949,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
         assert!(matches!(tail[2].role, Role::User));
         let steering = tail[2].first_text_content().unwrap();
         assert!(steering.starts_with(USER_INTERRUPT_PREFIX), "{steering}");
-        assert!(steering.ends_with(&format!("\n\n{STEERING}\n</user-interrupt>")));
+        assert!(steering.ends_with(&format!("\n{STEERING}\n</user-interrupt>")));
         assert_eq!(tail[2].display_text.as_deref(), Some(STEERING));
         assert_eq!(
             request

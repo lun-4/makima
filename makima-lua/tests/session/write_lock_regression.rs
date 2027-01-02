@@ -1519,7 +1519,7 @@ fn mcp_offload_readable_by_lua_read() {
     let mcp = dispatch(&ctx, "m1", MCP_TOOL_WIRE, json!({}));
     let footer = mcp.output.as_text();
     let (_, rest) = footer.split_once("saved to ").expect("offload footer");
-    let path = rest.split_once(';').unwrap().0;
+    let path = rest.split([';', ',', ']']).next().unwrap();
 
     let read = dispatch(
         &ctx,

@@ -333,7 +333,12 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
                 (left, right) => left.or(right),
             };
             *text = opts
-                .apply(mem::take(text), ctx.offload.clone(), Some(cancel))
+                .apply(
+                    mem::take(text),
+                    ctx.offload.clone(),
+                    ctx.saved_output_advice(),
+                    Some(cancel),
+                )
                 .await;
         }
     }
@@ -350,7 +355,14 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
             lines_clipped: false,
             limits: OutputLimits::from_config(&ctx.config),
         };
-        let limited = opts.apply(text, Some(store), Some(&ctx.cancel)).await;
+        let limited = opts
+            .apply(
+                text,
+                Some(store),
+                ctx.saved_output_advice(),
+                Some(&ctx.cancel),
+            )
+            .await;
         done.output = ToolOutput::Plain(limited.into());
     }
     if let Some(path) = ctx.mode.plan_path().filter(|path| done.wrote_to(path))

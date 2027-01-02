@@ -918,8 +918,7 @@ makima.api.register_tool({{
         .lines()
         .find(|line| line.starts_with(OFFLOAD_FOOTER_PREFIX))
         .and_then(|line| line.split_once(OFFLOAD_SAVED_TO))
-        .and_then(|(_, rest)| rest.split_once(';'))
-        .map(|(path, _)| path.trim_end_matches(','))
+        .and_then(|(_, rest)| rest.split([';', ',', ']']).next())
         .unwrap_or_else(|| panic!("no saved artifact path in: {output}"));
 
     let observed = within(run_as(
