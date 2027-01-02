@@ -262,6 +262,14 @@ makima.setup({
 | `rtk_path` | string | `"rtk"` | - | Executable used for `agent.rtk` command rewrites. |
 | `timeout_secs` | integer | `120` | 5 | Kill the command after this many seconds of execution. Approval time is excluded. A call's `timeout` param overrides it. |
 
+### `plugins.checks`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `command` | string | - | - | Shell command to run in the working directory after the agent changes a file there. A nonzero exit code is a failure. Unset: no checks. |
+| `extensions` | string | `""` | - | Run it only after changes to files with one of these extensions, separated by commas, like `rs,toml`. Empty: any file. |
+| `timeout_secs` | integer | `300` | 1 | Stop the command after this many seconds. A check that was stopped says nothing. |
+
 ### `plugins.code_execution`
 
 | Field | Type | Default | Min | Description |
