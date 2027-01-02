@@ -696,6 +696,9 @@ pub enum Item {
         text: String,
         is_error: bool,
     },
+    SystemNote {
+        text: String,
+    },
     Tool {
         call: String,
         name: String,
