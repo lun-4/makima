@@ -319,6 +319,9 @@ pub enum LineBreaks {
     Bitmap {
         line_starts: Vec<u64>,
         word_wraps: Vec<u64>,
+        /// The rows that open with more than one bar of code, those of documents in code
+        /// blocks, and how many. In ascending order.
+        code_bars: Vec<(u32, u16)>,
     },
 }
 
@@ -349,6 +352,7 @@ impl LineBreaks {
         Self::Bitmap {
             line_starts,
             word_wraps: Vec::new(),
+            code_bars: Vec::new(),
         }
     }
 
@@ -358,9 +362,17 @@ impl LineBreaks {
         }
         let mut line_starts = Vec::new();
         let mut word_wraps = Vec::new();
+        let mut code_bars = Vec::new();
         let mut row = 0;
-        let quote_bar = theme::current().quote_bar();
+        let (quote_bar, code_gutter) = {
+            let theme = theme::current();
+            (theme.quote_bar(), theme.code_gutter)
+        };
         for line in lines {
+            let bars = leading_code_bars(line, quote_bar, code_gutter);
+            if bars > 1 {
+                code_bars.push((row, bars));
+            }
             // Continuation rows belong to the line above, so they do not start
             // one. They are still walked at their real height: a stale segment
             // holds rows wrapped for a wider terminal, and counting one row
@@ -380,6 +392,18 @@ impl LineBreaks {
         Self::Bitmap {
             line_starts,
             word_wraps,
+            code_bars,
+        }
+    }
+
+    /// How many bars of code the row can open with. Only the drawn spans tell those of
+    /// code apart from code that starts with the same character in the same colour.
+    fn code_bars(&self, row: u32) -> u16 {
+        match self {
+            Self::Bitmap { code_bars, .. } => code_bars
+                .binary_search_by_key(&row, |&(start, _)| start)
+                .map_or(1, |found| code_bars[found].1),
+            Self::EveryRow => 1,
         }
     }
 
@@ -396,6 +420,27 @@ impl LineBreaks {
             Self::Bitmap { word_wraps, .. } => get_bit(word_wraps, row),
         }
     }
+}
+
+/// The bars of code that `line` opens with, behind the bars and blanks of quotes. A span of
+/// them holds nothing else.
+fn leading_code_bars(line: &Line<'_>, quote_bar: Style, code_gutter: Style) -> u16 {
+    let mut bars = 0;
+    for span in &line.spans {
+        if span.style == quote_bar {
+            continue;
+        }
+        let is_bars = span
+            .content
+            .chars()
+            .all(|c| c == ' ' || CODE_BAR_WRAP.starts_with(c));
+        if span.style != code_gutter || !is_bars {
+            break;
+        }
+        let count = span.content.matches(CODE_BAR_WRAP).count();
+        bars += u16::try_from(count).unwrap_or(u16::MAX);
+    }
+    bars
 }
 
 /// In a list, the indentation comes before the bar and is styled as part of it.
@@ -508,7 +553,7 @@ fn is_code_bar(cell: &Cell, symbol: &str, bar: Style) -> bool {
 
 /// The bars of quotes, code and nested documents in front of the text of a row, and
 /// whether one of code is among them. Those of code count only where the row is copied
-/// from its start.
+/// from its start, and at most `max_code_bars` of them, as code can start with a bar too.
 ///
 /// The bar of code takes a blank after it where a line starts, `CODE_BAR`, and none
 /// where it goes on, `CODE_BAR_WRAP`: a blank there is the code's own. The blanks beside
@@ -519,6 +564,7 @@ fn bar_columns(
     columns: RangeInclusive<u16>,
     opens_row: bool,
     is_new_line: bool,
+    max_code_bars: u16,
 ) -> (u16, bool) {
     let (quote_bar, code_bar) = {
         let theme = theme::current();
@@ -526,13 +572,16 @@ fn bar_columns(
     };
     let (start, end) = columns.into_inner();
     let mut col = start;
-    let mut has_code = false;
+    let mut code_bars = 0;
     while col <= end {
         let cell = &buf[(col, row)];
         if is_quote_bar(cell, quote_bar) {
             col += 1;
-        } else if opens_row && is_code_bar(cell, CODE_BAR_WRAP, code_bar) {
-            has_code = true;
+        } else if opens_row
+            && code_bars < max_code_bars
+            && is_code_bar(cell, CODE_BAR_WRAP, code_bar)
+        {
+            code_bars += 1;
             col += 1;
             let blank = &CODE_BAR[CODE_BAR_WRAP.len()..];
             if is_new_line && col <= end && is_code_bar(&buf[(col, row)], blank, code_bar) {
@@ -542,7 +591,7 @@ fn bar_columns(
             break;
         }
     }
-    (col - start, has_code)
+    (col - start, code_bars > 0)
 }
 
 /// What [`append_rows`] hands to itself when one block of text is copied in
@@ -580,8 +629,15 @@ pub(crate) fn append_rows(
 
         let (mut col_start, col_end) = col_range(ss, area.x, right, row);
         let opens_row = col_start == area.x;
-        let (bars, has_code_bar) =
-            bar_columns(buf, row, col_start..=col_end, opens_row, is_new_line);
+        let max_code_bars = breaks.code_bars(rel_row);
+        let (bars, has_code_bar) = bar_columns(
+            buf,
+            row,
+            col_start..=col_end,
+            opens_row,
+            is_new_line,
+            max_code_bars,
+        );
         col_start += bars;
         let line_start = out.len();
         // Wide chars (CJK, emoji) leave continuation cells with " "; skip them.

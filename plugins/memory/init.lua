@@ -178,12 +178,14 @@ makima.api.register_tool({
     return table.concat(parts, " ")
   end,
 
-  -- Only a note is drawn as its file; errors, lists and the like stay as written.
+  -- Only a note is drawn as its file; errors, lists, notes read by tag and the
+  -- like stay as written.
   restore = function(input, output, is_error, ctx)
-    if not is_error and input.path then
+    local by_tag = input.tags ~= nil and input.tags ~= "" and (type(input.tags) ~= "table" or #input.tags > 0)
+    if not is_error and type(input.path) == "string" and input.path ~= "" then
       if input.command == "write" and input.content then
         return render_content(input.content, input.path, ctx)
-      elseif input.command == "read" then
+      elseif input.command == "read" and not by_tag then
         return render_content(output, input.path, ctx)
       end
     end

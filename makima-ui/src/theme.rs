@@ -1403,6 +1403,7 @@ cyan = "#8be9fd"
 "diff.delta" = { fg = "yellow" }
 "markup.link.text" = { fg = "cyan" }
 "markup.bold" = { fg = "red", modifiers = ["bold"] }
+"markup.heading" = { fg = "red", modifiers = ["bold"] }
 "markup.raw" = { fg = "foreground" }
 "punctuation" = { fg = "foreground" }
 [palette]
@@ -1476,6 +1477,7 @@ inline_code = { fg = "yellow" }
 
     #[test_case("a `b` c\n", FontStyle::empty(); "in_text")]
     #[test_case("**a `b` c**\n", FontStyle::BOLD; "in_bold")]
+    #[test_case("# a `b` c\n", FontStyle::BOLD; "in_a_heading")]
     fn markdown_inline_code_takes_the_inline_code_colour(line: &str, font: FontStyle) {
         let theme = Theme::from_toml(SCOPED_TOML).unwrap();
         let (text, fonts) = drawn_in(&theme, "markdown", line, YELLOW);

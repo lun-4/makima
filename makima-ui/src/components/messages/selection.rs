@@ -374,10 +374,11 @@ mod tests {
     use makima_config::UiConfig;
     use makima_lua::LuaPort;
     use makima_lua::test_support::EventHandleTestExt;
+    use makima_markdown::render::CODE_BAR;
     use makima_providers::{ImageMediaType, ImageSource};
     use ratatui::layout::Rect;
     use ratatui::style::Style;
-    use ratatui::text::Line;
+    use ratatui::text::{Line, Span};
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -436,6 +437,20 @@ mod tests {
         let style = Style::default();
         let lines = text_to_lines(text, "", style, style, WIDTH, None);
         assert_eq!(copy_whole_segment(lines, WIDTH), expected);
+    }
+
+    /// In some themes the gutter has the colour of the code, so only the spans tell a
+    /// drawing in the code apart from the bar.
+    #[test]
+    fn code_that_starts_with_a_bar_keeps_it() {
+        const CODE: &str = "│   └── a";
+        let _guard = theme::theme_test_guard();
+        let gutter = theme::current().code_gutter;
+        let line = Line::from(vec![
+            Span::styled(CODE_BAR, gutter),
+            Span::styled(CODE, gutter),
+        ]);
+        assert_eq!(copy_whole_segment(vec![line], 40), CODE);
     }
 
     /// A resize leaves segments off screen wrapped for the old width.

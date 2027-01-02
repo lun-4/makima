@@ -656,6 +656,8 @@ for _, c in ipairs({
   { name = "read", input = { command = "read", path = "notes.md" }, want = 1 },
   { name = "error", input = { command = "read", path = "notes.md" }, is_error = true, want = 0 },
   { name = "list", input = { command = "list" }, want = 0 },
+  { name = "read_by_tag", input = { command = "read", path = "", tags = { "a" } }, want = 0 },
+  { name = "read_by_tag_with_a_path", input = { command = "read", path = "notes.md", tags = { "a" } }, want = 0 },
   { name = "delete", input = { command = "delete", path = "notes.md" }, want = 0 },
 }) do
   case("restore_draws_markdown_of_" .. c.name, function()

@@ -356,7 +356,16 @@ function ToolView:visible_count()
   if self.expanded then
     return #self.all_lines
   end
-  return self.ring_count + (self.skipped == 1 and 1 or 0)
+  return self.ring_count + (self:single_hidden_line() and 1 or 0)
+end
+
+-- The one hidden line, if the view kept it. Lines past the expansion cap, or
+-- omitted from the source, are not kept, and a notice tells of them instead.
+function ToolView:single_hidden_line()
+  if self.skipped ~= 1 then
+    return nil
+  end
+  return self.all_lines[self.keep == "tail" and 1 or self.ring_count + 1]
 end
 
 function ToolView:toggle()
@@ -380,8 +389,8 @@ function ToolView:flush()
     end
   else
     local hidden = self.skipped
-    local notice = hidden >= 2 and { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
-      or hidden == 1 and self.all_lines[self.keep == "tail" and 1 or self.ring_count + 1]
+    local notice = hidden > 0
+        and (hidden == 1 and self:single_hidden_line() or { { "... (" .. hidden .. " lines) (click to expand)", "dim" } })
       or nil
 
     if self.keep == "tail" and notice then

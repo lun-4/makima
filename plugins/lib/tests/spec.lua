@@ -1450,6 +1450,18 @@ case("set_markdown_renders_only_the_lines_it_keeps", function()
   eq(buf.lines[#buf.lines][1][1], "2 lines omitted")
 end)
 
+case("set_markdown_tells_of_one_omitted_line", function()
+  local buf = mock_buf()
+  local view
+  with_markdown(function(run_tasks)
+    view = ToolView.new(buf, { max_lines = 10, max_expand_lines = 2, keep = "head" })
+    view:set_markdown("a\nb\nc")
+    run_tasks()
+  end)
+  eq(buf.lines[#buf.lines][1][1], "... (1 lines) (click to expand)")
+  eq(view:visible_count(), 1, "the notice is no content row")
+end)
+
 for _, c in ipairs({
   { "/skills/review/SKILL.md", 1 },
   { "notes.MARKDOWN", 1 },
