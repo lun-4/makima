@@ -4736,7 +4736,7 @@ fn a_set_model_request_is_remembered() {
         .expect("the control request is answered");
     assert_eq!(response["response"]["subtype"], "success");
     drop(user_tx);
-    end_session(session, async { Ok(()) }).unwrap();
+    end_session(session, async { Ok(()) }, &StopRequest::default()).unwrap();
     assert_eq!(
         makima_storage::model::stored_recents(&storage)
             .unwrap()
