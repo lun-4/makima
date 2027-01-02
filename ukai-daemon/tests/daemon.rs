@@ -206,6 +206,7 @@ impl Machine {
             token,
             client: CLIENT.to_owned(),
             ignores_pushes: false,
+            replaces: None,
         };
         Client::connect_with(port, &hello).unwrap()
     }
@@ -257,6 +258,7 @@ fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &
         token: token.map_or(file.token, str::to_owned),
         client: CLIENT.to_owned(),
         ignores_pushes: true,
+        replaces: None,
     };
     let refused = Client::connect_with(file.port, &hello).err().unwrap();
     assert_eq!(refused.to_string(), refusal.to_string());
@@ -1414,6 +1416,7 @@ fn hello_with(token: &str) -> Hello {
         token: token.to_owned(),
         client: "phone".to_owned(),
         ignores_pushes: true,
+        replaces: None,
     }
 }
 

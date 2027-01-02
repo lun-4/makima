@@ -92,9 +92,12 @@ pub enum Command {
     Nodes,
     /// Print an address that opens the web client in a browser of this machine; it works once
     Web {
-        /// End every browser session of this machine instead
-        #[arg(long)]
-        log_out: bool,
+        /// End every browser session of this machine instead, or only the one of LOGIN
+        #[arg(long, value_name = "LOGIN", num_args = 0..=1)]
+        log_out: Option<Option<String>>,
+        /// List the browsers of this machine that are logged in, with their LOGIN
+        #[arg(long, conflicts_with_all = ["log_out", "export"])]
+        logins: bool,
         /// Write the web client's files to a folder, to put on a web server for your phone
         #[arg(long, value_name = "DIR", conflicts_with = "log_out")]
         export: Option<PathBuf>,
