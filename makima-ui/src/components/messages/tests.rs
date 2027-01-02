@@ -3727,3 +3727,25 @@ fn intent_tokens_show_as_their_plugins_draw_them() {
     let texts = panel.search_texts();
     assert!(texts.iter().any(|(_, text)| text.ends_with(SHOWN_PLAIN)));
 }
+
+/// Only what a plugin draws makes a copy take the whole message: a token that nobody draws, as
+/// in code, leaves the copy to what was selected.
+#[test]
+fn a_message_of_the_user_with_a_token_nobody_draws_copies_what_is_selected() {
+    let mut panel = Shown::of(MessagesPanel::new(
+        UiConfig {
+            copy_markdown: true,
+            ..UiConfig::default()
+        },
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    ));
+    panel.add(Item::User {
+        text: "first line\nsecond Vec<std::string::String> line".into(),
+        pictures: 0,
+        references: Vec::new(),
+    });
+    render(&mut panel, 80, 4);
+    let copied = line_text(&panel, 0);
+    assert!(copied.ends_with("first line"), "{copied}");
+}

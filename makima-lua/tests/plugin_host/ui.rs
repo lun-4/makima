@@ -474,8 +474,9 @@ fn label_policies_reply_per_label_and_announce_each_change() {
 }
 
 /// A renderer draws the tokens of its prefix. Without one, or when it fails, a token has no look.
-/// One that runs too long is cut off, and one that breaks the line fails. A failed load leaves none behind, and unloading the plugin
-/// that drew a prefix gives it back to the one before. Each change is announced.
+/// One that runs too long is cut off, and one that breaks the line fails. A failed load leaves
+/// none behind, and unloading the plugin that drew a prefix gives it back to the one before. Each
+/// change is announced.
 #[test]
 fn reference_renderers_draw_their_tokens_and_announce_each_change() {
     use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};

@@ -7,13 +7,11 @@ use super::{
     DisplayMessage, IMAGE_PLACEHOLDER, is_image_only, message_prefix, message_style,
     visible_message_text,
 };
-use crate::components::DisplayRole;
 use crate::components::scrollbar::saturating_u16;
 use crate::markdown::{render_message, shares_line_with_prefix};
 use crate::selection::{self, DocPos, LineBreaks, ScreenSelection, Selection};
 use crate::wrap::total_rows;
 
-use makima_lua::intent_tokens;
 use makima_markdown::{Position, Selection as MarkdownSelection, starts_with_text};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -244,9 +242,9 @@ impl Selected<'_> {
             return Some(image);
         }
         let text = visible_message_text(message);
-        // Its intent tokens are drawn in columns that the Markdown of the text does not have, so any
-        // part of it stands for all of it, with the text that stands in for each token.
-        if message.role == DisplayRole::User && intent_tokens(text).next().is_some() {
+        // Plugins draw its intent tokens in columns that the text does not have, so any part of
+        // it stands for all of it, with the text that stands in for each token.
+        if !message.references.is_empty() {
             let text = makima_client::plain(text, &message.references);
             return Some(SelectedMessage::whole(prefix, text, segment.layout_width));
         }

@@ -5,6 +5,7 @@
 //! else the token itself, take the place of its stand-in, in the style of what surrounds it. Lines
 //! wrap after that, so the spans need not be as wide as the token.
 
+use std::collections::BTreeSet;
 use std::mem;
 use std::ops::Range;
 
@@ -17,7 +18,8 @@ use super::mark::chip_spans;
 use crate::components::tool_display::resolve_overlay_span_style;
 use crate::theme;
 
-/// Of the Supplementary Private Use Area-A, which no text has by itself.
+/// Of the Supplementary Private Use Area-A. Those that the text has itself, as icons of a font do,
+/// are left out.
 const STAND_INS: Range<u32> = 0xF0000..0xFFFFE;
 
 /// What a token becomes. Without its own style a span takes that of the text around it.
@@ -27,23 +29,21 @@ pub(super) enum Drawn {
 }
 
 /// {text} with a stand-in for each intent token, and what each stand-in becomes: how the one of
-/// {references} at its place draws it, or the token as it is. `None` when the text has no token,
-/// or stand-ins of its own.
+/// {references} at its place draws it, or the token as it is. `None` when the text has no token.
 pub(super) fn stand_ins(
     text: &str,
     references: &[Reference],
     chip_end: &'static str,
-) -> Option<(String, Vec<Drawn>)> {
-    if text.chars().any(is_stand_in) {
-        return None;
-    }
+) -> Option<(String, Vec<(char, Drawn)>)> {
+    let taken: BTreeSet<char> = text.chars().filter(|c| is_private(*c)).collect();
+    let mut free = STAND_INS
+        .filter_map(char::from_u32)
+        .filter(|c| !taken.contains(c));
     let mut marked = String::with_capacity(text.len());
     let mut drawn = Vec::new();
     let mut at = 0;
     for (range, _) in intent_tokens(text) {
-        let Some(stand_in) = char::from_u32(STAND_INS.start + drawn.len() as u32)
-            .filter(|c| STAND_INS.contains(&u32::from(*c)))
-        else {
+        let Some(stand_in) = free.next() else {
             break;
         };
         marked.push_str(&text[at..range.start]);
@@ -51,10 +51,11 @@ pub(super) fn stand_ins(
         let reference = references.iter().find(|reference| {
             (reference.start as usize, reference.end as usize) == (range.start, range.end)
         });
-        drawn.push(reference.map_or_else(
+        let becomes = reference.map_or_else(
             || Drawn::Spans(vec![(text[range.clone()].to_owned(), Style::new())]),
             |reference| draw(reference, chip_end),
-        ));
+        );
+        drawn.push((stand_in, becomes));
         at = range.end;
     }
     marked.push_str(&text[at..]);
@@ -62,13 +63,10 @@ pub(super) fn stand_ins(
 }
 
 /// Puts what each stand-in in {lines} becomes in its place.
-pub(super) fn put_back(lines: &mut [Line<'static>], drawn: &[Drawn]) {
+pub(super) fn put_back(lines: &mut [Line<'static>], drawn: &[(char, Drawn)]) {
     for line in lines {
-        if !line
-            .spans
-            .iter()
-            .any(|span| span.content.chars().any(is_stand_in))
-        {
+        let mut chars = line.spans.iter().flat_map(|span| span.content.chars());
+        if !chars.any(|c| becomes(c, drawn).is_some()) {
             continue;
         }
         let spans = mem::take(&mut line.spans);
@@ -79,11 +77,11 @@ pub(super) fn put_back(lines: &mut [Line<'static>], drawn: &[Drawn]) {
     }
 }
 
-fn split(span: Span<'static>, drawn: &[Drawn]) -> Vec<Span<'static>> {
+fn split(span: Span<'static>, drawn: &[(char, Drawn)]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut plain = String::new();
     for c in span.content.chars() {
-        let Some(found) = index_of(c).and_then(|index| drawn.get(index)) else {
+        let Some(found) = becomes(c, drawn) else {
             plain.push(c);
             continue;
         };
@@ -134,12 +132,19 @@ fn fill(style: Style) -> Color {
         .unwrap_or(t.foreground)
 }
 
-fn is_stand_in(c: char) -> bool {
+fn is_private(c: char) -> bool {
     STAND_INS.contains(&u32::from(c))
 }
 
-fn index_of(c: char) -> Option<usize> {
-    is_stand_in(c).then(|| (u32::from(c) - STAND_INS.start) as usize)
+/// What {c} becomes if it is a stand-in.
+fn becomes(c: char, drawn: &[(char, Drawn)]) -> Option<&Drawn> {
+    if !is_private(c) {
+        return None;
+    }
+    drawn
+        .iter()
+        .find(|(it, _)| *it == c)
+        .map(|(_, becomes)| becomes)
 }
 
 #[cfg(test)]
@@ -193,10 +198,18 @@ mod tests {
         assert_eq!(texts(&lines[0]), expected);
     }
 
+    /// The icon of a font, say, that is a character the stand-ins are taken from.
     #[test]
-    fn a_text_with_stand_ins_of_its_own_stays_as_it_is() {
-        let look = json!({ "text": "skill rev", "spans": [] });
-        let text = format!("{SAID}\u{f0000}");
-        assert!(stand_ins(&text, &[reference(look)], chip_end(ARROW)).is_none());
+    fn a_character_of_the_text_is_no_stand_in() {
+        const ICON: char = '\u{f0000}';
+        let look = json!({ "text": "skill rev", "spans": [{ "text": "$rev" }] });
+        let text = format!("{SAID} {ICON}");
+        let (marked, drawn) = stand_ins(&text, &[reference(look)], chip_end(ARROW)).unwrap();
+        let mut lines = [Line::from(Span::raw(marked))];
+        put_back(&mut lines, &drawn);
+        assert_eq!(
+            texts(&lines[0]),
+            ["$rev", " and ", "<x:y>", &format!(" {ICON}")]
+        );
     }
 }
