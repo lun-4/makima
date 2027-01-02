@@ -371,6 +371,8 @@ pub struct App {
     pub(super) screen: SessionScreen,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
+    /// The `@`-labels asked for after a paste or a recall, in the context they were asked in.
+    asked_at_ref_labels: Option<(CompletionCtx, flume::Receiver<Vec<ItemSpec>>)>,
     asks: Asks,
     /// The event loop rings it, and takes it with that.
     pub(super) pending_bell: bool,
@@ -425,6 +427,12 @@ struct SavedPlan {
     path: PathBuf,
     version: u64,
     entry: Option<PlanEntry>,
+}
+
+fn has_tagged_at_token(text: &str) -> bool {
+    makima_lua::parse_at_tokens(text)
+        .iter()
+        .any(|token| !token.prefix.is_empty())
 }
 
 /// Many terminals paste the end of a line as a carriage return.
@@ -536,6 +544,7 @@ impl App {
             screen: SessionScreen::default(),
             clipboard: ClipboardState::new(),
             last_esc: None,
+            asked_at_ref_labels: None,
             asks: Asks::default(),
             pending_bell: false,
             reset: Reset::None,
@@ -1219,7 +1228,11 @@ impl App {
         let answer = self
             .question
             .as_mut()
-            .and_then(|question| act(&mut question.form).into_answer());
+            .and_then(|question| match act(&mut question.form) {
+                QuestionAction::Answered(answer) => Some(answer),
+                QuestionAction::Dismissed => Some(question.form.dismissal()),
+                QuestionAction::Consumed | QuestionAction::Ignored => None,
+            });
         if let Some(answer) = answer
             && let Some(question) = self.question.take()
         {
@@ -2205,7 +2218,7 @@ impl App {
 
     fn sync_recalled_input(&mut self) -> Vec<Action> {
         let text = self.input_box.buffer.value();
-        self.handle_input_action(InputAction::PaletteSync(text))
+        self.handle_input_action(InputAction::Recalled(text))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -2374,24 +2387,28 @@ impl App {
 
     fn handle_input_action(&mut self, action: InputAction) -> Vec<Action> {
         let streaming = self.focused_streaming();
-        if matches!(action, InputAction::PaletteSync(_)) {
+        if matches!(
+            action,
+            InputAction::PaletteSync(_) | InputAction::Recalled(_)
+        ) {
             self.wrote();
         }
-        match action {
+        let recalled = matches!(action, InputAction::Recalled(_));
+        let actions = match action {
             InputAction::Submit(sub) => {
                 self.file_completion.close();
                 self.handle_submit(sub)
             }
             // An open palette would take the next arrow key from the history,
             // and Enter could swap the recalled argument for a completion.
-            InputAction::PaletteSync(_) | InputAction::CursorMoved
+            InputAction::PaletteSync(_) | InputAction::Recalled(_) | InputAction::CursorMoved
                 if self.input_box.holds_recalled_command() =>
             {
                 self.close_command_palette();
                 self.file_completion.close();
                 vec![]
             }
-            InputAction::PaletteSync(val) => {
+            InputAction::PaletteSync(val) | InputAction::Recalled(val) => {
                 self.pending_dirty |= self.command_palette.sync(&val);
                 self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
                 self.sync_file_completion();
@@ -2446,7 +2463,12 @@ impl App {
                 }
             }
             InputAction::None => vec![],
+        };
+        if recalled {
+            let text = self.input_box.buffer.value();
+            self.look_up_at_ref_labels(&text);
         }
+        actions
     }
 
     /// Store the labels the completion sources currently offer in the input,
@@ -2471,10 +2493,7 @@ impl App {
     /// input. File references resolve by path existence, so the Lua round-trip
     /// is skipped unless the text has a tagged `@`-token.
     pub(crate) fn refresh_at_ref_labels(&mut self, text: &str) {
-        if !makima_lua::parse_at_tokens(text)
-            .iter()
-            .any(|t| !t.prefix.is_empty())
-        {
+        if !has_tagged_at_token(text) {
             return;
         }
         let items = self
@@ -2483,6 +2502,47 @@ impl App {
         self.once_answered(items, |app, items| {
             app.store_at_ref_labels(&items.unwrap_or_default());
         });
+    }
+
+    /// As [`Self::refresh_at_ref_labels`] without waiting, for text that came at once: a paste or a
+    /// recall may be a step of many, and the labels go in once they are there. The popup collects
+    /// them itself, and one question is enough for one context.
+    fn look_up_at_ref_labels(&mut self, text: &str) {
+        let ctx = self.completion_ctx();
+        let is_asked = matches!(&self.asked_at_ref_labels, Some((asked, _)) if *asked == ctx);
+        if is_asked || self.file_completion.is_active() || !has_tagged_at_token(text) {
+            return;
+        }
+        self.asked_at_ref_labels = self
+            .lua_event_handle
+            .ask_completion_items(&ctx)
+            .map(|answer| (ctx, answer));
+    }
+
+    fn poll_at_ref_labels(&mut self) -> Dirty {
+        let Some((ctx, answer)) = &self.asked_at_ref_labels else {
+            return Dirty::NO;
+        };
+        let items = match answer.try_recv() {
+            Err(flume::TryRecvError::Empty) => return Dirty::NO,
+            Err(flume::TryRecvError::Disconnected) => None,
+            Ok(items) => Some(items),
+        };
+        let is_current = *ctx == self.completion_ctx();
+        self.asked_at_ref_labels = None;
+        match items {
+            Some(items) if is_current => {
+                self.store_at_ref_labels(&items);
+                Dirty::YES
+            }
+            Some(_) => {
+                // The mode or the models changed meanwhile.
+                let text = self.input_box.buffer.value();
+                self.look_up_at_ref_labels(&text);
+                Dirty::NO
+            }
+            None => Dirty::NO,
+        }
     }
 
     fn typed_path_completion_context(
@@ -3659,6 +3719,7 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_image_paste()
             | self.input_box.poll_files()
+            | self.poll_at_ref_labels()
             | self.mcp_picker.refresh()
             | self.poll_models()
             | self.hints.poll(self.hint_reader.load_full())
@@ -3753,6 +3814,7 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
+            Cadence::when(self.asked_at_ref_labels.is_some(), Cadence::PENDING),
             self.asks_cadence(),
         ])
     }
@@ -3821,6 +3883,7 @@ impl App {
             self.pending_dirty |= self.command_palette.sync(&val);
             self.sync_command_arguments(&val, self.input_box.buffer.cursor_byte_offset());
             self.sync_file_completion();
+            self.look_up_at_ref_labels(&val);
         }
     }
 

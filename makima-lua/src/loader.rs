@@ -41,8 +41,8 @@ use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
-    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request,
-    RequestLanes, RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest, reply_to,
+    CommandArgumentLifecycleRequest, CommandArgumentRequest, LuaThread, Request, RequestLanes,
+    RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest, reply_to,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
@@ -712,11 +712,7 @@ impl EventHandle {
     /// false when the host has stopped, so the request never runs.
     pub(crate) fn post(&self, request: Request) -> bool {
         let name: &'static str = (&request).into();
-        let tx = match request.lane() {
-            Lane::Normal => &self.lanes.tx,
-            Lane::Priority => &self.lanes.prio_tx,
-        };
-        let sent = tx.send(request).is_ok();
+        let sent = self.lanes.post(request);
         if !sent {
             tracing::debug!(request = name, "plugin host stopped; request dropped");
         }
@@ -989,15 +985,12 @@ impl EventHandle {
         ctx: MessageLabelContext,
     ) -> Option<flume::Receiver<Option<String>>> {
         let (reply, receiver) = flume::bounded(1);
-        self.lanes
-            .tx
-            .send(Request::MessageLabel {
-                label,
-                ctx: Box::new(ctx),
-                reply: reply_to(reply),
-            })
-            .ok()
-            .map(|()| receiver)
+        self.post(Request::MessageLabel {
+            label,
+            ctx: Box::new(ctx),
+            reply: reply_to(reply),
+        })
+        .then_some(receiver)
     }
 
     /// Queues one `splash.render` frame without waiting for the Lua host.

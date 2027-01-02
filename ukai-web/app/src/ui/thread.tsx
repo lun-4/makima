@@ -259,6 +259,7 @@ function Conversation({ here }: { here: Here }) {
         })}
         {live.thinking && !live.text && (
           <div className="thinking">
+            <Writer name={live.thinker} />
             <Markdown text={live.thinking} />
           </div>
         )}
