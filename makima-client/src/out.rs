@@ -227,15 +227,11 @@ pub(crate) fn json(value: &impl serde::Serialize) -> String {
 /// # Errors
 ///
 /// A line for the log about what this version does not understand.
-pub fn decode<T: for<'json> FromJson<'json>>(what: &str, raw: &Raw) -> Result<T, String> {
+pub fn decode<'a, T: FromJson<'a>>(what: &str, raw: &'a Raw) -> Result<T, String> {
     from_str(raw.text()).map_err(|error| format!("{what} is unknown: {error}"))
 }
 
 /// As [`decode`], with the log written.
-pub(crate) fn read<T: for<'json> FromJson<'json>>(
-    out: &mut Out,
-    what: &str,
-    raw: &Raw,
-) -> Option<T> {
+pub(crate) fn read<'a, T: FromJson<'a>>(out: &mut Out, what: &str, raw: &'a Raw) -> Option<T> {
     decode(what, raw).map_err(|problem| out.log(problem)).ok()
 }

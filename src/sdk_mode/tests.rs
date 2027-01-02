@@ -5,6 +5,7 @@ use makima_lua::orchestration::AgentOrchestration;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt, poll_until};
 
 use super::*;
+use makima_agent::BUDGET_SPENT;
 use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus, AgentActorHandle};
@@ -57,6 +58,7 @@ use std::time::Instant;
 use test_case::test_case;
 
 const TURN_COST: f64 = 0.25;
+const SPENDING_CAP: f64 = 2.0;
 const COMPACTION_COST: f64 = 0.5;
 const SDK_UNAUTHORIZED_STATUS: u16 = 401;
 const PROVIDER_GONE: &str = "provider gone";
@@ -1361,6 +1363,67 @@ impl Provider for GatedProvider {
             })
         })
     }
+}
+
+/// Answers with text that the limit of tokens cut off, and whose input costs
+/// {SPENDING_CAP} at the price the test gives the model.
+struct CutOffProvider {
+    entered: Sender<()>,
+}
+
+impl Provider for CutOffProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        let _ = self.entered.try_send(());
+        Box::pin(async {
+            Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: SDK_ROOT_RESPONSE.into(),
+                    }],
+                    ..Default::default()
+                },
+                usage: TokenUsage {
+                    input: 1_000_000,
+                    ..Default::default()
+                },
+                stop_reason: Some(StopReason::MaxTokens),
+            })
+        })
+    }
+}
+
+/// The cap that stops the continuation of a cut off reply is the result, not
+/// the reply, which the assistant event already carried.
+#[test]
+fn spending_cap_is_the_result_of_a_cut_off_reply() {
+    let (entered, entering) = flume::unbounded();
+    let mut params = idle_params();
+    params.model.pricing.input = SPENDING_CAP;
+    params.config.max_budget_usd = Some(SPENDING_CAP);
+    let session = sdk_session(
+        params,
+        Arc::new(CutOffProvider { entered }),
+        entering,
+        flume::unbounded().0,
+    );
+    let result = session.next_result();
+    assert_eq!(result["is_error"], true);
+    assert_eq!(
+        result["result"],
+        format!("{BUDGET_SPENT}: ${SPENDING_CAP:.4} of ${SPENDING_CAP}")
+    );
 }
 
 struct GatedSdkBackend(Arc<dyn Provider>);

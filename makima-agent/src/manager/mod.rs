@@ -355,6 +355,12 @@ impl TemporaryUsage {
             .collect()
     }
 
+    pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
+        self.manager
+            .upgrade()
+            .map(|manager| Arc::clone(&manager.journal))
+    }
+
     pub(crate) fn charge(
         &self,
         model: &ModelId,
