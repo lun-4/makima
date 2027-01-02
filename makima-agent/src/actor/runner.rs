@@ -493,6 +493,7 @@ impl Runner {
                 }),
                 measurement: *self.inner.measurement.lock_unpoisoned(),
                 request_inputs: None,
+                prefix: self.inner.prefix.clone(),
             },
             admission.input.take().expect("turn input taken once"),
             WorkKind::Turn,
@@ -627,6 +628,7 @@ impl Runner {
                 compactions: None,
                 measurement: None,
                 request_inputs,
+                prefix: self.inner.prefix.clone(),
             },
             instructions,
         );

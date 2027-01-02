@@ -13,6 +13,7 @@ use makima_agent::agent::compaction::{
     CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
     DEFAULT_REPLACE_REASON,
 };
+use makima_agent::agent::prefix::GONE_VALUE;
 use makima_agent::context::{CONTEXT_CHANGED_NOTICE, root_context};
 use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOptions};
 use makima_agent::journal::SessionJournal;
@@ -2034,6 +2035,9 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
 #[test_case(true, false; "removed_agents")]
 #[test_case(false, true; "changed_agents_resumed")]
 #[test_case(true, true; "removed_agents_resumed")]
+/// The system prompt keeps the recorded instructions, the user hears once
+/// that they changed on disk, and the model hears what they are now as a
+/// system note, again after the session was opened anew.
 fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, resume: bool) {
     const INSTRUCTION_FILE: &str = "AGENTS.md";
     const RECORDED: &str = "recorded TUI project instructions";
@@ -2144,7 +2148,21 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                         SubmitWhen::Queue.into(),
                     )
                     .unwrap();
-                let system = requests.recv_async().await.unwrap();
+                let (system, messages) = requests.recv_async().await.unwrap();
+                let notes: Vec<_> = messages
+                    .iter()
+                    .filter(|message| message.is_system_note())
+                    .filter_map(Message::first_text_content)
+                    .collect();
+                let told = match turn {
+                    0 => 0,
+                    1 => 1,
+                    _ => 1 + usize::from(resume),
+                };
+                assert_eq!(notes.len(), told, "{notes:?}");
+                if let Some(note) = notes.last() {
+                    assert!(note.contains(if remove { GONE_VALUE } else { CHANGED }));
+                }
                 assert_eq!(system.matches(RECORDED).count(), 1);
                 assert!(!system.contains(CHANGED));
                 let recorded = root_context(&root.state_access()).unwrap().unwrap();
@@ -2194,7 +2212,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
 
 struct ContextProvider {
     inner: ExplicitProvider,
-    systems: flume::Sender<String>,
+    systems: flume::Sender<(String, Vec<Message>)>,
 }
 
 impl makima_providers::provider::Provider for ContextProvider {
@@ -2213,7 +2231,9 @@ impl makima_providers::provider::Provider for ContextProvider {
         'a,
         Result<makima_providers::StreamResponse, AgentError>,
     > {
-        self.systems.send(system.to_owned()).unwrap();
+        self.systems
+            .send((system.to_owned(), messages.to_vec()))
+            .unwrap();
         self.inner.stream_message(
             model, messages, system, tools, events, options, session, invocation, delivery,
         )

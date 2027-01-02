@@ -132,6 +132,11 @@ pub enum Item {
         text: String,
         is_error: bool,
     },
+    /// What makima told the model of what changed since its system prompt. It begins with
+    /// `[system] `, and its first line says what it is.
+    SystemNote {
+        text: String,
+    },
     Tool {
         call: String,
         name: String,

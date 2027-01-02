@@ -29,10 +29,11 @@ use crate::agent::compaction::{
     self, CompactionCall, CompactionCheckpoint, CompactionInvocation, CompactionMode,
     CompactionOutcome, CompactionReport,
 };
+use crate::agent::prefix::{PromptFrame, PromptFrames};
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{
     Instructions, LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs,
-    TurnSetup, build_system_prompt_with_def,
+    TurnSetup, build_mode_system_prompt, build_system_prompt_with_def,
 };
 use crate::cancel::{CancelMap, CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 use crate::config_change::{ConfigChangeError, unresolved_model};
@@ -668,6 +669,29 @@ impl SystemPrompt {
         }
         system
     }
+
+    /// The values [`Self::compose`] builds from. An override holds none.
+    fn frame(
+        &self,
+        cwd: &Path,
+        identity_name: &str,
+        mode: &AgentMode,
+        definition: Option<&ModeDef>,
+        instructions: &Instructions,
+        slots: &ResolvedSlots,
+    ) -> PromptFrame {
+        if self.override_text.is_some() {
+            return PromptFrame::default();
+        }
+        let vars = env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name);
+        let current = self.modes.current(mode);
+        let mode_prompt = build_mode_system_prompt(&vars, definition.unwrap_or(&current), mode);
+        PromptFrame::default()
+            .vars(&vars)
+            .mode(mode, &mode_prompt)
+            .instructions(instructions)
+            .slots(slots)
+    }
 }
 
 pub struct HeadlessBackend {
@@ -893,6 +917,7 @@ impl HeadlessBackend {
             tool_claim: None,
             pre_tool_call: self.params.registry.pre_tool_call_hook(),
             tool_abort: ToolAbort::default(),
+            retired_tools: Arc::default(),
         }
     }
 
@@ -994,14 +1019,37 @@ impl HeadlessRequestSource {
             .as_ref()
             .map(|context| Arc::clone(&context.slots))
             .unwrap_or(slots);
+        let cwd = config.context.cwd();
+        let identity_name = &self.params.config.identity_name;
+        let definition = config.mode_def.as_ref();
         let system = self.prompt.compose(
-            config.context.cwd(),
-            &self.params.config.identity_name,
+            cwd,
+            identity_name,
             &config.mode,
-            config.mode_def.as_ref(),
+            definition,
             &instructions,
             &slots,
         );
+        let observed = prompt_inputs.observed_context();
+        let (current_instructions, current_slots) = observed
+            .as_ref()
+            .map_or((&instructions, &slots), |observed| {
+                (&observed.instructions, &observed.slots)
+            });
+        let frame = |instructions, slots| {
+            self.prompt.frame(
+                cwd,
+                identity_name,
+                &config.mode,
+                definition,
+                instructions,
+                slots,
+            )
+        };
+        let frames = PromptFrames {
+            system: frame(&instructions, &slots),
+            current: frame(current_instructions, current_slots),
+        };
         let tools = self.tools(config);
         let mut params = self.params;
         params.prompt_slots = slots;
@@ -1015,6 +1063,7 @@ impl HeadlessRequestSource {
             },
             instructions.loaded,
         )
+        .with_prompt_frames(frames)
         .with_answers(self.answers)
         .with_local_tools(Arc::clone(&self.setup.local_tools))
         .with_mcp(self.setup.mcp)

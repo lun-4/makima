@@ -10,6 +10,7 @@ use makima_agent::actor::{
 use makima_agent::agent::compaction::{
     self, CompactionCall, CompactionInvocation, CompactionMode, CompactionOutcome, CompactionReport,
 };
+use makima_agent::agent::prefix::{PromptFrame, PromptFrames};
 use makima_agent::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use makima_agent::agent::{
     LoadedInstructions, PromptSlotSource, TurnAdmissionSnapshot, TurnSetup,
@@ -172,7 +173,7 @@ impl LuaActorState {
             params.prompt_slots = slots;
         }
         let prompt_inputs = admission.and_then(|admission| admission.prompt_inputs.as_ref());
-        let mut system = admission
+        let (mut system, frame) = admission
             .filter(|_| !self.replace_system)
             .and_then(|admission| {
                 let inputs = prompt_inputs?;
@@ -181,11 +182,10 @@ impl LuaActorState {
                     .as_deref()
                     .cloned()
                     .unwrap_or_else(|| ModeDef::default_for(makima_agent::ModeId::Build));
-                Some(build_mode_system_prompt(
-                    &env_vars_for(&inputs.cwd),
-                    &definition,
-                    mode,
-                ))
+                let vars = env_vars_for(&inputs.cwd);
+                let mode_prompt = build_mode_system_prompt(&vars, &definition, mode);
+                let frame = PromptFrame::default().vars(&vars).mode(mode, &mode_prompt);
+                Some((mode_prompt, frame))
             })
             .unwrap_or_default();
         if !self.custom_system.is_empty() {
@@ -214,6 +214,10 @@ impl LuaActorState {
         )
         .with_mcp(self.mcp.clone())
         .with_exact_system(self.replace_system)
+        .with_prompt_frames(PromptFrames {
+            system: frame.clone(),
+            current: frame,
+        })
         .with_local_tools(Arc::clone(&self.local_tools))
         .with_local_tool_capture(Arc::clone(&self.commit))
         .with_request_inputs(self.frozen.clone())

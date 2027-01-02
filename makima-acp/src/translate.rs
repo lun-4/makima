@@ -472,7 +472,7 @@ struct Replay<'a> {
 
 impl<'a> Replay<'a> {
     fn user(&mut self, msg: &Message) {
-        if !msg.is_observation() {
+        if !msg.is_observation() && !msg.is_system_note() {
             self.updates.extend(user_updates(msg));
         }
     }
@@ -835,10 +835,10 @@ mod tests {
         assert_eq!(json[2]["content"]["text"], "second");
     }
 
-    #[test]
-    fn replay_never_speaks_an_observation_as_the_user() {
-        let obs = Message::observation("[monitor] build failed".into());
-        assert!(updates_json(&[obs]).is_empty());
+    #[test_case(Message::observation("[monitor] build failed".into()) ; "an_observation")]
+    #[test_case(Message::system_note("[system] Your tool list changed.".into(), None) ; "a_system_note")]
+    fn replay_never_speaks_what_makima_told_the_model_as_the_user(told: Message) {
+        assert!(updates_json(&[told]).is_empty());
     }
 
     fn result(id: &str, content: &str, is_error: bool) -> Message {

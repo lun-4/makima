@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,10 @@ use super::compaction::{
 #[cfg(test)]
 use super::history::History;
 use super::instructions::LoadedInstructions;
+use super::prefix::{
+    PrefixSlot, PromptFrame, PromptFrames, REQUEST_PREFIX_SOURCE, RequestPrefix,
+    TOOLS_CHANGED_NOTICE, digest,
+};
 use super::request_inputs::{
     ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
 };
@@ -33,6 +37,7 @@ use crate::actor::{
 };
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
+use crate::journal::JournalChange;
 use crate::manager::TemporaryUsage;
 use crate::mcp::{MCP_SERVERS_NOT_READY, McpSession};
 use crate::permissions::PermissionManager;
@@ -49,9 +54,9 @@ use crate::{
     SessionMailbox, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnId, TurnOutcome,
 };
 use makima_config::ToolOutputLines;
-use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
-use makima_storage::session_state::{ContextMeasurement, HistoryTip};
+use makima_domain::{ModelPolicy, Post, PostLevel};
+use makima_storage::session_state::{ContextMeasurement, HistoryTip, StateChange};
 use makima_storage::store::MAX_RECORD_BYTES;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
@@ -148,6 +153,12 @@ pub struct Agent<'h> {
     completion_exhausted: Option<CompletionExhausted>,
     defer_outcome: bool,
     frozen_inputs: Option<Arc<RequestInputs>>,
+    /// Keeps the system prompt and tools this agent sent first, across its
+    /// turns.
+    prefix: Option<PrefixSlot>,
+    frames: PromptFrames,
+    /// Tools the prefix still names that the agent no longer has.
+    retired_tools: Arc<BTreeSet<String>>,
     tool_abort: ToolAbort,
     /// The strategy the agent selected; `None` uses the configured default.
     compaction: Option<String>,
@@ -197,6 +208,7 @@ impl<'h> Agent<'h> {
         .with_deferred_outcome();
         agent.compactions = context.compactions.clone();
         agent.measurement = context.measurement;
+        agent.prefix = Some(context.prefix.clone());
         if let Some(interrupt) = &context.interrupt {
             agent = agent.with_interrupt_source(Arc::clone(interrupt));
         }
@@ -221,6 +233,7 @@ impl<'h> Agent<'h> {
         )
         .with_loaded_instructions(loaded);
         agent.attachment_manager = assembly.manager.clone();
+        agent.prefix = Some(assembly.prefix.clone());
         agent
     }
 
@@ -317,6 +330,9 @@ impl<'h> Agent<'h> {
             completion_exhausted: None,
             defer_outcome: false,
             frozen_inputs: None,
+            prefix: None,
+            frames: PromptFrames::default(),
+            retired_tools: Arc::default(),
             tool_abort: ToolAbort::default(),
             compaction: None,
             compactions: None,
@@ -334,6 +350,13 @@ impl<'h> Agent<'h> {
     /// bindings, instead of assembling them from this agent's own setup.
     pub fn with_request_inputs(mut self, inputs: Option<Arc<RequestInputs>>) -> Self {
         self.frozen_inputs = inputs;
+        self
+    }
+
+    /// What this turn's system prompt holds and what those values are now,
+    /// which reach the model as a note while an earlier prompt is kept.
+    pub fn with_prompt_frames(mut self, frames: PromptFrames) -> Self {
+        self.frames = frames;
         self
     }
 
@@ -665,14 +688,14 @@ impl<'h> Agent<'h> {
             resend,
         } = input;
         let connecting_mcp_servers = self.turn_bindings.connecting_mcp_servers();
+        let takes_news = resend.is_none() && !self.answered;
+        let note = takes_news.then(|| self.pending_note()).flatten();
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
-        if resend.is_none()
-            && !self.answered
-            && let Some(mailbox) = &self.mailbox
-        {
+        if takes_news && let Some(mailbox) = &self.mailbox {
             messages.extend(mailbox.drain());
         }
+        messages.extend(note);
         if !message.trim().is_empty() || !images.is_empty() {
             let mut user_message = Message::user_with_images(message.clone(), images);
             if let Some(count) = connecting_mcp_servers {
@@ -822,6 +845,121 @@ impl<'h> Agent<'h> {
                 ..RequestInputs::clone(frozen)
             });
         }
+        let fresh = self.fresh_request_inputs()?;
+        Ok(match self.held_prefix(&fresh) {
+            Some(prefix) => prefix.inputs(fresh),
+            None => fresh,
+        })
+    }
+
+    /// The recorded prefix, while requests under {fresh} still send it.
+    fn held_prefix(&self, fresh: &RequestInputs) -> Option<Arc<RequestPrefix>> {
+        self.prefix
+            .as_ref()
+            .filter(|_| self.frozen_inputs.is_none())?
+            .get()
+            .filter(|prefix| prefix.holds_for(fresh))
+    }
+
+    /// {frame} with the model the identity line names, when the system
+    /// prompt has that line.
+    fn framed(&self, frame: &PromptFrame) -> PromptFrame {
+        if self.exact_system {
+            frame.clone()
+        } else {
+            frame.with_model(&self.model.id)
+        }
+    }
+
+    /// The note the next request brings while the prefix holds.
+    fn pending_note(&self) -> Option<Message> {
+        let fresh = self.fresh_request_inputs().ok()?;
+        let prefix = self
+            .held_prefix(&fresh)
+            .filter(|prefix| prefix.covers(self.history.snapshot().covered))?;
+        prefix.note(self.history.as_slice(), &self.framed(&self.frames.current))
+    }
+
+    /// Records a new prefix at a rebuild point, and lands what the model
+    /// has not been told yet: how the tools changed at a rebuild, and the
+    /// prompt values that changed since the prefix.
+    async fn settle_prefix(&mut self) -> Result<(), AgentError> {
+        let Some(slot) = self.prefix.clone().filter(|_| self.frozen_inputs.is_none()) else {
+            return Ok(());
+        };
+        let fresh = self.fresh_request_inputs()?;
+        let covered = self.history.snapshot().covered;
+        let held = self
+            .held_prefix(&fresh)
+            .filter(|prefix| prefix.covers(covered));
+        let prefix = match held {
+            Some(prefix) => {
+                if prefix.untold_tool_change(&fresh) {
+                    self.post_notice(TOOLS_CHANGED_NOTICE);
+                }
+                prefix
+            }
+            None => {
+                let prefix = Arc::new(RequestPrefix::new(
+                    &fresh,
+                    &self.framed(&self.frames.system),
+                    covered,
+                ));
+                self.journal_prefix(&prefix, &fresh);
+                let previous = slot.last();
+                slot.set(Arc::clone(&prefix));
+                if let Some(note) = previous.and_then(|previous| prefix.tool_note(&previous)) {
+                    self.history.push(note).await?;
+                }
+                prefix
+            }
+        };
+        self.retired_tools = Arc::new(prefix.retired(&fresh));
+        if let Some(note) = prefix.note(self.history.as_slice(), &self.framed(&self.frames.current))
+        {
+            self.history.push(note).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the prefix in the journal, unless its last record is the same.
+    fn journal_prefix(&mut self, prefix: &RequestPrefix, inputs: &RequestInputs) {
+        let Some(journal) = self.history.journal().cloned() else {
+            return;
+        };
+        let Some(content) = prefix.record(inputs) else {
+            return;
+        };
+        let hash = digest(content.as_bytes());
+        if journal.recorded_context(self.agent_id, REQUEST_PREFIX_SOURCE) == Some(hash.clone()) {
+            return;
+        }
+        self.history.record_changes(vec![JournalChange {
+            agent: Some(self.agent_id),
+            generation: 0,
+            change: StateChange::Context {
+                source: REQUEST_PREFIX_SOURCE.into(),
+                hash,
+                content,
+            },
+        }]);
+    }
+
+    fn post_notice(&self, text: &str) {
+        let post = Post {
+            text: text.into(),
+            level: PostLevel::Warn,
+            agent: None,
+        };
+        if let Some(journal) = self.history.journal() {
+            journal.record_post(self.agent_id, post.clone());
+        }
+        let _ = self.event_tx.send(AgentEvent::Post(post));
+    }
+
+    /// The request this agent's setup builds now, as a new prefix would
+    /// record it.
+    fn fresh_request_inputs(&self) -> Result<RequestInputs, AgentError> {
         let tools = self.model_request_tools()?;
         let mut system = self.system.clone();
         if !self.exact_system
@@ -1105,6 +1243,7 @@ impl<'h> Agent<'h> {
         self.compact_if_pending().await?;
         if !self.repeat_request {
             self.consume_turn_inbox().await?;
+            self.settle_prefix().await?;
         }
         // A cancel while this is saved leaves what the request was to take in.
         self.mark_request();
@@ -1529,6 +1668,7 @@ impl<'h> Agent<'h> {
             tool_claim: None,
             pre_tool_call: self.registry.pre_tool_call_hook(),
             tool_abort: Arc::clone(&self.tool_abort),
+            retired_tools: Arc::clone(&self.retired_tools),
         }
     }
 

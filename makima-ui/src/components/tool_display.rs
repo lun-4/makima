@@ -158,6 +158,17 @@ pub fn post_style(level: PostLevel) -> RoleStyle {
     }
 }
 
+pub fn system_note_style() -> RoleStyle {
+    let dim = theme::current().tool_dim;
+    RoleStyle {
+        prefix: Arc::from(""),
+        text_style: dim,
+        prefix_style: dim,
+        use_markdown: false,
+        max_line_bytes: None,
+    }
+}
+
 pub fn done_style() -> RoleStyle {
     RoleStyle {
         prefix: Arc::from(""),

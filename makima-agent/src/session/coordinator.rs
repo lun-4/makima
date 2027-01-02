@@ -262,6 +262,7 @@ impl ContextReloadTicket {
                 return Ok(Some(context));
             }
         }
+        let reload = matches!(policy, ContextPolicy::Reload);
         operation.request_context(policy)?;
         operation.resolve(None)?;
         operation.wait_ready().await?;
@@ -269,6 +270,9 @@ impl ContextReloadTicket {
         let transaction =
             reservation.prepare(operation.ready_config()?, self.claim.clone(), false)?;
         operation.commit_durable(transaction).await?;
+        if reload {
+            self.actor.rebuild_prefix();
+        }
         Ok(None)
     }
 }

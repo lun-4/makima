@@ -7,6 +7,7 @@
 //! belongs in model context, and must never be mistaken for the user talking.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::iter;
 use std::sync::Arc;
@@ -302,6 +303,9 @@ pub enum MessageKind {
     /// The host noticed it and passed it to the model. It stays in session
     /// history for conversation order but is hidden from user-facing views.
     Observation,
+    /// The host tells the model what changed since its system prompt was
+    /// written, which stays as it was sent so the provider can reuse it.
+    SystemNote,
 }
 
 impl MessageKind {
@@ -324,7 +328,16 @@ impl ContentBlock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ObservationSource {
-    ChildResult { agent_id: String, turn_id: String },
+    ChildResult {
+        agent_id: String,
+        turn_id: String,
+    },
+    /// The values a system note gives, by key, as digests, for the system
+    /// prompt `prefix` names. An empty digest says the value is gone.
+    Frame {
+        prefix: String,
+        values: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -368,6 +381,23 @@ impl Message {
 
     pub fn is_observation(&self) -> bool {
         self.kind == MessageKind::Observation
+    }
+
+    /// A note that amends the system prompt. {frame} names the prompt it
+    /// amends and the digests of the values it gives, when it gives any.
+    pub fn system_note(text: String, frame: Option<(String, BTreeMap<String, String>)>) -> Self {
+        Self {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text }],
+            kind: MessageKind::SystemNote,
+            observation_source: frame
+                .map(|(prefix, values)| ObservationSource::Frame { prefix, values }),
+            ..Default::default()
+        }
+    }
+
+    pub fn is_system_note(&self) -> bool {
+        self.kind == MessageKind::SystemNote
     }
 
     pub fn user(text: String) -> Self {

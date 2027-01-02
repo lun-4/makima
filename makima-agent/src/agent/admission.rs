@@ -2,6 +2,7 @@
 //! instructions, tool bindings) and what it resolves before its first request
 //! (prompt slots, MCP prompt messages).
 
+use std::mem;
 use std::sync::Arc;
 
 use makima_providers::{ContentBlock, Message, Role};
@@ -68,6 +69,9 @@ impl PromptSlotSource {
 pub struct PromptContext {
     binding: Option<ContextBinding>,
     effective: Option<Arc<RootContext>>,
+    /// The instructions and hints as they are now, which `effective` keeps
+    /// as recorded.
+    observed: Option<Arc<RootContext>>,
     update: Option<ContextUpdate>,
 }
 
@@ -215,8 +219,13 @@ pub(crate) async fn resolve_prompt_inputs(
                     policy,
                 )
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
-            prompt.instructions = effective.instructions.clone();
-            ready.slots = Arc::clone(&effective.slots);
+            context.observed = Some(Arc::new(RootContext {
+                instructions: mem::replace(
+                    &mut prompt.instructions,
+                    effective.instructions.clone(),
+                ),
+                slots: mem::replace(&mut ready.slots, Arc::clone(&effective.slots)),
+            }));
             context.effective = Some(effective);
             context.update = Some(update);
         }
@@ -234,6 +243,12 @@ impl TurnPromptInputs {
 
     pub fn root_context(&self) -> Option<Arc<RootContext>> {
         self.context.as_ref()?.effective.clone()
+    }
+
+    /// The instructions and hints as they are now, where the root context
+    /// keeps them as recorded.
+    pub fn observed_context(&self) -> Option<Arc<RootContext>> {
+        self.context.as_ref()?.observed.clone()
     }
 
     pub fn context_update(&self) -> Option<ContextUpdate> {

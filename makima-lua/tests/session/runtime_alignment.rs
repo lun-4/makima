@@ -626,10 +626,16 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
             (AFTER, new.as_path()),
         ] {
             assert!(request.contains(prompt));
+            // The system prompt keeps the directory it was first sent with,
+            // and a note tells the model the new one.
             assert!(
-                request.system.contains(cwd.to_str().unwrap()),
+                request.system.contains(old.to_str().unwrap()),
                 "{}",
                 request.system
+            );
+            assert_eq!(
+                request.contains(new.to_str().unwrap()),
+                cwd == new.as_path()
             );
             request.respond(support::canned_tool_use(
                 CONTEXT_TOOL,

@@ -676,6 +676,7 @@ fn turn_context(agent_id: AgentId) -> TurnContext {
         compactions: None,
         measurement: None,
         request_inputs: None,
+        prefix: Default::default(),
     }
 }
 
@@ -1277,6 +1278,7 @@ fn a_fork_of_a_subagent_waits_for_the_mcp_tools() {
             admission,
             managed_turn: None,
             manager: None,
+            prefix: Default::default(),
         }));
         assert!(poll_once(&mut assembly).await.is_none());
         publish();

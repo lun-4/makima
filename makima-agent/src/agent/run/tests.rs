@@ -23,6 +23,7 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
+use crate::agent::prefix::NOTE_PREFIX;
 use crate::agent::test_support::{Captured, Ended, MockProvider, dyn_provider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
@@ -55,6 +56,26 @@ const ROOT_CONTEXT_LABEL: &str = "root instructions";
 const INHERITED_CONTEXT: &str = "inherited root context";
 const ADMITTED_CONTEXT: &str = "admitted root context";
 const ROOT_CONTEXT_PLUGIN: &str = "actor-context";
+const FIRST_SYSTEM: &str = "the system prompt as first sent";
+const REBUILT_SYSTEM: &str = "the system prompt built later";
+const FIRST_DAY: &str = "2027-01-01";
+const SECOND_DAY: &str = "2027-01-02";
+const THIRD_DAY: &str = "2027-01-03";
+const FIRST_CWD: &str = "/first";
+const SECOND_CWD: &str = "/second";
+const PLAN_SECTION: &str = "plan before you build";
+const FIRST_RULES: &str = "rules as first read";
+const EDITED_RULES: &str = "rules as edited";
+const FIRST_HINT: &str = "hint as first given";
+const CHANGED_HINT: &str = "hint as changed";
+const RULES_PATH: &str = "/first/AGENTS.md";
+const HINT_PLUGIN: &str = "hints";
+const HINT_NAME: &str = "memory";
+const KEPT_TOOL: &str = "kept_tool";
+const GONE_TOOL: &str = "gone_tool";
+const NEW_TOOL: &str = "new_tool";
+const TURNS: usize = 4;
+const MCP_PROBE: &str = "late_probe";
 
 struct MockInterruptSource {
     commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -1235,6 +1256,7 @@ fn actor_turn_runs_under_committed_policy(system: &str, identity_text: bool) {
         compactions: None,
         measurement: None,
         request_inputs: None,
+        prefix: Default::default(),
     };
     let (raw_tx, _rx) = flume::unbounded();
     let mut agent = Agent::for_actor_turn(
@@ -1375,6 +1397,7 @@ fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
             compactions: None,
             measurement: None,
             request_inputs: None,
+            prefix: Default::default(),
         };
         let (sender, _events) = flume::unbounded();
         let agent = Agent::for_actor_turn(
@@ -5148,4 +5171,348 @@ fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
 #[test_case(0.0, "0.0000" ; "nothing")]
 fn format_dollars_keeps_small_amounts_above_zero(amount: f64, expected: &str) {
     assert_eq!(format_dollars(amount), expected);
+}
+
+/// What one turn's setup gives the agent: its system prompt, the values it
+/// was built from, and its tools.
+struct TurnSetupValues<'a> {
+    system: &'a str,
+    frame: PromptFrame,
+    tools: &'a [&'a str],
+}
+
+fn prompt_frame(day: &str, cwd: &str, plan: bool, rules: &str, hint: &str) -> PromptFrame {
+    let mut slots = ResolvedSlots::default();
+    slots.observe(crate::prompt::PromptSource {
+        prompt: PromptId::System,
+        slot: Slot::Identity,
+        plugin: HINT_PLUGIN.into(),
+        name: HINT_NAME.into(),
+        content: Some(hint.into()),
+    });
+    let mode = if plan {
+        AgentMode::Plan(TEST_PLAN_PATH.into())
+    } else {
+        AgentMode::Build
+    };
+    PromptFrame::default()
+        .vars(
+            &crate::template::Vars::new()
+                .set("{date}", day)
+                .set("{cwd}", cwd),
+        )
+        .mode(&mode, if plan { PLAN_SECTION } else { "" })
+        .instructions(&Instructions::from_sources(vec![InstructionSource {
+            path: RULES_PATH.into(),
+            label: RULES_PATH.into(),
+            content: rules.into(),
+        }]))
+        .slots(&slots)
+}
+
+fn first_frame() -> PromptFrame {
+    prompt_frame(FIRST_DAY, FIRST_CWD, false, FIRST_RULES, FIRST_HINT)
+}
+
+fn tool_schemas(tools: &[&str]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "description": name, "input_schema": {"type": "object"}}))
+            .collect(),
+    )
+}
+
+/// Runs one turn of an agent that keeps its prefix in {slot}, as an actor's
+/// turns do, with {setup} for this turn, and returns its events.
+async fn framed_turn(
+    provider: &Arc<MockProvider>,
+    history: &mut History,
+    slot: &PrefixSlot,
+    model: &Model,
+    setup: TurnSetupValues<'_>,
+) -> Vec<Envelope> {
+    let (mut agent, events) = make_agent(dyn_provider(provider), history);
+    agent.model = Arc::new(model.clone());
+    agent.system = setup.system.into();
+    agent.prefix = Some(slot.clone());
+    agent.frames = PromptFrames {
+        system: setup.frame.clone(),
+        current: setup.frame,
+    };
+    let local = setup.tools.iter().map(|name| {
+        let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+            Box::pin(async { Ok("ran".into()) })
+        });
+        ((*name).to_owned(), tool)
+    });
+    agent = agent.with_local_tools(Arc::new(local.collect()));
+    agent.tools = RequestTools::assembled(tool_schemas(setup.tools), &agent.config, &agent.model);
+    let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    drop(agent);
+    events.drain().collect()
+}
+
+fn notes(messages: &[Message]) -> Vec<&Message> {
+    messages
+        .iter()
+        .filter(|message| message.is_system_note())
+        .collect()
+}
+
+fn note_text(note: &Message) -> &str {
+    note.first_text_content().unwrap_or_default()
+}
+
+/// The issue's measure: the system prompt and the tools reach the provider
+/// byte for byte as first sent while the date, the working directory, the
+/// mode, the instructions and a prompt hint change, and the model hears
+/// what changed as one note before the user's message, with only the
+/// values that changed, each at its latest value.
+#[test]
+fn request_prefix_stays_the_same_while_prompt_values_change() {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let changed = || prompt_frame(SECOND_DAY, SECOND_CWD, true, EDITED_RULES, CHANGED_HINT);
+        let turns: [_; TURNS] = [
+            (FIRST_SYSTEM, first_frame()),
+            (REBUILT_SYSTEM, changed()),
+            (REBUILT_SYSTEM, changed()),
+            (
+                REBUILT_SYSTEM,
+                prompt_frame(THIRD_DAY, SECOND_CWD, true, EDITED_RULES, CHANGED_HINT),
+            ),
+        ];
+        for (system, frame) in turns {
+            let setup = TurnSetupValues {
+                system,
+                frame,
+                tools: &[KEPT_TOOL],
+            };
+            framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests.len(), TURNS);
+        assert!(requests[0].system.starts_with(FIRST_SYSTEM));
+        let prefix = serde_json::to_vec(&(&requests[0].system, &requests[0].tools)).unwrap();
+        for request in &requests {
+            let sent = serde_json::to_vec(&(&request.system, &request.tools)).unwrap();
+            assert_eq!(sent, prefix);
+        }
+        assert!(notes(&requests[0].messages).is_empty());
+        let second = notes(&requests[1].messages);
+        assert_eq!(second.len(), 1);
+        let text = note_text(second[0]);
+        assert!(text.starts_with(NOTE_PREFIX));
+        for value in [
+            SECOND_DAY,
+            SECOND_CWD,
+            PLAN_SECTION,
+            EDITED_RULES,
+            CHANGED_HINT,
+        ] {
+            assert!(text.contains(value), "{value} missing from {text}");
+        }
+        assert!(!text.contains(FIRST_DAY));
+        let note_at = requests[1]
+            .messages
+            .iter()
+            .position(Message::is_system_note)
+            .unwrap();
+        assert_eq!(
+            requests[1].messages[note_at + 1].first_text_content(),
+            Some(default_input().message.as_str())
+        );
+        assert_eq!(notes(&requests[2].messages).len(), 1);
+        let fourth = notes(&requests[3].messages);
+        assert_eq!(fourth.len(), 2);
+        let latest = note_text(fourth[1]);
+        assert!(latest.contains(THIRD_DAY));
+        assert!(!latest.contains(SECOND_CWD) && !latest.contains(EDITED_RULES));
+    });
+}
+
+/// A model of the same provider keeps the prefix and is told as a note;
+/// another provider is a rebuild point, with nothing to note.
+#[test_case("anthropic", "claude-opus-4-20250514", false ; "same_provider_notes_the_model")]
+#[test_case("openai", "gpt-5", true ; "other_provider_rebuilds")]
+fn a_model_switch_notes_or_rebuilds(provider_id: &str, model_id: &str, rebuilds: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let switched = Model::from_id(ModelId::new(provider_id, model_id));
+        for (system, model) in [(FIRST_SYSTEM, default_model()), (REBUILT_SYSTEM, switched)] {
+            let setup = TurnSetupValues {
+                system,
+                frame: first_frame(),
+                tools: &[KEPT_TOOL],
+            };
+            framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests[1].system.starts_with(REBUILT_SYSTEM), rebuilds);
+        assert!(requests[1].system.contains(model_id) == rebuilds);
+        let sent = notes(&requests[1].messages);
+        if rebuilds {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent.len(), 1);
+            assert!(note_text(sent[0]).contains(model_id));
+        }
+    });
+}
+
+/// `/reload-context` and a compaction record the prompt and the tools
+/// anew. The model hears how its tools changed, and the values the new
+/// prompt does not hold yet.
+#[test_case(false ; "reload")]
+#[test_case(true ; "compaction")]
+fn a_rebuild_point_records_the_prefix_anew(compaction: bool) {
+    smol::block_on(async {
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let setup = TurnSetupValues {
+            system: FIRST_SYSTEM,
+            frame: first_frame(),
+            tools: &[KEPT_TOOL, GONE_TOOL],
+        };
+        framed_turn(&provider, &mut history, &slot, &model, setup).await;
+        if compaction {
+            history
+                .replace_compacted(vec![Message::user(FIRST_RULES.into())])
+                .unwrap();
+        } else {
+            slot.rebuild();
+        }
+        let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+        agent.system = REBUILT_SYSTEM.into();
+        agent.prefix = Some(slot.clone());
+        agent.frames = PromptFrames {
+            system: first_frame(),
+            current: prompt_frame(FIRST_DAY, FIRST_CWD, false, EDITED_RULES, FIRST_HINT),
+        };
+        let local = [KEPT_TOOL, NEW_TOOL].map(|name| {
+            let tool = crate::tools::local_tool(ToolAudience::MODEL, |_, _| {
+                Box::pin(async { Ok("ran".into()) })
+            });
+            (name.to_owned(), tool)
+        });
+        agent = agent.with_local_tools(Arc::new(HashMap::from(local)));
+        agent.tools = RequestTools::assembled(
+            tool_schemas(&[KEPT_TOOL, NEW_TOOL]),
+            &agent.config,
+            &agent.model,
+        );
+        run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let rebuilt = &requests[1];
+        assert!(rebuilt.system.starts_with(REBUILT_SYSTEM));
+        assert_eq!(rebuilt.tools, tool_schemas(&[KEPT_TOOL, NEW_TOOL]));
+        let sent: Vec<&str> = notes(&rebuilt.messages)
+            .into_iter()
+            .map(note_text)
+            .collect();
+        assert!(
+            sent.iter().any(|text| text.contains(EDITED_RULES)),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|text| text.contains(NEW_TOOL) && text.contains(GONE_TOOL)),
+            "{sent:?}"
+        );
+    });
+}
+
+/// A tool that left the session stays in the recorded tool list, and a
+/// call to it is refused with a reason before it runs. The user hears
+/// once that `/reload-context` brings the new list.
+#[test]
+fn a_call_to_a_retired_tool_is_refused() {
+    smol::block_on(async {
+        let provider = MockProvider::replying_then(
+            vec![
+                text_response(StopReason::EndTurn),
+                tool_use_response(GONE_TOOL, serde_json::json!({})),
+            ],
+            || text_response(StopReason::EndTurn),
+        );
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let model = default_model();
+        let mut posted = 0;
+        for tools in [&[KEPT_TOOL, GONE_TOOL][..], &[KEPT_TOOL], &[KEPT_TOOL]] {
+            let setup = TurnSetupValues {
+                system: FIRST_SYSTEM,
+                frame: first_frame(),
+                tools,
+            };
+            let events = framed_turn(&provider, &mut history, &slot, &model, setup).await;
+            posted += events
+                .iter()
+                .filter(|envelope| {
+                    matches!(&envelope.event, AgentEvent::Post(post) if post.text == TOOLS_CHANGED_NOTICE)
+                })
+                .count();
+        }
+        assert_eq!(posted, 1);
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        let listed = tool_schemas(&[KEPT_TOOL, GONE_TOOL]);
+        assert!(requests.iter().all(|request| request.tools == listed));
+        let refused = requests[2]
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((content.as_str(), *is_error)),
+                _ => None,
+            });
+        assert_eq!(refused, Some((tool_dispatch::RETIRED_TOOL_REJECTION, true)));
+    });
+}
+
+/// An MCP server that connects after the tools were recorded brings its
+/// tools after them, with the system prompt and recorded tools kept.
+#[test]
+fn mcp_tools_that_arrive_later_follow_the_recorded_tools() {
+    smol::block_on(async {
+        let (connecting, publish, _commands) = gated_session(&[(MCP_PROBE, MCP_PROBE)]);
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let mut history = History::new(Vec::new());
+        let slot = PrefixSlot::default();
+        let mut publish = Some(publish);
+        for system in [FIRST_SYSTEM, REBUILT_SYSTEM] {
+            let (mut agent, _events) = make_agent(dyn_provider(&provider), &mut history);
+            agent.system = system.into();
+            agent.prefix = Some(slot.clone());
+            agent.mcp = Some(connecting.clone());
+            agent.tools =
+                RequestTools::assembled(tool_schemas(&[KEPT_TOOL]), &agent.config, &agent.model);
+            run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            drop(agent);
+            if let Some(publish) = publish.take() {
+                publish();
+            }
+        }
+        let requests: Vec<Captured> = provider.requests.drain().collect();
+        assert_eq!(requests[1].system, requests[0].system);
+        let first = tool_names(&requests[0].tools);
+        let second = tool_names(&requests[1].tools);
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(second.len(), first.len() + 1);
+        assert!(second[first.len()].ends_with(MCP_PROBE), "{second:?}");
+    });
 }

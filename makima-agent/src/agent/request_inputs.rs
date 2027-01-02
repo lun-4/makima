@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::history::{HistorySnapshot, close_dangling_tool_calls};
+use super::prefix::PrefixSlot;
 use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
@@ -85,6 +86,21 @@ impl ToolPin {
 pub struct RequestTool {
     pub(crate) pin: Option<ToolPin>,
     pub descriptor: StoredToolDescriptor,
+}
+
+impl RequestTool {
+    /// A tool that joins a request whenever it is there, after the tools an
+    /// agent recorded: one a plugin attached, or one of MCP, whose servers
+    /// connect and whose deferred tools load while a session runs.
+    pub(crate) fn joins_live(&self) -> bool {
+        matches!(
+            &self.pin,
+            Some(
+                ToolPin::Attachment(_)
+                    | ToolPin::Route(TurnToolRoute::Mcp(_) | TurnToolRoute::ToolSearch)
+            )
+        )
+    }
 }
 
 /// The system prompt, tools, provider, model and options of one request.
@@ -377,6 +393,8 @@ pub struct RequestAssembly {
     /// The manager whose tool attachments an assembly without a lease
     /// advertises, as the agent's next turn would.
     pub manager: Option<AgentManagerHandle>,
+    /// The system prompt and tools the agent keeps sending.
+    pub prefix: PrefixSlot,
 }
 
 pub type RequestAssembler = Arc<

@@ -780,6 +780,11 @@ impl History {
         self.publish_logged(false, Vec::new());
     }
 
+    /// Journals {changes} with the history as it is.
+    pub(crate) fn record_changes(&mut self, changes: Vec<JournalChange>) {
+        self.publish_logged(false, changes);
+    }
+
     fn publish_replacement(&mut self) {
         self.publish_logged(true, Vec::new());
     }
