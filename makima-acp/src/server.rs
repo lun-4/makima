@@ -1646,13 +1646,21 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
                 AcpError::internal_error().data(json_str(&error.to_string()))
             }
         })?;
+    let snapshot = match current_model(&snapshot).filter(|_| config_id == MODEL_OPTION_ID) {
+        Some(model) => {
+            srv.catalog.record(&model);
+            coordinator
+                .update_model_values(|| srv.catalog.ranked())
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(session = %coordinator.session_id(), %error, "failed to publish the listed models");
+                    snapshot
+                })
+        }
+        None => snapshot,
+    };
     let projection = session.option_projection.as_ref().ok_or_else(no_session)?;
     projection.apply(&snapshot);
-    if config_id == MODEL_OPTION_ID
-        && let Some(model) = current_model(&snapshot)
-    {
-        srv.catalog.record(&model);
-    }
     Ok(AgentResponse::SetSessionConfigOptionResponse(
         SetSessionConfigOptionResponse::new(methods::session_config_options(
             &snapshot,
