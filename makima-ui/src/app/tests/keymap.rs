@@ -220,7 +220,7 @@ fn cut_leaves_the_images_it_did_not_copy() {
 fn cut_keeps_a_prompt_that_waits_for_its_agent() {
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
     app.clipboard = ClipboardState::stub(None);
-    app.input_box.handle_paste(PROMPT);
+    app.update(Msg::Paste(PROMPT.into()));
     let agent = app.selected_agent_id().unwrap();
     app.waking_agents.insert(agent);
 
@@ -229,20 +229,32 @@ fn cut_keeps_a_prompt_that_waits_for_its_agent() {
     assert_eq!(app.input_box.buffer.value(), PROMPT);
 }
 
-#[test]
-fn the_background_hint_follows_its_key() {
+#[test_case(MOVED_TO, KeymapRhs::Action(BuiltinAction::MoveToBackground), Some(MOVED_LABEL) ; "moved")]
+#[test_case((kb::BACKGROUND.code, kb::BACKGROUND.modifiers), KeymapRhs::Released, None ; "released")]
+fn the_background_hint_follows_its_key(
+    key: (KeyCode, KeyModifiers),
+    rhs: KeymapRhs,
+    label: Option<&str>,
+) {
     let mut app = streaming_app();
+    bind(&mut app, key, rhs);
+    rendered(&mut app);
+    app.update(agent_msg(AgentEvent::Post(Post {
+        text: PROMPT.into(),
+        level: PostLevel::Info,
+        agent: None,
+    })));
     app.update(agent_msg(tool_start("call_hint", "bash")));
-    let moved = KeymapRhs::Action(BuiltinAction::MoveToBackground);
-    bind(&mut app, MOVED_TO, moved);
-    assert!(rendered(&mut app).contains(&format!("{MOVED_LABEL} {BACKGROUND_HINT}")));
 
-    bind(
-        &mut app,
-        (kb::BACKGROUND.code, kb::BACKGROUND.modifiers),
-        KeymapRhs::Released,
-    );
-    assert!(!rendered(&mut app).contains(BACKGROUND_HINT));
+    let text = rendered(&mut app);
+
+    match label {
+        Some(label) => assert!(
+            text.contains(&format!("{label} {BACKGROUND_HINT}")),
+            "{text}"
+        ),
+        None => assert!(!text.contains(BACKGROUND_HINT), "{text}"),
+    }
 }
 
 #[test]
