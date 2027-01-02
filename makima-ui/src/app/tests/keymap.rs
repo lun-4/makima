@@ -21,6 +21,7 @@ const PLAN_FILE: &str = "plan.md";
 const EDITOR_HINT: &str = "to open in editor";
 const TASKS_HINT: &str = "for Tasks";
 const CHILD: &str = "reviewer";
+const PERM_TOOL: &str = "bash";
 const CTRL_C: (KeyCode, KeyModifiers) = (KeyCode::Char('c'), KeyModifiers::CONTROL);
 const CUT_KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('y'), CTRL_SHIFT);
 const PLUGIN_DESC: &str = "Say hello";
@@ -108,6 +109,18 @@ fn cut_keeps_the_prompt_when_the_copy_fails() {
     };
     assert!(notice.starts_with(COPY_FAILED_PREFIX), "{notice}");
     assert!(notice.contains(COPY_ERROR), "{notice}");
+}
+
+/// OSC 52 is all that is left, and the terminal never says whether it took it.
+#[test]
+fn cut_keeps_the_prompt_when_only_the_terminal_may_have_it() {
+    let mut app = app_with_prompt(None);
+    app.clipboard = ClipboardState::stub_terminal_only();
+
+    press(&mut app, (KeyCode::Char('y'), CTRL_SHIFT));
+
+    assert_eq!(app.input_box.buffer.value(), PROMPT);
+    assert_eq!(notices(&app), [FLASH_PROMPT_SENT_KEPT]);
 }
 
 #[test_case(BuiltinAction::CopyPrompt ; "copy")]
@@ -296,17 +309,57 @@ fn the_help_window_shows_the_keys_as_they_are_bound() {
     assert!(row_of(CUT_ROW).is_none(), "a released action has no row");
 }
 
-#[test]
-fn esc_stops_a_turn_whatever_it_is_bound_to() {
+#[test_case(ESC, BuiltinAction::Help ; "esc_help")]
+#[test_case(ESC, BuiltinAction::DeferInput ; "esc_defer_input")]
+#[test_case(ESC, BuiltinAction::ResumeAutoScroll ; "esc_resume_auto_scroll")]
+#[test_case(CTRL_C, BuiltinAction::Help ; "ctrl_c_help")]
+#[test_case(CTRL_C, BuiltinAction::DeferInput ; "ctrl_c_defer_input")]
+#[test_case(CTRL_C, BuiltinAction::ResumeAutoScroll ; "ctrl_c_resume_auto_scroll")]
+fn stop_key_stops_a_turn_whatever_it_is_bound_to(
+    key: (KeyCode, KeyModifiers),
+    action: BuiltinAction,
+) {
     let mut app = streaming_app();
     app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
     app.last_esc = Some(Instant::now());
-    bind(&mut app, ESC, KeymapRhs::Action(BuiltinAction::Help));
+    bind(&mut app, key, KeymapRhs::Action(action));
 
-    let actions = press(&mut app, ESC);
+    let actions = press(&mut app, key);
 
     assert!(matches!(actions.first(), Some(Action::CancelAgent)));
     assert!(!app.help_modal.is_open());
+}
+
+/// What is asked takes the key first; once it is put off, the key stops the turn.
+#[test_case(ESC ; "esc")]
+#[test_case(CTRL_C ; "ctrl_c")]
+fn stop_key_bound_to_defer_input_puts_off_what_is_asked(key: (KeyCode, KeyModifiers)) {
+    let mut app = streaming_app();
+    bind(&mut app, key, KeymapRhs::Action(BuiltinAction::DeferInput));
+    open_permission(&mut app, PERM_TOOL);
+
+    press(&mut app, key);
+    assert!(app.is_put_off());
+
+    app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
+    app.last_esc = Some(Instant::now());
+    let actions = press(&mut app, key);
+    assert!(matches!(actions.first(), Some(Action::CancelAgent)));
+}
+
+#[test_case(ESC ; "esc")]
+#[test_case(CTRL_C ; "ctrl_c")]
+fn stop_key_stops_a_turn_while_a_plan_is_ready(key: (KeyCode, KeyModifiers)) {
+    let mut app = streaming_app();
+    app.ui_config.flash_duration_ms = WAITS_FOR_SECOND_ESC_MS;
+    app.last_esc = Some(Instant::now());
+    app.state.plan = PlanState::Ready(PathBuf::from(PLAN_FILE));
+    set_root_mode(&mut app, Mode::Plan);
+    bind(&mut app, key, KeymapRhs::Action(BuiltinAction::PlanToggle));
+
+    let actions = press(&mut app, key);
+
+    assert!(matches!(actions.first(), Some(Action::CancelAgent)));
 }
 
 #[test]

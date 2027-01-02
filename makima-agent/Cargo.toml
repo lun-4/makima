@@ -46,6 +46,10 @@ getrandom = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "std"] }
+signal-hook-registry = { workspace = true }
+
+[target.'cfg(not(unix))'.dependencies]
+async-signal = { workspace = true }
 
 [dev-dependencies]
 makima-client = { workspace = true, features = ["test-support"] }

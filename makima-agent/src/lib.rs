@@ -60,6 +60,7 @@ pub mod plan_state;
 pub mod prompt;
 pub mod session;
 pub mod state;
+pub mod stop;
 pub use state::{
     RawStateSnapshot, StateAccess, StateChangeEvent, StateChangeReason, StateEdit, StateError,
     StateRevision, StateScope, StateSlot, StateSlotSpec, StateSnapshot,

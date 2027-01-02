@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use async_signal::{Signal, Signals};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
-use futures_lite::StreamExt;
+use makima_agent::stop::StopRequest;
+use makima_cli::{Front, run_until_stopped};
 use makima_domain::LockExt;
 use makima_lua::Leaving;
 use makima_lua::session_host::SHUTDOWN_LIMIT;
@@ -98,8 +98,15 @@ fn tell(message: &Launched) -> Result<()> {
 }
 
 pub(super) fn run(cli: &Cli, started_by: Option<&str>, cwd: &Path) -> Result<()> {
+    run_until_stopped(Front::Server, |stop, _| {
+        serve_daemon(cli, started_by, cwd, stop)
+    })
+}
+
+fn serve_daemon(cli: &Cli, started_by: Option<&str>, cwd: &Path, stop: &StopRequest) -> Result<()> {
     let leaving = LeaveNow(Arc::new(Mutex::new(Phase::Starting)));
     leave_with_launcher(leaving.clone()).context("watch the daemon")?;
+    leave_on_request(stop.clone(), leaving.clone()).context("watch for signals")?;
     let served = check_version(started_by).and_then(|()| serve(cli, cwd, &leaving));
     if let Err(error) = served {
         // Said once: the daemon tells the user.
@@ -140,7 +147,6 @@ fn serve(cli: &Cli, cwd: &Path, leaving: &LeaveNow) -> Result<()> {
             now: leaving.serving(),
         })
         .context("listen for the daemon")?;
-    leave_on_signal(leaving.clone());
     let address = served.address();
     let told = tell(&Launched::Ready(Started {
         listening: Listening {
@@ -182,35 +188,14 @@ fn leave_with_store(store: Arc<dyn Store>, leaving: LeaveNow) -> io::Result<()> 
 }
 
 /// Asked to stop, the worker saves like at the end of the daemon.
-fn leave_on_signal(leaving: LeaveNow) {
-    let watching = thread::Builder::new()
+fn leave_on_request(stop: StopRequest, leaving: LeaveNow) -> io::Result<()> {
+    thread::Builder::new()
         .name(SIGNAL_THREAD.into())
         .spawn(move || {
-            let mut signals = match Signals::new(stop_signals()) {
-                Ok(signals) => signals,
-                Err(error) => return warn!(%error, "signals are not handled"),
-            };
-            if smol::block_on(signals.next()).is_some() {
-                leaving.leave_in_time(SIGNALLED);
-            }
-        });
-    if let Err(error) = watching {
-        warn!(%error, "signals are not handled");
-    }
-}
-
-/// A hangup that `nohup` had ignored stays so, for what the agents start too.
-#[cfg(unix)]
-fn stop_signals() -> Vec<Signal> {
-    let mut signals = vec![Signal::Int, Signal::Term];
-    if !makima_ui::is_ignored(libc::SIGHUP) {
-        signals.push(Signal::Hup);
-    }
-    signals
-}
-#[cfg(not(unix))]
-fn stop_signals() -> Vec<Signal> {
-    vec![Signal::Int]
+            smol::block_on(stop.requested());
+            leaving.leave_in_time(SIGNALLED);
+        })?;
+    Ok(())
 }
 
 /// Nobody reads what is printed from here on, and once the launcher is gone

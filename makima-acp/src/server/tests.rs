@@ -56,6 +56,7 @@ use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
+use makima_agent::stop::StopRequest;
 use makima_agent::test_util::{GateCall, HANG_GUARD, TINY_PNG, gated_writer};
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
@@ -900,6 +901,7 @@ fn test_params(model: Model, cwd: PathBuf) -> AcpParams {
         trust_policy: Arc::default(),
         inherit_mcp: false,
         elsewhere: None,
+        stop: StopRequest::default(),
     }
 }
 
@@ -6589,6 +6591,50 @@ fn a_switched_model_leads_the_models_of_the_next_session(by_option: bool) {
     });
 }
 
+/// A switch over ACP puts the model first in the models of its own session:
+/// in the answer to the option, and in what the client hears after a command.
+#[test_case(true ; "config_option")]
+#[test_case(false ; "model_command")]
+fn a_switched_model_leads_the_models_of_its_own_session(by_option: bool) {
+    smol::block_on(async {
+        let auth = FakeAuth::new(AuthState::Saved);
+        let mut session = AuthSession::open(&auth).await;
+        assert_eq!(session.offered, [CURRENT_SPEC, OTHER_SPEC]);
+        let id = session
+            .srv
+            .session
+            .as_ref()
+            .unwrap()
+            .handle
+            .session_id
+            .to_string();
+        let switched = (
+            OTHER_SPEC.to_owned(),
+            vec![OTHER_SPEC.to_owned(), CURRENT_SPEC.to_owned()],
+        );
+
+        if by_option {
+            let request = serde_json::json!({
+                "params": { "sessionId": id, "configId": MODEL_OPTION_ID, "value": OTHER_SPEC }
+            });
+            let response = handle_set_config(&mut session.srv, &request).await.unwrap();
+            let AgentResponse::SetSessionConfigOptionResponse(response) = response else {
+                panic!("expected config option response");
+            };
+            let options = serde_json::to_value(&response.config_options).unwrap();
+            assert_eq!(offered_models(&options), Some(switched));
+        } else {
+            let command = format!("/model \"{OTHER_SPEC}\"");
+            let request = RequestId::Number(MODEL_COMMAND_REQUEST);
+            dispatch_prompt(&mut session.srv, &command, false, &request)
+                .await
+                .unwrap();
+            while updated_models(&session.out_rx).await != switched {}
+        }
+        close_session(&mut session.srv).await;
+    });
+}
+
 #[test]
 fn lost_credentials_shrink_the_client_catalog() {
     smol::block_on(async {
@@ -7229,6 +7275,76 @@ fn input_end_drops_a_stuck_dispatch_once_the_output_is_gone() {
         turns.assert_untouched();
         assert_eq!(
             prompt_terminal(&out_rx, STUCK_PROMPT_ID).await["result"]["stopReason"],
+            CANCELLED
+        );
+    });
+}
+
+#[derive(Clone, Copy)]
+enum RunningWork {
+    Turn,
+    StuckDispatch,
+}
+
+/// A stop cancels what the client waits for instead of finishing it, whether
+/// its input is still open or already ended, and closes the session.
+#[test_case(RunningWork::Turn, true ; "turn_with_input_open")]
+#[test_case(RunningWork::Turn, false ; "turn_after_input_end")]
+#[test_case(RunningWork::StuckDispatch, true ; "stuck_dispatch")]
+fn a_stop_answers_the_running_prompt_cancelled(running: RunningWork, input_open: bool) {
+    const STUCK_COMMAND: &str = "/stuck";
+    const RUNNING_PROMPT: &str = "running prompt";
+    const PROMPT_ID: i64 = 44;
+    const SERVED_WITHOUT_STOP: &str = "the server ended before the stop";
+    const STILL_SERVING: &str = "the session did not close after a stop";
+    smol::block_on(async {
+        let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+        install_command(&mut srv, STUCK_COMMAND, Arc::new(StuckCommand));
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        let id = RequestId::Number(PROMPT_ID);
+        match running {
+            RunningWork::Turn => {
+                handle_prompt(
+                    &mut srv,
+                    &prompt_request(&session_id, RUNNING_PROMPT, false),
+                    &id,
+                )
+                .await
+                .unwrap();
+                assert_eq!(turns.next_text().await, RUNNING_PROMPT);
+            }
+            RunningWork::StuckDispatch => {
+                start_prompt(
+                    &mut srv,
+                    &prompt_request(&session_id, STUCK_COMMAND, false),
+                    &id,
+                )
+                .unwrap();
+            }
+        }
+        let params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            PathBuf::from("/project"),
+        );
+        let (lines_tx, lines) = flume::unbounded::<String>();
+        let _input = input_open.then_some(lines_tx);
+        {
+            let mut serving = Box::pin(serve_input(
+                &mut srv,
+                &lines,
+                &params,
+                smol::future::pending(),
+            ));
+            assert!(
+                poll_once(&mut serving).await.is_none(),
+                "{SERVED_WITHOUT_STOP}"
+            );
+            params.stop.request_for_test();
+            within(serving, STILL_SERVING).await;
+        }
+        assert!(srv.session.is_none());
+        assert_eq!(
+            prompt_terminal(&out_rx, PROMPT_ID).await["result"]["stopReason"],
             CANCELLED
         );
     });
@@ -8236,27 +8352,68 @@ impl Write for ClosedOutput {
     }
 }
 
-/// The writer ends while messages can still come, which is what stops the
-/// server from waiting for work that nobody would read.
+/// The writer ends while messages can still come and loses the client, which
+/// stops the server on every system instead of serving nobody.
 #[test]
 fn the_writer_ends_once_the_client_stops_reading() {
     let (out_tx, out_rx) = flume::unbounded();
     out_tx.send(Value::Null).unwrap();
-    smol::block_on(within(
-        write_messages(out_rx, ClosedOutput),
-        WRITER_OUTLIVED_OUTPUT,
-    ));
+    let stop = StopRequest::default();
+    let output_closed = spawn_writer(out_rx, ClosedOutput, stop.clone()).unwrap();
+    smol::block_on(within(output_ended(&output_closed), WRITER_OUTLIVED_OUTPUT));
+    assert!(stop.is_requested());
+    assert!(stop.is_client_gone());
 }
 
-#[cfg(target_os = "linux")]
+/// Blocks every write until the test lets it fail, as a full pipe does while
+/// the client reads nothing.
+struct BlockedOutput(Receiver<()>);
+
+impl Write for BlockedOutput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A client that stopped reading holds a write forever, and a stop still
+/// closes the session and gives up on the output after its limit.
 #[test]
-fn a_lost_client_is_noticed_without_a_write() {
-    const UNNOTICED: &str = "a closed output was not noticed";
-    let (client, output) = std::io::pipe().unwrap();
+fn a_stop_closes_the_session_while_a_write_blocks() {
+    const RUNNING_PROMPT: &str = "running prompt";
+    const PROMPT_ID: i64 = 45;
+    const STILL_SERVING: &str = "the session did not close while a write blocked";
+    const STILL_FLUSHING: &str = "the stop waited for a blocked write";
+    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+    let (_unblock, blocked) = flume::bounded::<()>(0);
+    let output_closed =
+        spawn_writer(out_rx, BlockedOutput(blocked), StopRequest::default()).unwrap();
     smol::block_on(async {
-        let mut gone = Box::pin(reader_gone(output));
-        assert!(smol::future::poll_once(&mut gone).await.is_none());
-        drop(client);
-        within(gone, UNNOTICED).await;
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        handle_prompt(
+            &mut srv,
+            &prompt_request(&session_id, RUNNING_PROMPT, false),
+            &RequestId::Number(PROMPT_ID),
+        )
+        .await
+        .unwrap();
+        assert_eq!(turns.next_text().await, RUNNING_PROMPT);
+        let params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            PathBuf::from("/project"),
+        );
+        let (_lines_tx, lines) = flume::unbounded::<String>();
+        params.stop.request_for_test();
+        within(
+            serve_input(&mut srv, &lines, &params, output_ended(&output_closed)),
+            STILL_SERVING,
+        )
+        .await;
+        assert!(srv.session.is_none());
+        within(output_flushed(&output_closed, &params.stop), STILL_FLUSHING).await;
     });
 }

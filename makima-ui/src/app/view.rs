@@ -365,7 +365,9 @@ impl App {
             frame.render_widget(Line::styled(hint, t.tool_dim), area);
             return;
         }
-        let line = match keybindings::key_of(BuiltinAction::DeferInput) {
+        let key =
+            keybindings::key_of(BuiltinAction::DeferInput).filter(|_| !self.defer_key_stops_turn());
+        let line = match key {
             Some(key) => Line::from(vec![
                 Span::styled("(", t.tool_dim),
                 Span::styled(key, t.keybind_key),

@@ -162,6 +162,7 @@ const RESTART_HINT: &str = "Press Enter to go on with the session here.";
 pub(crate) const DAEMON_LOST_MSG: &str = "The ukai daemon stopped, and this session with it. It goes on there once `makima ukai daemon` runs again. Without the daemon:";
 const FLASH_COPIED: &str = "Copied selection";
 pub(crate) const FLASH_PROMPT_COPIED: &str = "Copied prompt";
+const FLASH_PROMPT_SENT_KEPT: &str = "Sent the prompt to the terminal's clipboard and kept it, as the terminal may not have taken it";
 pub(crate) const COPY_FAILED_PREFIX: &str = "Copy failed: ";
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
@@ -939,16 +940,21 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: &str) {
-        self.copy_flashing(text, FLASH_COPIED);
+        self.copy_flashing(text, FLASH_COPIED, FLASH_COPIED);
     }
 
-    /// Whether {text} is on the clipboard now, which {copied} says.
-    fn copy_flashing(&mut self, text: &str, copied: &'static str) -> bool {
+    /// Whether {text} is surely on the clipboard now, which {copied} says.
+    /// {sent} says that it went only to the terminal, which does not confirm.
+    fn copy_flashing(&mut self, text: &str, copied: &'static str, sent: &'static str) -> bool {
         match self.clipboard.copy_text(text) {
             Ok(CopyResult::Noop) => false,
             Ok(CopyResult::Copied) => {
                 self.notify(Notice::info(copied));
                 true
+            }
+            Ok(CopyResult::Sent) => {
+                self.notify(Notice::info(sent));
+                false
             }
             Err(error) => {
                 self.notify(Notice::error(format!("{COPY_FAILED_PREFIX}{error}")));
@@ -1721,8 +1727,11 @@ impl App {
     }
 
     fn dispatch_overlay(&mut self, key: KeyEvent, bound: Option<Bound>) -> Option<Vec<Action>> {
-        // It is consumed also when nothing is asked.
-        if bound == Some(Bound::Action(BuiltinAction::DeferInput)) {
+        // It is consumed also when nothing is asked, unless it stops the turn.
+        let asks = matches!(self.front(), Front::Permission | Front::Question);
+        if bound == Some(Bound::Action(BuiltinAction::DeferInput))
+            && (asks || !self.stops_turn(key))
+        {
             return Some(self.run_builtin(BuiltinAction::DeferInput));
         }
 
@@ -1829,7 +1838,10 @@ impl App {
             return Some(vec![]);
         }
 
-        if keybindings::is_key_of(BuiltinAction::PlanToggle, key) && self.plan_toggle_ready() {
+        if keybindings::is_key_of(BuiltinAction::PlanToggle, key)
+            && self.plan_toggle_ready()
+            && !self.stops_turn(key)
+        {
             return Some(self.run_builtin(BuiltinAction::PlanToggle));
         }
 
@@ -2124,10 +2136,10 @@ impl App {
             BuiltinAction::DeferInput => self.toggle_put_off(),
             BuiltinAction::ToggleMode if self.is_bash_input() => {}
             BuiltinAction::ToggleMode => return self.toggle_mode(),
-            BuiltinAction::CopyPrompt => _ = self.copy_prompt(),
+            BuiltinAction::CopyPrompt => _ = self.copy_prompt(FLASH_PROMPT_COPIED),
             BuiltinAction::CutPrompt if self.input_wake_pending() => {}
             BuiltinAction::CutPrompt => {
-                if self.copy_prompt() {
+                if self.copy_prompt(FLASH_PROMPT_SENT_KEPT) {
                     self.input_box.clear_text();
                     self.file_completion.close();
                     self.close_command_palette();
@@ -2149,10 +2161,11 @@ impl App {
         vec![]
     }
 
-    /// Whether the prompt is on the clipboard now. An empty prompt is not.
-    fn copy_prompt(&mut self) -> bool {
+    /// Whether the prompt is surely on the clipboard now. An empty prompt is
+    /// not. {sent} says that it went only to the terminal.
+    fn copy_prompt(&mut self, sent: &'static str) -> bool {
         let text = self.input_box.buffer.value();
-        !text.is_empty() && self.copy_flashing(&text, FLASH_PROMPT_COPIED)
+        !text.is_empty() && self.copy_flashing(&text, FLASH_PROMPT_COPIED, sent)
     }
 
     /// Edits the prompt as {bind}, the key of the field that does it.
@@ -2226,6 +2239,20 @@ impl App {
         self.handle_input_action(InputAction::Recalled(text))
     }
 
+    fn stops_turn(&self, key: KeyEvent) -> bool {
+        is_streaming_stop_key(key) && self.focused_can_cancel()
+    }
+
+    /// Whether the key that puts off an ask stops the running turn instead
+    /// while nothing is asked, so it cannot bring a put off ask back.
+    pub(super) fn defer_key_stops_turn(&self) -> bool {
+        [key::QUIT.to_key_event(), KeyEvent::from(KeyCode::Esc)]
+            .into_iter()
+            .any(|stop| {
+                keybindings::is_key_of(BuiltinAction::DeferInput, stop) && self.stops_turn(stop)
+            })
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
         self.screen.pointer.let_go();
 
@@ -2244,12 +2271,11 @@ impl App {
             return actions;
         }
 
+        // A key that stops a turn does that, whatever it is bound to.
+        let bound = bound.filter(|_| !self.stops_turn(key));
         if bound == Some(Bound::Action(BuiltinAction::ResumeAutoScroll)) {
             return self.run_builtin(BuiltinAction::ResumeAutoScroll);
         }
-
-        // A key that stops a turn does that, whatever it is bound to.
-        let bound = bound.filter(|_| !(is_streaming_stop_key(key) && self.focused_can_cancel()));
         match bound {
             Some(Bound::Callback(id)) => return vec![Action::RunKeybind(id)],
             // Before what the key does when it is not an action.

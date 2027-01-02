@@ -39,6 +39,12 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 /// Where a run leaves pictures of its pages, if it is to.
 const PICTURES_ENV: &str = "MAKIMA_TEST_PICTURES";
+/// What the browser answers an evaluation that the page left for another document.
+const NAVIGATED: [&str; 2] = [
+    "Inspected target navigated or closed",
+    "Execution context was destroyed",
+];
+const TEXT: &str = "document.body ? document.body.innerText : ''";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Screen {
@@ -221,6 +227,11 @@ pub struct Page {
 
 impl Page {
     fn call(&self, method: &str, params: &Value) -> Value {
+        self.try_call(method, params)
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    }
+
+    fn try_call(&self, method: &str, params: &Value) -> Result<Value, Value> {
         let id = self.wire.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tell, answer) = flume::bounded(1);
         self.wire.answers.lock().unwrap().push((id, tell));
@@ -238,23 +249,46 @@ impl Page {
         let mut answer = answer
             .recv_timeout(HANG_GUARD)
             .unwrap_or_else(|error| panic!("the browser does not answer {method}: {error}"));
-        assert!(answer["error"].is_null(), "{method}: {}", answer["error"]);
-        answer["result"].take()
+        match answer["error"].take() {
+            Value::Null => Ok(answer["result"].take()),
+            error => Err(error),
+        }
+    }
+
+    fn evaluate(&self, expression: &str) -> Result<Value, Value> {
+        let params =
+            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
+        let mut result = self.try_call("Runtime.evaluate", &params)?;
+        let thrown = &result["exceptionDetails"];
+        assert!(thrown.is_null(), "{expression}: {thrown}");
+        Ok(result["result"]["value"].take())
     }
 
     /// What an expression comes to, once a promise is settled. An exception fails the test.
     pub fn eval(&self, expression: &str) -> Value {
-        let params =
-            json!({ "expression": expression, "awaitPromise": true, "returnByValue": true });
-        let mut result = self.call("Runtime.evaluate", &params);
-        let thrown = &result["exceptionDetails"];
-        assert!(thrown.is_null(), "{expression}: {thrown}");
-        result["result"]["value"].take()
+        self.evaluate(expression)
+            .unwrap_or_else(|error| panic!("Runtime.evaluate: {error}"))
+    }
+
+    /// As [`Page::eval`], or nothing while the page goes to another document, as a reload does.
+    fn eval_settled(&self, expression: &str) -> Option<Value> {
+        let error = match self.evaluate(expression) {
+            Ok(value) => return Some(value),
+            Err(error) => error,
+        };
+        let message = error["message"].as_str().unwrap_or_default();
+        let navigated = NAVIGATED.iter().any(|it| message.starts_with(it));
+        assert!(navigated, "Runtime.evaluate: {error}");
+        None
     }
 
     pub fn text(&self) -> String {
-        let text = self.eval("document.body ? document.body.innerText : ''");
-        text.as_str().unwrap_or_default().to_owned()
+        self.eval(TEXT).as_str().unwrap_or_default().to_owned()
+    }
+
+    fn text_settled(&self) -> Option<String> {
+        let text = self.eval_settled(TEXT)?;
+        Some(text.as_str().unwrap_or_default().to_owned())
     }
 
     fn wait<T>(&self, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -276,16 +310,20 @@ impl Page {
     }
 
     pub fn wait_for_text(&self, text: &str) {
-        self.wait(text, || self.text().contains(text).then_some(()));
+        self.wait(text, || self.text_settled()?.contains(text).then_some(()));
     }
 
     pub fn wait_until_gone(&self, text: &str) {
         let what = format!("'{text}' to go");
-        self.wait(&what, || (!self.text().contains(text)).then_some(()));
+        self.wait(&what, || {
+            (!self.text_settled()?.contains(text)).then_some(())
+        });
     }
 
     pub fn wait_until(&self, expression: &str) {
-        self.wait(expression, || (self.eval(expression) == true).then_some(()));
+        self.wait(expression, || {
+            (self.eval_settled(expression)? == true).then_some(())
+        });
     }
 
     /// Clicks, as with a mouse, on the control that is called `name`, or whose name begins so. The

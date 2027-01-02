@@ -2133,14 +2133,14 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String
     })
 }
 
+/// Reads {stdout} to its end, also once nobody takes the messages: makima
+/// stops for a client that reads no more.
 fn json_lines(stdout: impl Read + Send + 'static) -> Receiver<Value> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(message) = serde_json::from_str(&line)
-                && tx.send(message).is_err()
-            {
-                break;
+            if let Ok(message) = serde_json::from_str(&line) {
+                let _ = tx.send(message);
             }
         }
     });

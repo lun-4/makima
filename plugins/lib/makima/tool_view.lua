@@ -266,13 +266,28 @@ function ToolView:set_highlight(content, ext)
   return true
 end
 
+-- The first {max} lines of {text} and how many lines follow them, found
+-- without splitting the rest, which can hold millions of lines.
+local function head_lines(text, max)
+  local cut = 0
+  for _ = 1, max do
+    cut = string.find(text, "\n", cut + 1, true)
+    if not cut then
+      return text, 0
+    end
+  end
+  local _, newlines = string.gsub(text, "\n", "\n")
+  return string.sub(text, 1, cut - 1), newlines - max + 1
+end
+
 -- Shows {text} as plain lines at once and swaps in its Markdown rendering
 -- from a background task, then calls {opts.on_rendered} so a caller that
 -- draws the view into a buf of its own redraws. Rendering hops to the
 -- highlight thread, which a busy machine can make slow, so a tool call must
 -- never wait on it. An {opts.prefix} span starts every line, narrowing the
 -- wrap width to fit it. Only the source lines the view keeps are rendered,
--- and the rest count as omitted. Returns false when {text} is empty.
+-- and the rest count as omitted. A rendering that shows no text keeps the
+-- plain lines. Returns false when {text} is empty.
 function ToolView:set_markdown(text, opts)
   opts = opts or {}
   if type(text) ~= "string" then
@@ -293,29 +308,31 @@ function ToolView:set_markdown(text, opts)
       self:append(line)
     end
   end
-  local source_lines = makima.split(text, "\n")
+  local omitted = 0
+  if self.keep == "head" then
+    text, omitted = head_lines(text, self.max_expand_lines)
+  end
+  local function count_omitted()
+    self.skipped = self.skipped + omitted
+    self.all_skipped = self.all_skipped + omitted
+  end
   local plain = {}
-  for _, line in ipairs(source_lines) do
+  for _, line in ipairs(makima.split(text, "\n")) do
     plain[#plain + 1] = { { line } }
   end
   append_lines(plain)
-  local omitted = 0
-  if self.keep == "head" and #source_lines > self.max_expand_lines then
-    omitted = #source_lines - self.max_expand_lines
-    text = table.concat(source_lines, "\n", 1, self.max_expand_lines)
-  end
+  count_omitted()
   local prefix_cols = prefix and utf8.len(prefix) or 0
   local width =
     math.max(makima.ui.terminal_size().cols - ToolView.BODY_CHROME_COLS - prefix_cols, ToolView.MIN_BODY_COLS)
   makima.async.run(function()
     local lines = tool_text.markdown(text, width)
-    if not lines then
+    if not lines or not tool_text.shows_text(lines) then
       return
     end
     self:clear()
     append_lines(lines)
-    self.skipped = self.skipped + omitted
-    self.all_skipped = self.all_skipped + omitted
+    count_omitted()
     self:finish()
     if opts.on_rendered then
       opts.on_rendered()
@@ -455,7 +472,7 @@ end
 function ToolView.restore_markdown(output, is_error, opts)
   if not is_error then
     local md_lines = tool_text.markdown(output, opts.width)
-    if md_lines then
+    if md_lines and tool_text.shows_text(md_lines) then
       return ToolView.restore_lines(md_lines, opts)
     end
   end

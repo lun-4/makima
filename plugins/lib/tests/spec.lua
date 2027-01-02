@@ -1462,6 +1462,49 @@ case("set_markdown_tells_of_one_omitted_line", function()
   eq(view:visible_count(), 1, "the notice is no content row")
 end)
 
+-- Each kept line costs tables, so a document of millions of short lines must
+-- not become one table per line before the cap applies.
+case("set_markdown_builds_only_the_lines_it_keeps", function()
+  local buf = mock_buf()
+  local appended = 0
+  with_markdown(function(run_tasks)
+    local view = ToolView.new(buf, { max_lines = 10, max_expand_lines = 2, keep = "head" })
+    local append = view.append
+    view.append = function(...)
+      appended = appended + 1
+      return append(...)
+    end
+    view:set_markdown(string.rep("line\n", 100000))
+    view:finish()
+    eq(appended, 2, "plain lines built")
+    view:toggle()
+    eq(buf.lines[#buf.lines][1][1], "99998 lines omitted", "before the rendering")
+    run_tasks()
+  end)
+  eq(buf.lines[#buf.lines][1][1], "99998 lines omitted", "after the rendering")
+end)
+
+-- Markdown that the renderer draws as no line at all.
+local RENDERS_NOTHING = "<br>"
+
+case("set_markdown_keeps_plain_lines_when_nothing_renders", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 10 })
+  local original_run = makima.async.run
+  makima.async.run = function(task)
+    task()
+  end
+  local ok, err = pcall(view.set_markdown, view, RENDERS_NOTHING)
+  makima.async.run = original_run
+  assert(ok, tostring(err))
+  eq(buf.lines[1][1][1], RENDERS_NOTHING)
+end)
+
+case("restore_markdown_keeps_plain_lines_when_nothing_renders", function()
+  local buf = ToolView.restore_markdown(RENDERS_NOTHING, false, { width = 80 })
+  eq(buf:get_lines()[1][1][1], RENDERS_NOTHING)
+end)
+
 for _, c in ipairs({
   { "/skills/review/SKILL.md", 1 },
   { "notes.MARKDOWN", 1 },

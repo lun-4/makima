@@ -3,8 +3,13 @@ use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
 
+const NATIVE_UNAVAILABLE: &str = "native clipboard unavailable";
+
 pub enum CopyResult {
     Copied,
+    /// Written for the terminal as OSC 52, which never says whether it took
+    /// it: many remote or locked-down terminals ignore it.
+    Sent,
     Noop,
 }
 
@@ -14,11 +19,13 @@ pub struct ClipboardState {
 
 enum Backend {
     System(Option<Clipboard>),
-    /// Keeps what it was given, or fails with the error it holds.
+    /// Keeps what it was given, or fails with the error it holds. The
+    /// terminal takes OSC 52 only when {terminal_takes}.
     #[cfg(test)]
     Stub {
         copied: Vec<String>,
         error: Option<&'static str>,
+        terminal_takes: bool,
     },
 }
 
@@ -35,6 +42,19 @@ impl ClipboardState {
             backend: Backend::Stub {
                 copied: Vec::new(),
                 error,
+                terminal_takes: false,
+            },
+        }
+    }
+
+    /// Without a native clipboard, so only OSC 52 is left.
+    #[cfg(test)]
+    pub(crate) fn stub_terminal_only() -> Self {
+        Self {
+            backend: Backend::Stub {
+                copied: Vec::new(),
+                error: Some(NATIVE_UNAVAILABLE),
+                terminal_takes: true,
             },
         }
     }
@@ -56,8 +76,12 @@ impl ClipboardState {
                 terminal::copy_to_clipboard,
             ),
             #[cfg(test)]
-            Backend::Stub { copied, error } => {
-                let error = *error;
+            Backend::Stub {
+                copied,
+                error,
+                terminal_takes,
+            } => {
+                let (error, terminal_takes) = (*error, *terminal_takes);
                 Self::copy_text_impl(
                     text,
                     false,
@@ -68,7 +92,13 @@ impl ClipboardState {
                             Ok(())
                         }
                     },
-                    |_| Err(error.unwrap_or_default().to_owned()),
+                    |_| {
+                        if terminal_takes {
+                            Ok(())
+                        } else {
+                            Err(error.unwrap_or_default().to_owned())
+                        }
+                    },
                 )
             }
         }
@@ -97,14 +127,14 @@ impl ClipboardState {
             Err(e) => e,
         };
         match osc52(text) {
-            Ok(()) => Ok(CopyResult::Copied),
+            Ok(()) => Ok(CopyResult::Sent),
             Err(osc52_err) => Err(format!("native ({native_err}); osc52 ({osc52_err})")),
         }
     }
 
     fn copy_native(native: &mut Option<Clipboard>, text: &str) -> Result<(), String> {
         let Some(clipboard) = native else {
-            return Err("native clipboard unavailable".into());
+            return Err(NATIVE_UNAVAILABLE.into());
         };
 
         #[cfg(target_os = "linux")]
@@ -191,7 +221,7 @@ mod tests {
 
     #[test_case(false; "unknown_terminal")]
     #[test_case(true; "supported_terminal")]
-    fn native_failure_is_recovered_by_osc52(supports_osc52: bool) {
+    fn native_failure_falls_back_to_unconfirmed_osc52(supports_osc52: bool) {
         let result = ClipboardState::copy_text_impl(
             TEXT,
             supports_osc52,
@@ -201,7 +231,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(matches!(result, Ok(CopyResult::Copied)));
+        assert!(matches!(result, Ok(CopyResult::Sent)));
     }
 
     #[test_case(false; "unknown_terminal")]
