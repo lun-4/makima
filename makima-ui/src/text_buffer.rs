@@ -311,8 +311,8 @@ impl TextBuffer {
     }
 
     /// Char {x} of line {y}, or the nearer end of the marker it lies inside of
-    /// that is on the drawn row {row}. Where the row {wraps_on}, its end is
-    /// the start of the next row.
+    /// that is on the drawn row {row}, else its other end. Where the row
+    /// {wraps_on}, its end is the start of the next row.
     pub fn beside_markers_on_row(
         &self,
         y: usize,
@@ -320,10 +320,14 @@ impl TextBuffer {
         row: &Range<usize>,
         wraps_on: bool,
     ) -> usize {
-        let nearer = self.beside_markers(y, x);
-        match self.marker_over(y, x) {
-            Some(marker) if wraps_on && nearer == row.end => marker.start,
-            _ => nearer,
+        let Some(marker) = self.marker_over(y, x) else {
+            return x;
+        };
+        let is_on_row = |edge: usize| row.contains(&edge) || (!wraps_on && edge == row.end);
+        match self.beside_markers(y, x) {
+            nearer if is_on_row(nearer) => nearer,
+            nearer if nearer == marker.start => marker.end,
+            _ => marker.start,
         }
     }
 
@@ -519,7 +523,7 @@ impl TextBuffer {
     }
 
     /// The ordered ends of the selection, `None` when it is empty.
-    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
         let anchor = self.clamped(self.anchor?);
         let cursor = self.position();
         (anchor != cursor).then(|| {
