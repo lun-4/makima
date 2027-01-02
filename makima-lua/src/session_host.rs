@@ -112,6 +112,8 @@ pub struct HostParams {
     pub providers: Arc<ProviderRegistry>,
     pub session_defaults: SessionDefaults,
     pub project_config: ProjectConfig,
+    /// `plugins.inherit.mcp`.
+    pub inherit_mcp: bool,
     pub system_prompt: SystemPromptOverride,
 }
 
@@ -288,6 +290,7 @@ impl SessionHost {
             providers,
             session_defaults,
             project_config,
+            inherit_mcp,
             system_prompt,
         } = params;
         let pending = (!needs_login).then(|| Arc::new(PendingProvider::default()));
@@ -298,8 +301,12 @@ impl SessionHost {
         let active = model.id.provider.to_string();
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
         let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
-        let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::prepare(&cwd, project_config.clone(), commands.clone()));
+        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::prepare(
+            &cwd,
+            project_config.clone(),
+            inherit_mcp,
+            commands.clone(),
+        ));
         let orchestration = Arc::new(AgentOrchestration::default().with_catalog(catalog.clone()));
         catalog.attach(&orchestration);
         let blocked_in = mcp_handle.clone();

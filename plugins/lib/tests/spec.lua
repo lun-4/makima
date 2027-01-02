@@ -1997,6 +1997,17 @@ case("list_picker_second_delete_is_as_quick_as_the_first", function()
   eq(rows_left_after({ 0, 500, 30, 30, 1000, 150 }), "c,d", "also after the key was held")
 end)
 
+case("list_picker_delete_waits_through_a_new_size", function()
+  local items = { "a", "b" }
+  local resize = { type = "resize", width = 60, height = 10 }
+  list_picker_probe({ CTRL_D, resize, CTRL_D, ENTER }, items, {
+    on_delete = function()
+      return true
+    end,
+  })
+  eq(table.concat(items, ","), "b")
+end)
+
 case("list_picker_on_delete_can_refuse", function()
   local items = { "kept" }
   local result = list_picker_probe({ CTRL_D, CTRL_D, ENTER }, items, {

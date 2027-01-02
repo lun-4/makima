@@ -8,19 +8,38 @@ local helpers = require("skill_helpers")
 local parse_frontmatter = helpers.parse_frontmatter
 local build_skill_list = helpers.build_skill_list
 local parse_bool = helpers.parse_bool
+local skill_fields = helpers.skill_fields
 
 local MAKIMA_SKILL_DIR = ".makima/skills"
-local PROJECT_SKILL_DIRS = {
-  MAKIMA_SKILL_DIR,
-  ".claude/skills",
-  ".opencode/skills",
-  ".agents/skills",
-}
-local GLOBAL_SKILL_DIRS = {
-  ".claude/skills",
-  ".config/opencode/skills",
-  ".agents/skills",
-}
+local SHARED_SKILL_DIR = ".agents/skills"
+local PROJECT_SKILL_DIRS = { MAKIMA_SKILL_DIR, SHARED_SKILL_DIR }
+local GLOBAL_SKILL_DIRS = { SHARED_SKILL_DIR }
+local SKIPPED = "skipped the skill %s: its %s must be a non-empty string"
+
+-- Where skills are looked for, under the home directory and under each folder
+-- of the project, lowest precedence first. These are makima's own; another
+-- plugin adds folders by wrapping this slot, as inherit does for the skills of
+-- other coding agents. Makima's own win over every folder added, wherever it
+-- is in the list.
+local skill_dirs = makima.api.declare_slot("skill.dirs", function()
+  return { global = table.clone(GLOBAL_SKILL_DIRS), project = table.clone(PROJECT_SKILL_DIRS) }
+end)
+
+local function is_own(own_dirs, rel)
+  return table.find(own_dirs, rel) ~= nil
+end
+
+-- Each broken skill is told once, though every lookup scans again.
+local reported = {}
+
+local function report_skipped(path, field)
+  local notice = string.format(SKIPPED, path, field)
+  if not reported[notice] then
+    reported[notice] = true
+    makima.log.warn(notice)
+    makima.notify(notice)
+  end
+end
 
 local function scan_skill_dir(dir, skills)
   local entries = makima.fs.dir(dir)
@@ -33,11 +52,13 @@ local function scan_skill_dir(dir, skills)
       local content = makima.fs.read(skill_path)
       if content then
         local fm, body = parse_frontmatter(content)
-        if body and #body > 0 then
-          local name = (fm and fm.name) or entry[1]
-          skills[name] = {
-            name = name,
-            description = (fm and fm.description) or "",
+        local fields, fault = skill_fields(fm, entry[1])
+        if not fields then
+          report_skipped(skill_path, fault)
+        elseif #body > 0 then
+          skills[fields.name] = {
+            name = fields.name,
+            description = fields.description,
             content = body,
             location = skill_path,
             disable_model_invocation = parse_bool(fm["disable-model-invocation"]),
@@ -120,23 +141,29 @@ local function discover_skills(cwd)
     add_builtin_skill(skills, skill_creator)
   end
 
-  local config = makima.env.config_dir()
-  if config then
-    scan_skill_dir(makima.fs.joinpath(config, "skills"), skills)
-  end
-
+  local dirs = skill_dirs()
   local home = makima.uv.os_homedir()
-  if home then
-    for _, rel in ipairs(GLOBAL_SKILL_DIRS) do
-      scan_skill_dir(makima.fs.joinpath(home, rel), skills)
-    end
-  end
-
+  local config = makima.env.config_dir()
   local no_project = makima.env.no_project()
-  for _, ancestor in ipairs(find_project_ancestors(cwd)) do
-    for _, rel in ipairs(PROJECT_SKILL_DIRS) do
-      if not (no_project and rel == MAKIMA_SKILL_DIR) then
-        scan_skill_dir(makima.fs.joinpath(ancestor, rel), skills)
+  local ancestors = find_project_ancestors(cwd)
+  -- The added folders first and makima's own after them, so the last found,
+  -- which wins, is makima's own.
+  for _, own in ipairs({ false, true }) do
+    if own and config then
+      scan_skill_dir(makima.fs.joinpath(config, "skills"), skills)
+    end
+    if home then
+      for _, rel in ipairs(dirs.global) do
+        if is_own(GLOBAL_SKILL_DIRS, rel) == own then
+          scan_skill_dir(makima.fs.joinpath(home, rel), skills)
+        end
+      end
+    end
+    for _, ancestor in ipairs(ancestors) do
+      for _, rel in ipairs(dirs.project) do
+        if is_own(PROJECT_SKILL_DIRS, rel) == own and not (no_project and rel == MAKIMA_SKILL_DIR) then
+          scan_skill_dir(makima.fs.joinpath(ancestor, rel), skills)
+        end
       end
     end
   end

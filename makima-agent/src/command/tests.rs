@@ -638,16 +638,17 @@ fn discover_project_overrides_global() {
     )
     .unwrap();
 
-    let commands = discover_commands_inner(project.path(), None, Some(global.path()), false);
+    let commands = discover_commands_inner(project.path(), None, Some(global.path()), false, true);
     let overlap: Vec<_> = commands.iter().filter(|c| c.name == "overlap").collect();
     assert_eq!(overlap.len(), 1);
     assert_eq!(overlap[0].description, "Project version");
     assert_eq!(overlap[0].scope, CommandScope::Project);
 }
 
-#[test_case(false ; "both_sources")]
-#[test_case(true ; "no_project_skips_makima")]
-fn discover_supports_both_dir_sources(ignore_project: bool) {
+#[test_case(false, true ; "both_sources")]
+#[test_case(true, true ; "no_project_skips_makima")]
+#[test_case(false, false ; "without_inherited_skills_skips_claude")]
+fn discover_supports_both_dir_sources(ignore_project: bool, inherit_skills: bool) {
     let dir = TempDir::new().unwrap();
 
     for (cmd_dir, filename) in [
@@ -659,10 +660,27 @@ fn discover_supports_both_dir_sources(ignore_project: bool) {
         fs::write(path.join(filename), "Content").unwrap();
     }
 
-    let commands = discover_commands_inner(dir.path(), None, None, ignore_project);
+    let commands = discover_commands_inner(dir.path(), None, None, ignore_project, inherit_skills);
     let names: Vec<_> = commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names.contains(&"a-cmd"), !ignore_project);
-    assert!(names.contains(&"b-cmd"));
+    assert_eq!(names.contains(&"b-cmd"), inherit_skills);
+}
+
+#[test_case(true ; "inherited")]
+#[test_case(false ; "not_inherited")]
+fn claude_commands_in_home_follow_inherited_skills(inherit_skills: bool) {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let cmd_dir = home.path().join(CLAUDE_COMMANDS_DIR);
+    fs::create_dir_all(&cmd_dir).unwrap();
+    fs::write(cmd_dir.join("home-cmd.md"), "Content").unwrap();
+
+    let commands =
+        discover_commands_inner(cwd.path(), Some(home.path()), None, false, inherit_skills);
+    assert_eq!(
+        commands.iter().any(|c| c.name == "home-cmd"),
+        inherit_skills
+    );
 }
 
 #[test]
@@ -673,7 +691,7 @@ fn discover_ignores_non_md_files() {
     fs::write(cmd_dir.join("valid.md"), "Content").unwrap();
     fs::write(cmd_dir.join("invalid.txt"), "Content").unwrap();
 
-    let commands = discover_commands_inner(dir.path(), None, None, false);
+    let commands = discover_commands_inner(dir.path(), None, None, false, true);
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "valid");
 }

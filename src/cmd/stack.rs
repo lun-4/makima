@@ -8,7 +8,7 @@ use color_eyre::eyre::{Context, bail};
 use makima_agent::command::{self, CustomCommand};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectDecision, TrustAnswer};
-use makima_config::{Config, ProjectConfig, load_env_files};
+use makima_config::{Config, PluginsConfig, ProjectConfig, load_env_files};
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelPolicy, Timeouts};
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
@@ -71,11 +71,16 @@ impl Stack {
     }
 }
 
-fn discover_commands(disable: bool, cwd: &Path, project: &ProjectConfig) -> Vec<CustomCommand> {
+fn discover_commands(
+    disable: bool,
+    cwd: &Path,
+    project: &ProjectConfig,
+    plugins: &PluginsConfig,
+) -> Vec<CustomCommand> {
     if disable {
         return Vec::new();
     }
-    command::discover_commands(cwd, project)
+    command::discover_commands(cwd, project, plugins)
 }
 
 fn build_stack(build: Build<'_>, trust: &ProjectDecision) -> Result<(Stack, Vec<String>)> {
@@ -114,7 +119,7 @@ fn build_stack(build: Build<'_>, trust: &ProjectDecision) -> Result<(Stack, Vec<
     super::start_logging_and_load_builtins(&mut plugin_host, &config)
         .context("load builtin plugins")?;
 
-    let commands = discover_commands(cli.no_commands, cwd, &trust.project_config);
+    let commands = discover_commands(cli.no_commands, cwd, &trust.project_config, &config.plugins);
 
     let providers = plugin_host
         .provider_registry(Timeouts::from(&config.provider), tiers.clone())
@@ -591,7 +596,7 @@ mod tests {
             stack.config.ui.theme.as_deref(),
             trusted.then_some("saved-theme")
         );
-        let (mcp, errors) = mcp::config::load_config(&cwd, trust.project_config.clone());
+        let (mcp, errors) = mcp::config::load_config(&cwd, trust.project_config.clone(), false);
         assert!(errors.is_empty());
         assert!(!mcp.mcp.contains_key(LAUNCH_MCP));
         assert_eq!(mcp.mcp.contains_key(SAVED_MCP), trusted);

@@ -2,7 +2,9 @@ package pm.l4.ukai.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -17,7 +19,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,11 +45,15 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
     val close = { answer(DialogAction.Close) }
     val listens = dialog.kind != DialogKind.PLAN || thread.answers == Answers.TAKEN
     BackHandler(onBack = close)
+    // A deletion gives the list another id, and the user stays where the deleted prompt was.
+    val scroll = key(dialog.kind) { rememberScrollState() }
     key(dialog.id) {
+        // The first tap on a delete button only arms it, as Ctrl+D does in the TUI.
+        var armed by remember { mutableStateOf<Int?>(null) }
         Column(Modifier.padding(horizontal = SIDE), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(dialog.title, style = Look.title)
             Column(
-                Modifier.heightIn(max = tallest * 1.5f).verticalScroll(rememberScrollState()),
+                Modifier.heightIn(max = tallest * 1.5f).verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (dialog.text.isNotBlank()) Markdown(dialog.text)
@@ -53,8 +61,25 @@ fun DialogPanel(dialog: Dialog, thread: OpenThread, tallest: Dp) {
                     if (option.section != null && option.section != dialog.options.getOrNull(index - 1)?.section) {
                         Text(option.section.orEmpty(), style = Look.label, color = colors.dim)
                     }
-                    Option(option.label, option.detail, option.isOn == true, option.isOn != null, listens && !dialog.isWaiting) {
-                        answer(DialogAction.Choose(index.toUInt()))
+                    val enabled = listens && !dialog.isWaiting
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            Option(option.label, option.detail, option.isOn == true, option.isOn != null, enabled) {
+                                answer(DialogAction.Choose(index.toUInt()))
+                            }
+                        }
+                        if (dialog.removes) {
+                            val isArmed = armed == index
+                            IconAction(
+                                Icons.delete,
+                                if (isArmed) "Tap again to delete: ${option.label}" else "Delete: ${option.label}",
+                                tint = if (isArmed) colors.failed else colors.text,
+                                fill = if (isArmed) colors.failedTint else Color.Transparent,
+                                enabled = enabled,
+                            ) {
+                                if (isArmed) answer(DialogAction.Remove(index.toUInt())) else armed = index
+                            }
+                        }
                     }
                 }
             }
