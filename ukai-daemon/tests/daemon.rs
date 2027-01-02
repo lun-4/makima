@@ -6,7 +6,7 @@ mod plugins;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Seek, Write},
     net::Ipv4Addr,
     path::PathBuf,
     slice,
@@ -51,6 +51,8 @@ const VERSION: &str = "1.2.3";
 const SESSION: &str = "CiH9VbhdECTNHWhseYhXf";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
 const STORE_TOKEN: &str = "70c3e70c3e70c3e7";
+/// The sessions' database with its log, which SQLite keeps beside it.
+const SESSION_DATABASE: [&str; 3] = ["makima.db", "makima.db-wal", "makima.db-shm"];
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
 /// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
@@ -320,8 +322,14 @@ fn a_second_daemon_is_refused_and_a_restarted_one_keeps_node_token_and_projects(
     let token = find(&machine.state()).unwrap().token;
     drop(client);
     running.stop();
-    // The directory is no part of the sessions' database.
-    fs::remove_file(machine.state().path().join("makima.db")).unwrap();
+    // The directory is no part of the sessions' database. Its log stays behind a connection that is
+    // still closing, and would not fit a new one.
+    for name in SESSION_DATABASE {
+        let file = machine.state().path().join(name);
+        if let Err(error) = fs::remove_file(&file) {
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{}", file.display());
+        }
+    }
 
     let running = machine.start().unwrap();
     let mut client = machine.client();
